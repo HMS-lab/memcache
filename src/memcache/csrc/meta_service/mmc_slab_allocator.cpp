@@ -594,6 +594,215 @@ MmcMemBlobPtr MmcSlabAllocator::Alloc(uint64_t blobSize)
     return blob;
 }
 
+std::vector<MmcMemBlobPtr> MmcSlabAllocator::AllocBatch(const std::vector<uint64_t> &sizes)
+{
+    std::vector<MmcMemBlobPtr> result(sizes.size());
+    if (!started_ || sizes.empty()) {
+        return result;
+    }
+
+    // Szybka ścieżka dla jednorodnych paczek (>95% ruchu KV-cache): 1 przebieg bez std::map
+    // i bez dodatkowych wektorów indeksów.
+    uint64_t commonAligned = 0;
+    bool allSameAligned = true;
+    size_t validCount = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const uint64_t aligned = AllocSizeAlignUp(sizes[i]);
+        if (sizes[i] == 0 || aligned == UINT64_MAX || aligned > frameSize_ || aligned > capacity_) {
+            continue;
+        }
+        ++validCount;
+        if (commonAligned == 0) {
+            commonAligned = aligned;
+        } else if (aligned != commonAligned) {
+            allSameAligned = false;
+            break;
+        }
+    }
+    if (validCount == 0) {
+        return result;
+    }
+
+    constexpr size_t kBatchChunkSize = 64;
+    // RAII flusher gwarantuje publikację lokalnie zakumulowanych liczników przed każdym
+    // odblokowaniem poolLock oraz przed ewentualnym rollbackiem Release() w catch(...).
+    struct CounterFlusher {
+        uint64_t &allocatedSizeRef;
+        uint64_t &requestedSizeRef;
+        std::atomic<uint64_t> &internalFragRef;
+        uint64_t allocatedDelta = 0;
+        uint64_t requestedDelta = 0;
+        uint64_t fragDelta = 0;
+
+        void Flush() noexcept
+        {
+            if (allocatedDelta > 0) {
+                __atomic_fetch_add(&allocatedSizeRef, allocatedDelta, __ATOMIC_RELAXED);
+                allocatedDelta = 0;
+            }
+            if (requestedDelta > 0) {
+                __atomic_fetch_add(&requestedSizeRef, requestedDelta, __ATOMIC_RELAXED);
+                requestedDelta = 0;
+            }
+            if (fragDelta > 0) {
+                internalFragRef.fetch_add(fragDelta, std::memory_order_relaxed);
+                fragDelta = 0;
+            }
+        }
+        ~CounterFlusher() noexcept { Flush(); }
+    };
+
+    auto recordFragTrace = [](uint64_t alignedSize, uint64_t requestedSize) {
+        if (alignedSize <= requestedSize) {
+            return;
+        }
+        try {
+            TP_TRACE_RECORD(TP_MMC_ALLOC_FRAG, alignedSize - requestedSize, 0);
+        } catch (const std::bad_alloc &) {
+            // Pomijamy diagnostykę, ale przekazujemy właścicielowi istniejący deskryptor.
+        }
+    };
+
+    auto allocateGroup = [&](uint64_t alignedSize, const size_t *indices, size_t count) {
+        size_t pos = 0;
+        while (pos < count && started_) {
+            bool oomStop = false;
+            int deactivateIdx = -1;
+            {
+                std::unique_lock<Spinlock> guard;
+                const int classIdx = AcquirePool(alignedSize, guard);
+                if (classIdx < 0) {
+                    break;
+                }
+                CounterFlusher flusher{allocatedSize_, requestedSize_, internalFragSize_};
+                SlabPool &pool = pools_[classIdx];
+                int32_t frameId = pool.GetFrame(frames_);
+                size_t chunkDone = 0;
+                while (pos < count && chunkDone < kBatchChunkSize) {
+                    const size_t idx = (indices != nullptr) ? indices[pos] : pos;
+                    const uint64_t reqSize = sizes[idx];
+                    if (indices == nullptr) {
+                        const uint64_t a = AllocSizeAlignUp(reqSize);
+                        if (reqSize == 0 || a == UINT64_MAX || a > frameSize_ || a > capacity_) {
+                            ++pos;
+                            continue;
+                        }
+                    }
+                    if (frameId < 0) {
+                        size_t newFrameId = 0;
+                        if (!GetFrame(classIdx, newFrameId)) {
+                            if (pool.ownedFrames == 0) {
+                                deactivateIdx = classIdx;
+                            }
+                            oomStop = true;
+                            break;
+                        }
+                        try {
+                            frames_[newFrameId].PrepareSlots();
+                        } catch (const std::bad_alloc &) {
+                            ReturnEmptyFrameToManagerLocked(newFrameId);
+                            if (pool.ownedFrames == 0) {
+                                deactivateIdx = classIdx;
+                            }
+                            oomStop = true;
+                            break;
+                        } catch (...) {
+                            ReturnEmptyFrameToManagerLocked(newFrameId);
+                            const bool needDeactivate = (pool.ownedFrames == 0);
+                            flusher.Flush();
+                            guard.unlock();
+                            if (needDeactivate) {
+                                DeactivatePoolIfEmpty(classIdx);
+                            }
+                            throw;
+                        }
+                        pool.AddFrameBack(frames_, newFrameId);
+                        if (pool.activeFrameId == -1) {
+                            pool.activeFrameId = static_cast<int32_t>(newFrameId);
+                        }
+                        frameId = static_cast<int32_t>(newFrameId);
+                    }
+
+                    SlabFrame &frame = frames_[static_cast<size_t>(frameId)];
+                    MmcMemBlobPtr blob;
+                    try {
+                        blob = MmcMakeRef<MmcMemBlob>(rank_, bmAddr_ + frame.NextSlotOffset(), reqSize,
+                                                      mediaType_, ALLOCATED, frame.slotSize);
+                    } catch (const std::bad_alloc &) {
+                        blob = nullptr;
+                    }
+                    if (blob != nullptr) {
+                        frame.AllocateSlot();
+                        if (frame.IsFull()) {
+                            pool.RemoveFrame(frames_, static_cast<size_t>(frameId));
+                            frameId = pool.GetFrame(frames_);
+                        }
+                        flusher.allocatedDelta += alignedSize;
+                        flusher.requestedDelta += reqSize;
+                        if (alignedSize > reqSize) {
+                            flusher.fragDelta += (alignedSize - reqSize);
+                        }
+                        result[idx] = std::move(blob);
+                        recordFragTrace(alignedSize, reqSize);
+                    } else if (frame.IsEmpty()) {
+                        pool.RemoveFrame(frames_, static_cast<size_t>(frameId));
+                        ReturnEmptyFrameToManagerLocked(static_cast<size_t>(frameId));
+                        frameId = pool.GetFrame(frames_);
+                        if (pool.ownedFrames == 0) {
+                            deactivateIdx = classIdx;
+                        }
+                    }
+                    ++pos;
+                    ++chunkDone;
+                }
+            }
+            if (deactivateIdx >= 0) {
+                DeactivatePoolIfEmpty(deactivateIdx);
+            }
+            if (oomStop) {
+                break;
+            }
+        }
+    };
+
+    try {
+        if (allSameAligned) {
+            allocateGroup(commonAligned, nullptr, sizes.size());
+        } else {
+            // Paczka mieszana: pojedynczy płaski wektor indeksów stabilnie posortowany po alignedSize.
+            std::vector<size_t> order;
+            order.reserve(sizes.size());
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                const uint64_t aligned = AllocSizeAlignUp(sizes[i]);
+                if (sizes[i] != 0 && aligned != UINT64_MAX && aligned <= frameSize_ && aligned <= capacity_) {
+                    order.push_back(i);
+                }
+            }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return AllocSizeAlignUp(sizes[a]) < AllocSizeAlignUp(sizes[b]);
+            });
+            size_t begin = 0;
+            while (begin < order.size()) {
+                const uint64_t groupAligned = AllocSizeAlignUp(sizes[order[begin]]);
+                size_t end = begin + 1;
+                while (end < order.size() && AllocSizeAlignUp(sizes[order[end]]) == groupAligned) {
+                    ++end;
+                }
+                allocateGroup(groupAligned, order.data() + begin, end - begin);
+                begin = end;
+            }
+        }
+    } catch (...) {
+        for (const auto &blob : result) {
+            if (blob != nullptr) {
+                Release(blob);
+            }
+        }
+        throw;
+    }
+    return result;
+}
+
 MmcMemBlobPtr MmcSlabAllocator::AllocateFromPool(int classIdx, std::unique_lock<Spinlock> &poolGuard,
                                                  uint64_t requestedSize)
 {

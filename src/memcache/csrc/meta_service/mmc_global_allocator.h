@@ -151,6 +151,555 @@ public:
         return MMC_OK;
     }
 
+    // Wyniki pozostają w kolejności wejścia. Sukces oznacza komplet replik jednego
+    // klucza; brak którejkolwiek wymaganej repliki wycofuje tylko ten klucz.
+    // Parametry wyjściowe nie mogą zawierać bloków oczekujących na zwolnienie.
+    void AllocBatch(const std::vector<AllocOptions> &options,
+                    std::vector<std::vector<MmcMemBlobPtr>> &blobs, std::vector<Result> &results)
+    {
+        blobs.clear();
+        blobs.resize(options.size());
+        results.assign(options.size(), MMC_ERROR);
+        if (options.empty()) {
+            return;
+        }
+
+        auto nextRand = []() -> uint64_t {
+            thread_local uint64_t state = []() {
+                uint64_t seed = static_cast<uint64_t>(std::random_device{}()) << 32 |
+                                static_cast<uint64_t>(std::random_device{}());
+                return (seed != 0) ? seed : 0x9E3779B97F4A7C15ULL;
+            }();
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            return state * 0x2545F4914F6CDD1DULL;
+        };
+
+        auto hasDuplicateRanks = [](const std::vector<uint32_t> &ranks) -> bool {
+            const size_t k = ranks.size();
+            if (k <= 1) {
+                return false;
+            }
+            if (k <= 8) {
+                for (size_t a = 0; a < k; ++a) {
+                    for (size_t b = a + 1; b < k; ++b) {
+                        if (ranks[a] == ranks[b]) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            std::vector<uint32_t> copy(ranks);
+            std::sort(copy.begin(), copy.end());
+            return std::adjacent_find(copy.begin(), copy.end()) != copy.end();
+        };
+
+        struct RankEntry {
+            uint32_t rank = 0;
+            MmcBlobAllocator *alloc = nullptr;
+        };
+
+        auto findRankIdx = [](const std::vector<RankEntry> &snap, uint32_t rank) -> int {
+            if (rank < snap.size() && snap[rank].rank == rank) {
+                return static_cast<int>(rank);
+            }
+            auto it = std::lower_bound(snap.begin(), snap.end(), rank,
+                                       [](const RankEntry &e, uint32_t r) { return e.rank < r; });
+            if (it != snap.end() && it->rank == rank) {
+                return static_cast<int>(it - snap.begin());
+            }
+            return -1;
+        };
+
+        // Blokada odczytu chroni zamontowane alokatory przez planowanie i przydział.
+        // Nie blokuje innych czytelników, w tym równoległego Alloc/Free.
+        ReadLock batchGuard(globalAllocLock_);
+        try {
+            if (allocators_.empty()) {
+                return;
+            }
+            const MediaType topMedia = allocators_.begin()->first.mediaType_;
+            auto resolveMedia = [&](uint16_t rawMedia) -> MediaType {
+                MediaType m = static_cast<MediaType>(rawMedia);
+                return (m == MEDIA_NONE) ? topMedia : m;
+            };
+            auto buildMediaSnapshot = [&](MediaType media) {
+                std::vector<RankEntry> snap;
+                if (media >= MEDIA_NONE) {
+                    return snap;
+                }
+                for (auto it = allocators_.lower_bound({0, media});
+                     it != allocators_.end() && it->first.mediaType_ == media; ++it) {
+                    if (it->second != nullptr) {
+                        snap.push_back({it->first.rank_, it->second.Get()});
+                    }
+                }
+                return snap;
+            };
+
+            // Sprawdzenie warunków szybkiej ścieżki (>95% paczek KV-cache):
+            // numBlobs == 1, wspólne medium, wspólny alignedSize (obejmuje też ALLOC_LOCAL_FIRST).
+            const MediaType firstMedia = resolveMedia(options[0].mediaType_);
+            const uint64_t firstAligned = MmcBlobAllocator::AllocSizeAlignUp(options[0].blobSize_);
+            bool canFastPath = (firstMedia < MEDIA_NONE && options[0].blobSize_ > 0 && firstAligned != UINT64_MAX);
+            if (canFastPath) {
+                for (size_t i = 0; i < options.size(); ++i) {
+                    const auto &opt = options[i];
+                    const bool isLocalFirst = (opt.flags_ & 0xFF) == ALLOC_LOCAL_FIRST;
+                    if (opt.numBlobs_ != 1 || opt.blobSize_ == 0 ||
+                        MmcBlobAllocator::AllocSizeAlignUp(opt.blobSize_) != firstAligned ||
+                        resolveMedia(opt.mediaType_) != firstMedia ||
+                        (!isLocalFirst && opt.preferredRank_.size() > 1) ||
+                        hasDuplicateRanks(opt.preferredRank_)) {
+                        canFastPath = false;
+                        break;
+                    }
+                }
+            }
+
+            if (canFastPath) {
+                const auto snap = buildMediaSnapshot(firstMedia);
+                const size_t R = snap.size();
+                if (R == 0) {
+                    return;
+                }
+                std::vector<size_t> order(R);
+                for (size_t r = 0; r < R; ++r) {
+                    order[r] = r;
+                }
+                for (size_t r = R; r > 1; --r) {
+                    std::swap(order[r - 1], order[nextRand() % r]);
+                }
+
+                struct FastKey {
+                    size_t next = 0;
+                    uint32_t baseOrder = 0;
+                    int preferredIdx = -1;
+                    uint8_t strategy = 0;
+                    bool inFallback = false;
+                };
+                std::vector<FastKey> keys(options.size());
+                std::vector<uint8_t> exhausted(R, 0);
+                std::vector<std::vector<size_t>> buckets(R);
+                std::vector<std::vector<size_t>> nextBuckets(R);
+                std::vector<size_t> touched;
+                std::vector<size_t> nextTouched;
+                touched.reserve(R);
+                nextTouched.reserve(R);
+
+                auto enqueue = [&](std::vector<std::vector<size_t>> &b, std::vector<size_t> &t,
+                                   size_t rankIdx, size_t keyIdx) {
+                    if (b[rankIdx].empty()) {
+                        t.push_back(rankIdx);
+                    }
+                    b[rankIdx].push_back(keyIdx);
+                };
+
+                auto triggerFastFallback = [&](size_t keyIdx, std::vector<std::vector<size_t>> &b,
+                                               std::vector<size_t> &t) {
+                    const auto &opt = options[keyIdx];
+                    auto &fk = keys[keyIdx];
+                    MmcMetaMetricManager::GetInstance().IncrementLocalFirstFallbackCounter();
+                    MMC_LOG_WARN("ALLOC_LOCAL_FIRST: target backendId[" << opt.targetBackendId_
+                                                                        << "] alloc failed for callerRank="
+                                                                        << opt.callerRank_
+                                                                        << ", retry with ALLOC_RANDOM");
+                    fk.inFallback = true;
+                    fk.next = 0;
+                    while (fk.next < R) {
+                        const size_t cand = order[(fk.baseOrder + fk.next++) % R];
+                        if (!exhausted[cand]) {
+                            enqueue(b, t, cand, keyIdx);
+                            return;
+                        }
+                    }
+                };
+
+                // Paskowe grupowanie po 32 klucze dla ALLOC_RANDOM daje prawdziwe paczki na rank
+                // zamiast rozsypywania małego batcha po 1-2 klucze na wszystkie ranki klastra.
+                constexpr size_t kRandomStripeSize = 32;
+                const size_t batchBase = static_cast<size_t>(nextRand() % R);
+                for (size_t i = 0; i < options.size(); ++i) {
+                    blobs[i].reserve(1);
+                    const auto &opt = options[i];
+                    auto &fk = keys[i];
+                    fk.strategy = static_cast<uint8_t>(opt.flags_ & 0xFF);
+                    fk.baseOrder = static_cast<uint32_t>((batchBase + (i / kRandomStripeSize)) % R);
+
+                    if (fk.strategy == ALLOC_FORCE_BY_RANK) {
+                        const uint32_t targetRank = opt.preferredRank_.empty() ? 0U : opt.preferredRank_[0];
+                        const int rIdx = findRankIdx(snap, targetRank);
+                        if (rIdx >= 0) {
+                            enqueue(buckets, touched, static_cast<size_t>(rIdx), i);
+                        }
+                    } else if (fk.strategy == ALLOC_LOCAL_FIRST) {
+                        bool foundLocal = false;
+                        while (fk.next < opt.preferredRank_.size()) {
+                            const int rIdx = findRankIdx(snap, opt.preferredRank_[fk.next++]);
+                            if (rIdx >= 0) {
+                                enqueue(buckets, touched, static_cast<size_t>(rIdx), i);
+                                foundLocal = true;
+                                break;
+                            }
+                        }
+                        if (!foundLocal) {
+                            triggerFastFallback(i, buckets, touched);
+                        }
+                    } else if (fk.strategy != ALLOC_RANDOM && !opt.preferredRank_.empty()) {
+                        const int rIdx = findRankIdx(snap, opt.preferredRank_[0]);
+                        if (rIdx >= 0) {
+                            fk.preferredIdx = rIdx;
+                            enqueue(buckets, touched, static_cast<size_t>(rIdx), i);
+                        } else {
+                            const size_t cand = order[fk.baseOrder];
+                            fk.next = 1;
+                            enqueue(buckets, touched, cand, i);
+                        }
+                    } else {
+                        const size_t cand = order[fk.baseOrder];
+                        fk.next = 1;
+                        enqueue(buckets, touched, cand, i);
+                    }
+                }
+
+                std::vector<uint64_t> sizes;
+                uint64_t totalAllocated = 0;
+                auto advanceFailedFastKey = [&](size_t keyIdx) {
+                    auto &fk = keys[keyIdx];
+                    if (fk.strategy == ALLOC_FORCE_BY_RANK) {
+                        return;
+                    }
+                    if (fk.strategy == ALLOC_LOCAL_FIRST && !fk.inFallback) {
+                        bool foundLocal = false;
+                        while (fk.next < options[keyIdx].preferredRank_.size()) {
+                            const int rIdx2 = findRankIdx(snap, options[keyIdx].preferredRank_[fk.next++]);
+                            if (rIdx2 >= 0 && !exhausted[static_cast<size_t>(rIdx2)]) {
+                                enqueue(nextBuckets, nextTouched, static_cast<size_t>(rIdx2), keyIdx);
+                                foundLocal = true;
+                                break;
+                            }
+                        }
+                        if (!foundLocal) {
+                            triggerFastFallback(keyIdx, nextBuckets, nextTouched);
+                        }
+                    } else {
+                        while (fk.next < R) {
+                            const size_t cand = order[(fk.baseOrder + fk.next++) % R];
+                            if (static_cast<int>(cand) == fk.preferredIdx || exhausted[cand]) {
+                                continue;
+                            }
+                            enqueue(nextBuckets, nextTouched, cand, keyIdx);
+                            break;
+                        }
+                    }
+                };
+
+                while (!touched.empty()) {
+                    for (size_t rIdx : touched) {
+                        auto &bucket = buckets[rIdx];
+                        if (exhausted[rIdx]) {
+                            // Rank został wyczerpany wcześniej w poprzedniej iteracji — omijamy zbędne AllocBatch.
+                            for (size_t keyIdx : bucket) {
+                                advanceFailedFastKey(keyIdx);
+                            }
+                            bucket.clear();
+                            continue;
+                        }
+                        sizes.clear();
+                        sizes.reserve(bucket.size());
+                        for (size_t keyIdx : bucket) {
+                            sizes.push_back(options[keyIdx].blobSize_);
+                        }
+                        auto allocated = snap[rIdx].alloc->AllocBatch(sizes);
+                        // Przekazujemy najpierw wszystkie udane bloki do blobs (noexcept dzięki reserve).
+                        bool anyFailed = false;
+                        for (size_t j = 0; j < bucket.size(); ++j) {
+                            if (j < allocated.size() && allocated[j] != nullptr) {
+                                totalAllocated += allocated[j]->AllocSize();
+                                blobs[bucket[j]].push_back(std::move(allocated[j]));
+                            } else {
+                                anyFailed = true;
+                            }
+                        }
+                        if (anyFailed) {
+                            exhausted[rIdx] = 1;
+                            for (size_t j = 0; j < bucket.size(); ++j) {
+                                const size_t keyIdx = bucket[j];
+                                if (blobs[keyIdx].empty()) {
+                                    advanceFailedFastKey(keyIdx);
+                                }
+                            }
+                        }
+                        bucket.clear();
+                    }
+                    touched.clear();
+                    std::swap(buckets, nextBuckets);
+                    std::swap(touched, nextTouched);
+                }
+
+                // Publikacja wyników i pojedyncza aktualizacja usedSize_ (noexcept).
+                for (size_t i = 0; i < options.size(); ++i) {
+                    if (blobs[i].size() == 1) {
+                        results[i] = MMC_OK;
+                    }
+                }
+                if (totalAllocated > 0) {
+                    usedSize_[firstMedia].fetch_add(totalAllocated, std::memory_order_relaxed);
+                }
+                return;
+            }
+
+            // Ścieżka ogólna: numBlobs > 1, mieszane rozmiary lub mieszane media.
+            std::array<std::vector<RankEntry>, MEDIA_NONE> snapshots;
+            std::array<bool, MEDIA_NONE> snapBuilt{};
+            auto getSnap = [&](MediaType m) -> const std::vector<RankEntry> & {
+                if (!snapBuilt[m]) {
+                    snapshots[m] = buildMediaSnapshot(m);
+                    snapBuilt[m] = true;
+                }
+                return snapshots[m];
+            };
+
+            struct Request {
+                std::vector<MmcLocation> candidates;
+                size_t next = 0;
+                size_t mandatory = 0;
+                MediaType media = MEDIA_NONE;
+                uint64_t alignedSize = 0;
+                bool isLocalFirst = false;
+                bool inFallback = false;
+                bool failed = false;
+            };
+            std::vector<Request> requests(options.size());
+
+            auto releaseKeyBlobs = [&](size_t index) {
+                for (const auto &blob : blobs[index]) {
+                    allocators_.at({blob->Rank(), static_cast<MediaType>(blob->Type())})->Release(blob);
+                }
+                blobs[index].clear();
+            };
+            auto buildShuffledCandidates = [&](MediaType media, const std::vector<MmcLocation> &exclude) {
+                std::vector<MmcLocation> remaining;
+                const auto &snap = getSnap(media);
+                remaining.reserve(snap.size());
+                for (const auto &entry : snap) {
+                    bool listed = false;
+                    for (const auto &loc : exclude) {
+                        if (loc.rank_ == entry.rank) {
+                            listed = true;
+                            break;
+                        }
+                    }
+                    if (!listed) {
+                        remaining.push_back({entry.rank, media});
+                    }
+                }
+                for (size_t r = remaining.size(); r > 1; --r) {
+                    std::swap(remaining[r - 1], remaining[nextRand() % r]);
+                }
+                return remaining;
+            };
+            auto triggerLocalFirstFallback = [&](size_t index) {
+                auto &req = requests[index];
+                const auto &opt = options[index];
+                releaseKeyBlobs(index);
+                MmcMetaMetricManager::GetInstance().IncrementLocalFirstFallbackCounter();
+                MMC_LOG_WARN("ALLOC_LOCAL_FIRST: target backendId[" << opt.targetBackendId_ << "] alloc failed for "
+                                                                    << "callerRank=" << opt.callerRank_
+                                                                    << ", retry with ALLOC_RANDOM");
+                req.inFallback = true;
+                req.next = 0;
+                req.mandatory = 0;
+                req.candidates = buildShuffledCandidates(req.media, {});
+                if (req.candidates.size() < opt.numBlobs_) {
+                    req.failed = true;
+                }
+            };
+            auto countMountedCandidates = [&](MediaType media, const std::vector<MmcLocation> &candidates) -> size_t {
+                const auto &snap = getSnap(media);
+                size_t count = 0;
+                for (const auto &loc : candidates) {
+                    if (findRankIdx(snap, loc.rank_) >= 0) {
+                        ++count;
+                    }
+                }
+                return count;
+            };
+
+            for (size_t i = 0; i < options.size(); ++i) {
+                const auto &opt = options[i];
+                auto &request = requests[i];
+                const bool isLocalFirst = (opt.flags_ & 0xFF) == ALLOC_LOCAL_FIRST;
+                if (opt.numBlobs_ == 0 || hasDuplicateRanks(opt.preferredRank_) ||
+                    (!isLocalFirst && opt.numBlobs_ < opt.preferredRank_.size())) {
+                    request.failed = true;
+                    continue;
+                }
+                MediaType media = resolveMedia(opt.mediaType_);
+                if (media >= MEDIA_NONE) {
+                    request.failed = true;
+                    continue;
+                }
+                request.media = media;
+                request.alignedSize = MmcBlobAllocator::AllocSizeAlignUp(opt.blobSize_);
+                request.isLocalFirst = isLocalFirst;
+                blobs[i].reserve(opt.numBlobs_);
+                if (getSnap(media).size() < opt.numBlobs_) {
+                    request.failed = true;
+                    continue;
+                }
+
+                if (isLocalFirst) {
+                    request.candidates.reserve(opt.preferredRank_.size());
+                    for (uint32_t rank : opt.preferredRank_) {
+                        request.candidates.push_back({rank, media});
+                    }
+                    if (countMountedCandidates(media, request.candidates) < opt.numBlobs_) {
+                        triggerLocalFirstFallback(i);
+                    }
+                    continue;
+                }
+
+                const bool force = (opt.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK;
+                if (opt.preferredRank_.size() > 1 || force) {
+                    if (force && opt.preferredRank_.size() <= 1 && opt.numBlobs_ != 1) {
+                        request.failed = true;
+                        continue;
+                    }
+                    for (uint32_t rank : opt.preferredRank_) {
+                        request.candidates.push_back({rank, media});
+                    }
+                    if (request.candidates.empty()) {
+                        request.candidates.push_back({0, media});
+                    }
+                    request.mandatory = request.candidates.size();
+                } else if ((opt.flags_ & 0xFF) != ALLOC_RANDOM && !opt.preferredRank_.empty()) {
+                    request.candidates.push_back({opt.preferredRank_[0], media});
+                }
+                if (!force || opt.preferredRank_.size() > 1) {
+                    auto remaining = buildShuffledCandidates(media, request.candidates);
+                    request.candidates.insert(request.candidates.end(), remaining.begin(), remaining.end());
+                }
+                if (countMountedCandidates(media, request.candidates) < opt.numBlobs_) {
+                    request.failed = true;
+                }
+            }
+
+            // Zbiór wyczerpanych (MmcLocation, alignedSize) dla tej paczki.
+            std::set<std::pair<MmcLocation, uint64_t>> exhaustedLocSizes;
+            for (;;) {
+                std::map<MmcLocation, std::vector<size_t>> groups;
+                for (size_t i = 0; i < options.size(); ++i) {
+                    auto &req = requests[i];
+                    if (req.failed || blobs[i].size() >= options[i].numBlobs_) {
+                        continue;
+                    }
+                    bool scheduled = false;
+                    while (req.next < req.candidates.size()) {
+                        const MmcLocation &cand = req.candidates[req.next];
+                        if (exhaustedLocSizes.count({cand, req.alignedSize}) == 0) {
+                            groups[cand].push_back(i);
+                            ++req.next;
+                            scheduled = true;
+                            break;
+                        }
+                        ++req.next;
+                        if (!(req.isLocalFirst && !req.inFallback) && req.next <= req.mandatory) {
+                            req.failed = true;
+                            releaseKeyBlobs(i);
+                            break;
+                        }
+                    }
+                    if (!scheduled && !req.failed && blobs[i].size() < options[i].numBlobs_ &&
+                        req.isLocalFirst && !req.inFallback) {
+                        triggerLocalFirstFallback(i);
+                        while (!req.failed && req.next < req.candidates.size()) {
+                            const MmcLocation &cand = req.candidates[req.next++];
+                            if (exhaustedLocSizes.count({cand, req.alignedSize}) == 0) {
+                                groups[cand].push_back(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (groups.empty()) {
+                    break;
+                }
+                for (const auto &group : groups) {
+                    std::vector<uint64_t> sizes;
+                    sizes.reserve(group.second.size());
+                    for (size_t index : group.second) {
+                        sizes.push_back(options[index].blobSize_);
+                    }
+                    const auto &snap = getSnap(group.first.mediaType_);
+                    const int rIdx = findRankIdx(snap, group.first.rank_);
+                    std::vector<MmcMemBlobPtr> allocated(group.second.size());
+                    if (rIdx >= 0) {
+                        allocated = snap[static_cast<size_t>(rIdx)].alloc->AllocBatch(sizes);
+                    }
+                    // Przekazujemy najpierw wszystkie udane bloki z grupy do blobs (noexcept dzięki reserve),
+                    // aby późniejszy std::bad_alloc np. w triggerLocalFirstFallback nie spowodował wycieku slotów.
+                    for (size_t j = 0; j < group.second.size(); ++j) {
+                        if (j < allocated.size() && allocated[j] != nullptr) {
+                            blobs[group.second[j]].push_back(allocated[j]);
+                        }
+                    }
+                    for (size_t j = 0; j < group.second.size(); ++j) {
+                        if (j < allocated.size() && allocated[j] != nullptr) {
+                            continue;
+                        }
+                        size_t index = group.second[j];
+                        auto &req = requests[index];
+                        exhaustedLocSizes.insert({group.first, req.alignedSize});
+                        if ((req.isLocalFirst && !req.inFallback)
+                                ? ((options[index].numBlobs_ - blobs[index].size()) >
+                                   (req.candidates.size() - req.next))
+                                : (req.next <= req.mandatory ||
+                                   (options[index].numBlobs_ - blobs[index].size()) >
+                                       (req.candidates.size() - req.next))) {
+                            if (req.isLocalFirst && !req.inFallback) {
+                                triggerLocalFirstFallback(index);
+                            } else {
+                                req.failed = true;
+                                releaseKeyBlobs(index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::array<uint64_t, MEDIA_NONE> mediaDelta{};
+            for (size_t i = 0; i < options.size(); ++i) {
+                if (!requests[i].failed && blobs[i].size() == options[i].numBlobs_) {
+                    results[i] = MMC_OK;
+                    for (const auto &blob : blobs[i]) {
+                        if (blob->Type() < MEDIA_NONE) {
+                            mediaDelta[blob->Type()] += blob->AllocSize();
+                        }
+                    }
+                } else {
+                    releaseKeyBlobs(i);
+                }
+            }
+            for (size_t m = 0; m < MEDIA_NONE; ++m) {
+                if (mediaDelta[m] > 0) {
+                    usedSize_[m].fetch_add(mediaDelta[m], std::memory_order_relaxed);
+                }
+            }
+        } catch (...) {
+            for (size_t i = 0; i < blobs.size(); ++i) {
+                for (const auto &blob : blobs[i]) {
+                    allocators_.at({blob->Rank(), static_cast<MediaType>(blob->Type())})->Release(blob);
+                }
+                blobs[i].clear();
+                results[i] = MMC_ERROR;
+            }
+            throw;
+        }
+    }
+
     void Free(std::vector<MmcMemBlobPtr> &blobs) noexcept
     {
         for (const auto &blob : blobs) {
