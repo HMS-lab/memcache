@@ -6,6 +6,46 @@
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+8 台 A2 节点按 4P4D 划分，采用**融合部署**的单节点池化方案：LocalService 随 vLLM 进程加载，每个节点是独立的内存池，需要在每个节点各自拉起 MetaService，节点间不做 KV Cache 共享；请求经请求转发代理分发到 P/D 节点。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P 节点（P0 ~ P3）"]
+        MP["MetaService 进程（本节点）"]:::meta
+        VP["vLLM Prefill 进程<br/>内置 LocalService（host_shm）<br/>dram.size = 80GB/卡"]:::vllm
+        VP -- "127.0.0.1:5000" --> MP
+    end
+    subgraph D["D 节点（D0 ~ D3）"]
+        MD["MetaService 进程（本节点）"]:::meta
+        VD["vLLM Decode 进程<br/>内置 LocalService（host_shm）<br/>dram.size = 1GB/卡"]:::vllm
+        VD -- "127.0.0.1:5000" --> MD
+    end
+    X["请求转发代理<br/>load_balance_proxy_server_example.py"]:::proxy
+    X --> VP
+    X --> VD
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["融合部署（每卡一进程）<br/>vLLM 进程内置 LocalService 贡献内存<br/>dram.size = 每进程贡献量（每卡）"]:::vllm
+        LG2["MetaService"]:::meta
+        LG3["请求转发代理"]:::proxy
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | 每个节点各一个 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | 所有节点，随 vLLM 进程加载 | `mmc-local.conf` | `ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
+| 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（vllm-ascend 提供，可封装为 `start_proxy.sh` 拉起） | `--host`、`--port`、`--prefiller-hosts`、`--decoder-hosts` 等按实际 P/D 节点 IP 和端口填写 |
+
 ## 环境说明
 
 【硬件规格】：A2 * 8
@@ -102,9 +142,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## 使用基于共享内存的池化方案
 ock.mmc.local_service.protocol = host_shm

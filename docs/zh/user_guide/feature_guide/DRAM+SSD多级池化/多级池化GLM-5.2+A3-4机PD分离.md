@@ -282,9 +282,6 @@ ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
 ## 超节点内sdma传输为A3典型配置，A2设备使用device_rdma

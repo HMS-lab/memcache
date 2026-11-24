@@ -6,6 +6,36 @@
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+单机**融合部署**：MetaService 与 vLLM 推理进程运行在同一节点，LocalService 随推理进程加载并贡献 DRAM（`dram.size` 即单卡池化容量），通过 `host_shm` 在本机完成 KV Cache 池化，不涉及跨节点传输，也无需请求转发代理。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph N["单机（A2 × 8）"]
+        M["MetaService 进程"]:::meta
+        V["vLLM 推理进程<br/>内置 LocalService（host_shm）"]:::vllm
+        V -- "meta_service_url / config_store_url" --> M
+    end
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["融合部署（每卡一进程）<br/>vLLM 进程内置 LocalService 贡献内存<br/>dram.size = 每进程贡献量（每卡）"]:::vllm
+        LG2["MetaService"]:::meta
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | 本机 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | 随 vLLM 进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
+
 ## 环境说明
 
 【硬件规格】：A2 * 1
@@ -88,9 +118,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = host_shm

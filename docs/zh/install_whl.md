@@ -80,7 +80,6 @@ from memcache_hybrid import DistributedObjectStore, LocalConfig
 config = LocalConfig()
 config.protocol = "device_rdma"
 config.dram_size = "10GB"
-config.max_dram_size = "64GB"
 print(config)
 
 store = DistributedObjectStore()

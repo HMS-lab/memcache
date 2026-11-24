@@ -18,7 +18,7 @@
 来自社区的实践案例详见 **[教程](../getting_started/tutorials/features/MMC支持推理多实例共池的案例.md)** 章节，涵盖：
 
 * **特性教程** — [推理多实例共池](../getting_started/tutorials/features/MMC支持推理多实例共池的案例.md)
-* **快速开始** — [vLLM+A3 独立部署](../getting_started/MemCache+vLLM+A3独立部署案例.md)、[Prefill Cache 能力拓展](../getting_started/基于ascend%20vllm拓展Prefill%20Cache能力[v1.1版本].md)
+* **快速开始** — [vLLM+A3 分离部署](../getting_started/MemCache+vLLM+A3分离部署案例.md)、[Prefill Cache 能力拓展](../getting_started/基于ascend%20vllm拓展Prefill%20Cache能力[v1.1版本].md)
 * **模型教程** — [DSV4-Flash 系列](../getting_started/tutorials/models/DSV4-Flash+A2单机.md)、[GLM 系列](../getting_started/tutorials/models/GLM-5.2+A3-4机PD分离.md) 各型号部署案例
 
 欢迎在上述仓库提交 Issue 与 PR，分享你的使用场景与优化实践。

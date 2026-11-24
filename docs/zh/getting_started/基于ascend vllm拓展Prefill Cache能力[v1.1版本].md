@@ -141,9 +141,6 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
     ock.mmc.local_service.config_store_url = tcp://xx.xx.xx.xx:6000
     ock.mmc.log_level = info
 
-    # 配置总NPU卡数（多机场景配所有设备的总NPU卡数）
-    ock.mmc.local_service.world_size = 256
-
     # 300I A2场景（单机），配置为host_shm
     # 800I A2场景（单双机），配置为device_rdma
     ock.mmc.local_service.protocol = device_rdma

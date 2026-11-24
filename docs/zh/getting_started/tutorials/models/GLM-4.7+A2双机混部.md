@@ -6,6 +6,40 @@
 
 GLM-4.7 系列是智谱的高智能模型，面向 **Agentic Coding** 场景强化了编码能力、长程任务规划与工具协同，并在多个公开基准的当期榜单中取得开源模型中的出色表现。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+两台 A2 节点均运行 P/D 混部推理实例，采用**融合部署**：LocalService 随 vLLM 进程加载并各自贡献 DRAM，所有实例连接同一个 MetaService，使用 `device_rdma` 进行跨节点 KV Cache 传输；请求由 vLLM 实例直接接收，无需请求转发代理。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph N1["节点 1（A2）"]
+        V1["vLLM 混部实例<br/>内置 LocalService（device_rdma）<br/>dram.size = 80GB"]:::vllm
+    end
+    subgraph N2["节点 2（A2）"]
+        V2["vLLM 混部实例<br/>内置 LocalService（device_rdma）<br/>dram.size = 80GB"]:::vllm
+    end
+    M["MetaService 进程<br/>部署在任一节点"]:::meta
+    V1 -- "meta_service_url" --> M
+    V2 -- "meta_service_url" --> M
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["融合部署（每卡一进程）<br/>vLLM 进程内置 LocalService 贡献内存<br/>dram.size = 每进程贡献量（每卡）"]:::vllm
+        LG2["MetaService"]:::meta
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | 任选一个节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | 两台节点，随 vLLM 进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+
 ## 环境说明
 
 【硬件规格】Atlas 800T A2 双机16卡
@@ -86,9 +120,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## 使用卡侧RDMA网络传输协议 是A2集群典型配置
 ock.mmc.local_service.protocol = device_rdma

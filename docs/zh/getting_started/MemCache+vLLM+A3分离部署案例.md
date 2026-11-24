@@ -1,8 +1,8 @@
-# MemCache+vLLM+A3独立部署案例
+# MemCache+vLLM+A3分离部署案例
 
 ## 概述
 
-A3 环境中，由于[地址交集](https://gitcode.com/Ascend/memfabric_hybrid/wiki/FAQ.md#2-%E8%B0%83%E7%94%A8halmemcreate%E8%BF%94%E5%9B%9E%E9%94%99%E8%AF%AF%E7%A0%81-6)的限制，2T内存环境使用device_sdma只能使用约680GB内存做池化
+A3 环境中，由于[地址交集](https://gitcode.com/Ascend/memfabric_hybrid/wiki/FAQ.md#2-%E8%B0%83%E7%94%A8halmemcreate%E8%BF%94%E5%9B%9E%E9%94%99%E8%AF%AF%E7%A0%81-6)的限制，2T内存环境使用device_sdma只能使用约680GB内存做池化。如需扩大可用内存，请按[《MemCache 扩大 A3 可用内存空间》](../user_guide/deployment_guide/MemCache扩大A3可用内存空间.md)升级 BIOS 并调整配置。
 
 在`融合部署模式`（MemCache和vllm在同一个进程）下，由于推理框架首先加载权重，然后才初始化kvconnector进而初始化MemCache，导致MemCache无法申请到足够内存空间，[典型报错FAQ](https://gitcode.com/Ascend/memfabric_hybrid/wiki/FAQ.md#2-%E8%B0%83%E7%94%A8halmemcreate%E8%BF%94%E5%9B%9E%E9%94%99%E8%AF%AF%E7%A0%81-6)。
 

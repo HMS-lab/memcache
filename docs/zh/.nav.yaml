@@ -3,24 +3,30 @@ nav:
   - 快速开始:
       - 概述: getting_started/index.md
       - 快速开始: getting_started/基于ascend vllm拓展Prefill Cache能力[v1.1版本].md
-      - vLLM+A3独立部署案例: getting_started/MemCache+vLLM+A3独立部署案例.md
+      - vLLM+A3分离部署案例: getting_started/MemCache+vLLM+A3分离部署案例.md
       - 特性教程:
           - 推理多实例共池案例: getting_started/tutorials/features/MMC支持推理多实例共池的案例.md
       - 模型教程:
           - DSV4-Flash:
-              - A2 单机: getting_started/tutorials/models/DSV4-Flash+A2单机.md
-              - A2 PD分离: getting_started/tutorials/models/DSV4-Flash+A2-PD分离.md
-              - A3 PD分离（优选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（优选方案）.md
-              - A3 PD分离（备选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md
+              - 融合部署:
+                  - A2 单机: getting_started/tutorials/models/DSV4-Flash+A2单机.md
+                  - A2 PD分离: getting_started/tutorials/models/DSV4-Flash+A2-PD分离.md
+                  - A3 PD分离（备选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md
+              - 分离部署:
+                  - A3 PD分离（优选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（优选方案）.md
           - GLM-4.7:
-              - A2 双机混部: getting_started/tutorials/models/GLM-4.7+A2双机混部.md
+              - 融合部署:
+                  - A2 双机混部: getting_started/tutorials/models/GLM-4.7+A2双机混部.md
           - GLM-5.1:
-              - A2 8机PD分离（PCIE单节点池化）: getting_started/tutorials/models/GLM-5.1+A2-8机PD分离-PCIE单节点池化.md
-              - A2 8机PD分离（ROCE多节点池化）: getting_started/tutorials/models/GLM-5.1+A2-8机PD分离-ROCE多节点池化.md
-              - A3 4机PD分离: getting_started/tutorials/models/GLM-5.1+A3-4机PD分离.md
-              - A3 4机PD分离（最佳性能版）: getting_started/tutorials/models/GLM-5.1+A3-4机PD分离（最佳性能版）.md
+              - 融合部署:
+                  - A2 8机PD分离（PCIE单节点池化）: getting_started/tutorials/models/GLM-5.1+A2-8机PD分离-PCIE单节点池化.md
+                  - A2 8机PD分离（ROCE多节点池化）: getting_started/tutorials/models/GLM-5.1+A2-8机PD分离-ROCE多节点池化.md
+                  - A3 4机PD分离（最佳性能版）: getting_started/tutorials/models/GLM-5.1+A3-4机PD分离（最佳性能版）.md
+              - 分离部署:
+                  - A3 4机PD分离: getting_started/tutorials/models/GLM-5.1+A3-4机PD分离.md
           - GLM-5.2:
-              - A3 4机PD分离: getting_started/tutorials/models/GLM-5.2+A3-4机PD分离.md
+              - 分离部署:
+                  - A3 4机PD分离: getting_started/tutorials/models/GLM-5.2+A3-4机PD分离.md
       - 评测教程:
           - 多轮对话参考测试: getting_started/tutorials/evaluation/多轮对话参考测试.md
   - 用户指南:

@@ -9,6 +9,45 @@
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+4 台 A3 节点按 2P2D 划分，采用**融合部署**：所有节点的 LocalService 随 vLLM 进程加载（`dram.size = 25GB`），节点间使用 `device_sdma` 传输；请求统一由请求转发代理 `load_balance_proxy_server_example.py`（封装为 `start_proxy.sh` 拉起，默认监听 8000 端口）转发到 P/D 节点。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P 节点（P0、P1，A3）"]
+        VP["vLLM Prefill 进程<br/>内置 LocalService（device_sdma）<br/>dram.size = 25GB/卡"]:::vllm
+    end
+    subgraph D["D 节点（D0、D1，A3）"]
+        VD["vLLM Decode 进程<br/>内置 LocalService（device_sdma）<br/>dram.size = 25GB/卡"]:::vllm
+    end
+    M["MetaService 进程<br/>部署在任一节点"]:::meta
+    X["请求转发代理<br/>load_balance_proxy_server_example.py<br/>start_proxy.sh（--port 8000）"]:::proxy
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["融合部署（每卡一进程）<br/>vLLM 进程内置 LocalService 贡献内存<br/>dram.size = 每进程贡献量（每卡）"]:::vllm
+        LG2["MetaService"]:::meta
+        LG3["请求转发代理"]:::proxy
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | 任选一个节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | 所有 P/D 节点，随 vLLM 进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| 请求转发代理 | 任一可访问 P/D 节点的机器（示例为 `10.246.224.16`） | `start_proxy.sh`（内部调用 `load_balance_proxy_server_example.py`） | `--host`、`--port 8000`、`--prefiller-hosts`/`--prefiller-ports`、`--decoder-hosts`/`--decoder-ports` 按实际 P/D 节点 IP 和端口填写 |
+
 ## 测试结果总结
 
 在4机A3集群（每机8×910C，每张910C为双910B合封）上，基于GLM5.1 W8A8量化模型、PD分离架构（2 Prefill \* 4DP \* 8TP + 2 Decode \* 8DP \* 4TP），对MemCache前缀缓存进行了4组场景的性能测试。MMC使用 v1.1.1版本，每台机器配置500GB存储空间，总kv缓存空间2T，核心结论：
@@ -125,13 +164,10 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma
 
-## 每个推理进程提供25GB池化空间，可根据环境情况进行调整
+## 每卡（每个 vLLM 推理进程）提供 25GB 池化空间，可根据环境情况进行调整
 ock.mmc.local_service.dram.size = 25GB
 ```
 
@@ -728,4 +764,4 @@ bash start_proxy.sh
 
 ## FAQ
 
-如果遇到申请内存时报错：Try HalMemCreate ret: -6，请参考[MemCache+vLLM+A3分离部署文档](../../MemCache+vLLM+A3独立部署案例.md)。
+如果遇到申请内存时报错：Try HalMemCreate ret: -6，请参考[MemCache+vLLM+A3分离部署文档](../../MemCache+vLLM+A3分离部署案例.md)。

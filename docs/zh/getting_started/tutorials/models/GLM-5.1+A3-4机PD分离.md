@@ -6,6 +6,55 @@
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+4 台 A3 节点按 2P2D 划分，采用**分离部署**：每个节点由独立 LocalService 进程贡献 600GB 内存，vLLM 进程内置的 LocalService Client 不贡献内存（`dram.size = 0`），节点间使用 `device_sdma` 传输；请求经请求转发代理分发到 P/D 节点。MetaService 部署在其中一个节点。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P 节点（P0、P1，A3）"]
+        SP["独立 LocalService 进程<br/>贡献内存 dram.size = 600GB"]:::ls
+        VP["vLLM Prefill 进程<br/>内置 LocalService Client<br/>dram.size = 0"]:::client
+        VP -- "KV Cache 读写" --> SP
+    end
+    subgraph D["D 节点（D0、D1，A3）"]
+        SD["独立 LocalService 进程<br/>贡献内存 dram.size = 600GB"]:::ls
+        VD["vLLM Decode 进程<br/>内置 LocalService Client<br/>dram.size = 0"]:::client
+        VD -- "KV Cache 读写" --> SD
+    end
+    M["MetaService 进程<br/>部署在任一节点"]:::meta
+    X["请求转发代理<br/>load_balance_proxy_server_example.py"]:::proxy
+    SP -- "meta_service_url" --> M
+    SD -- "meta_service_url" --> M
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["vLLM 进程内置 Client（每卡一进程）<br/>dram.size = 0，不贡献内存"]:::client
+        LG2["分离部署（每节点一进程）<br/>独立 LocalService 进程贡献内存<br/>dram.size = 每进程贡献量（每节点）"]:::ls
+        LG3["MetaService"]:::meta
+        LG4["请求转发代理"]:::proxy
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | 任选一个节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| 独立 LocalService | 每个节点一个进程 | `mmc-local-standalone.conf` | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（vllm-ascend 提供，可封装为 `start_proxy.sh` 拉起） | `--host`、`--port`、`--prefiller-hosts`、`--decoder-hosts` 等按实际 P/D 节点 IP 和端口填写 |
+
+> 说明：客户端侧（vLLM 进程）的 `mmc-local.conf` 中 `ock.mmc.local_service.dram.size` 需显式设置为 `0`：该配置项默认值非 0，不设置会使推理进程额外占用 DRAM。
+
 ## 测试结果总结
 
 **多轮会话数据集测试**
@@ -53,6 +102,10 @@
 
 本文采用的部署方案基于 [vllm-ascend部署GLM-5.1官方指导文档](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/tutorials/models/GLM5.html) 修改。
 
+### 0. 前置准备：扩大 A3 可用内存空间（如需要）
+
+A3 服务器存在 DRAM 地址与 HCCS 总线地址交集不足的问题：2T 内存机器默认仅约 680GB（1T 内存机器为 0GB）可用于 `device_sdma` 池化。若期望的池化容量超过该默认值，请先按[《MemCache 扩大 A3 可用内存空间》](../../../user_guide/deployment_guide/MemCache扩大A3可用内存空间.md)升级 BIOS 并设置 MSD Base Address Adjust，再继续后续部署步骤；否则可能在申请内存时因可用空间不足而失败。
+
 ### 1. 拉取vllm-ascend官方镜像
 
 ```shell
@@ -93,7 +146,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService负�
 ```
 
 **本文基于A3上典型配置，采用了分离部署模式，每个节点将独立启动一个LocalService负责申请内存，而跟随推理进程启动的LocalService只支持读写数据不提供内存。
-方案的详细介绍请参考[MemCache分离部署文档](../../MemCache+vLLM+A3独立部署案例.md)。**
+方案的详细介绍请参考[MemCache分离部署文档](../../MemCache+vLLM+A3分离部署案例.md)。**
 
 #### 准备 MetaService 配置文件
 
@@ -127,9 +180,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma
 
@@ -158,7 +208,7 @@ python3 mem_scan.py
 echo 3 > /proc/sys/vm/drop_caches
 ```
 
-如仍然较少，可能是内存碎片导致的，需要重启环境恢复。
+如仍然较少，可能是内存碎片导致的，需要重启环境恢复。若为 A3 地址交集导致的可用内存不足（例如 2T 内存仅约 680GB），请参阅[《MemCache 扩大 A3 可用内存空间》](../../../user_guide/deployment_guide/MemCache扩大A3可用内存空间.md)升级 BIOS 扩大可用内存。
 
 假设在上一步中扫描得知环境上至少有600GB可用内存，将如下配置中IP替换为MetaService节点IP，在每个节点上保存为mmc-local-standalone.conf。
 
@@ -171,9 +221,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma

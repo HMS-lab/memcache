@@ -6,6 +6,55 @@
 
 GLM-5.2 是面向长任务时代的旗舰模型。支持真正可用的1M上下文，实测可承载项目级工程上下文，长程任务执行更稳定、工程规范遵循更可靠，开发场景成功率进一步提升。一次任务即可完成“从需求到多端可部署产物”的完整开发链路。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## 部署视图
+
+4 台 A3 节点按 P0、P1、D0、D1 划分，采用**分离部署**：每个节点由独立 LocalService 进程贡献 600GB 内存，vLLM 进程内置的 LocalService Client 不贡献内存（`dram.size = 0`），节点间使用 `device_sdma` 传输；高性能服务与 1M 长序列服务共用同一 MemCache 池，请求经请求转发代理（两类服务各一个）分发到对应 P/D 节点。MetaService 部署在 P0 节点。
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P 节点（P0、P1，A3）"]
+        SP["独立 LocalService 进程<br/>贡献内存 dram.size = 600GB"]:::ls
+        VP["vLLM Prefill 进程<br/>内置 LocalService Client<br/>dram.size = 0"]:::client
+        VP -- "KV Cache 读写" --> SP
+    end
+    subgraph D["D 节点（D0、D1，A3）"]
+        SD["独立 LocalService 进程<br/>贡献内存 dram.size = 600GB"]:::ls
+        VD["vLLM Decode 进程<br/>内置 LocalService Client<br/>dram.size = 0"]:::client
+        VD -- "KV Cache 读写" --> SD
+    end
+    M["MetaService 进程<br/>部署在 P0 节点"]:::meta
+    X["请求转发代理（两类服务各一个）<br/>load_balance_proxy_server_example.py"]:::proxy
+    SP -- "meta_service_url" --> M
+    SD -- "meta_service_url" --> M
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["图例（dram.size = 每进程贡献量）"]
+        direction LR
+        LG1["vLLM 进程内置 Client（每卡一进程）<br/>dram.size = 0，不贡献内存"]:::client
+        LG2["分离部署（每节点一进程）<br/>独立 LocalService 进程贡献内存<br/>dram.size = 每进程贡献量（每节点）"]:::ls
+        LG3["MetaService"]:::meta
+        LG4["请求转发代理"]:::proxy
+    end
+```
+
+| 组件 | 部署位置 | 配置文件 | 关键配置项 |
+| --- | --- | --- | --- |
+| MetaService | P0 节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| 独立 LocalService | 每个节点一个进程 | `mmc-local.conf`（拷贝后修改 `dram.size`） | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（封装为 `start_proxy.sh` 拉起） | 按高性能服务、1M 长序列服务分别配置 `--prefiller-hosts`、`--decoder-hosts` 等 |
+
+> 说明：客户端侧（vLLM 进程）的 `mmc-local.conf` 中 `ock.mmc.local_service.dram.size` 需显式设置为 `0`：该配置项默认值非 0，不设置会使推理进程额外占用 DRAM。
+
 ## 部署准备
 
 ### 前置要求
@@ -177,9 +226,6 @@ ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
