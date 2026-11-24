@@ -64,6 +64,8 @@ plugins:
       enable_creation_date: true
   - minify:
       minify_html: true
+  - blog:
+      post_url_format: "{slug}"
 
 markdown_extensions:
   - attr_list

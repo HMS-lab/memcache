@@ -81,3 +81,4 @@ nav:
       - 社区首页: community/index.md
       - 版本规划: community/Roadmap.md
       - 版本说明: community/release_notes.md
+  - 技术博客: blog/
