@@ -68,10 +68,10 @@ ls /dev/davinci*
 
 # 创建容器，注意权重挂载路径根据真实情况替换，NPU卡数据根据实际情况替换（此处以8卡为例）
 docker run -dit \
-    --name vllm-ascend-memcache \# 依据实际情况配置
+    --name vllm-ascend-memcache \
     --shm-size=500g \
     --net=host \
-    --device /dev/davinci0 \# 依据实际情况配置，执行时删除注释，不要有空格
+    --device /dev/davinci0 \
     --device /dev/davinci1 \
     --device /dev/davinci2 \
     --device /dev/davinci3 \
@@ -88,13 +88,25 @@ docker run -dit \
     -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
     -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
     -v /etc/ascend_install.info:/etc/ascend_install.info \
-    -v /dev/hugepages:/dev/hugepages \# 挂载大页内存
-    -v /data/weights:/root/.cache \# 根据真实情况替换，执行时删除注释，不要有空格
+    -v /dev/hugepages:/dev/hugepages \
+    -v /data/weights:/root/.cache \
     -it $IMAGE bash
 
 # 进入容器
 docker exec -ti vllm-ascend-memcache bash
 ```
+
+容器创建关键参数说明：
+
+- `--name vllm-ascend-memcache`：容器名称，可依据实际情况修改
+- `--shm-size=500g`：容器共享内存大小
+- `--net=host`：使用宿主机网络，便于容器内进程与 MetaService 通信
+- `--device /dev/davinci0` ～ `/dev/davinci7`：挂载的 NPU 设备，依据 `ls /dev/davinci*` 的结果与实际卡数配置
+- `--device /dev/davinci_manager`、`/dev/devmm_svm`、`/dev/hisi_hdc`：昇腾驱动与设备管理所需的设备节点
+- `-v /usr/local/dcmi` 等驱动目录挂载：容器内使用 `npu-smi`、`hccn_tool` 等工具所需
+- `-v /dev/hugepages:/dev/hugepages`：挂载大页内存，供 MemCache 使用
+- `-v /data/weights:/root/.cache`：模型权重挂载目录，需替换为实际权重路径
+- `-it $IMAGE bash`：以交互方式启动容器并进入 bash，其中 IMAGE 为前面导出的镜像名变量
 
 #### 3.3.2 MemCache安装
 
@@ -184,7 +196,7 @@ export PYTHONHASHSEED=0
 export HCCL_BUFFSIZE=1024
 
 python -m vllm.entrypoints.openai.api_server \
-  --model=/root/.cache/DeepSeek-R1-Distill-Qwen-32B-w8a8 \# 修改实际的权重路径
+  --model=/root/.cache/DeepSeek-R1-Distill-Qwen-32B-w8a8 \
   --served-model-name qwen3 \
   --trust-remote-code \
   --async-scheduling \
@@ -196,7 +208,7 @@ python -m vllm.entrypoints.openai.api_server \
   --compilation_config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --additional_config='{"ascend_scheduler_config":{"enabled":false}, "enable_shared_expert_dp":false, "chunked_prefill_for_mla":true}' \
   --gpu-memory-utilization 0.90 \
-  --kv-transfer-config \# 使能MemCache特性
+  --kv-transfer-config \
   '{
       "kv_connector": "AscendStoreConnector",
       "kv_role": "kv_both",
@@ -206,6 +218,15 @@ python -m vllm.entrypoints.openai.api_server \
       }
   }' > log_vllm_memcache.log 2>&1
 ```
+
+关键参数说明：
+
+| 参数 | 说明 |
+|---|---|
+| `MMC_LOCAL_CONFIG_PATH` | 指定 `mmc-local.conf` 配置文件路径 |
+| `ASCEND_RT_VISIBLE_DEVICES` | 服务使用的 NPU 卡号 |
+| `--model` | 模型权重路径，替换为实际路径 |
+| `--kv-transfer-config` | 使能 MemCache 特性，`kv_connector` 用 `AscendStoreConnector`，`backend` 为 `memcache` |
 
 开启MemCache特性的vLLM Ascend服务，在服务的运行日志中会新增External prefix cache hit rate关键字，用于指示MemCache命中率（优先显存命中，显存未命中而内存命中时，统计此命中率）。
 

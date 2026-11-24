@@ -844,12 +844,14 @@ python benchmark_serving_multi_turn.py \
     --model /home/weights/GLM5.1-W8A8 \
     --served-model-name glm-5 \
     --input-file generate_multi_turn.json \
-    --num-clients 16 \                       # 并发数
+    --num-clients 16 \
     --max-active-conversations 16 \
     --no-early-stop \
     --request-timeout-sec 600 \
     -u http://<ip>:<port>                    # proxy脚本启动的ip port
 ```
+
+其中 `--num-clients` 为并发数。
 
 **测试结果**
 

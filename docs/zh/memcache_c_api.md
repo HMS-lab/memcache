@@ -327,6 +327,8 @@ int32_t mmcc_exist(const char *key, uint32_t flags);
 
 判断指定 key 是否存在于分布式内存缓存中。
 
+key 在内存层（HBM/DRAM）存在可读副本，或仅存于 SSD，均判定为存在；元数据存在但无任何可读副本时判定为不存在。key 仅存于 SSD 且预取特性开启时，会异步触发 SSD→DRAM 回温，该动作不影响本接口返回结果。
+
 **参数**
 
 - `key`：数据的键，长度小于256个字节。
@@ -334,8 +336,9 @@ int32_t mmcc_exist(const char *key, uint32_t flags);
 
 **返回值**
 
-- `0`：成功
-- 其他：失败
+- `MMC_OK`（`0`）：key 存在
+- `MMC_UNMATCHED_KEY`（`-3102`）：key 不存在（正常结果，非错误）
+- 其他：失败，如 `MMC_INVALID_PARAM`（`-3000`，key 为空、超长或指针为空）、`MMC_CLIENT_NOT_INIT`（`-3019`）
 
 #### mmcc_batch_query
 
@@ -524,19 +527,22 @@ int32_t mmcc_batch_exist(const char **keys, uint32_t keys_count, int32_t *exist_
 
 **功能**
 
-判断多个键是否存在于 BM 中。
+批量判断多个键是否存在于分布式内存缓存中，存在性判定口径与 `mmcc_exist` 一致。
 
 **参数**
 
 - `keys`：数据键数组，每个键长度小于256个字节。
 - `keys_count`：键的数量。
-- `exist_results`：BM 中键的存在状态列表。
+- `exist_results`：输出的存在状态数组，由调用方分配，长度不小于 `keys_count`；每个元素取值如下：
+    - `MMC_OK`（`0`）：存在
+    - `MMC_UNMATCHED_KEY`（`-3102`）：不存在
+    - `MMC_INVALID_PARAM`（`-3000`）：对应键非法（为空或超长）
 - `flags`：可选标志，保留字段。
 
 **返回值**
 
-- `0`：成功
-- 其他：失败
+- `MMC_OK`（`0`）：请求处理成功，逐键存在状态见 `exist_results`
+- 其他：失败，如 `MMC_INVALID_PARAM`（`-3000`）、`MMC_CLIENT_NOT_INIT`（`-3019`）
 
 #### mmcc_prefetch_keys
 

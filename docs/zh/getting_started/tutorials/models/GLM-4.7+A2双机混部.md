@@ -318,12 +318,14 @@ python benchmark_serving_multi_turn.py \
     --model /data/GLM-4.7-w8a8/ \
     --served-model-name GLM-4.7-w8a8 \
     --input-file generate_multi_turn.json \
-    --num-clients 8 \                        # 并发数
+    --num-clients 8 \
     --max-active-conversations 16 \
     --no-early-stop \
     --request-timeout-sec 600 \
     -u http://<ip>:<port>                    # 推理服务启动的ip port
 ```
+
+其中 `--num-clients` 为并发数。
 
 **A2双机实测结果**
 
