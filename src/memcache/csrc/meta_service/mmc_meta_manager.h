@@ -54,6 +54,8 @@ struct MmcMemMetaDesc {
     uint16_t prot_{0};
     uint8_t priority_{0};
     uint8_t numBlobs_{0};
+    uint8_t fileSlot{0};
+    bool ssdRouteUnavailable{false};
     uint64_t size_{0};
     std::vector<MmcMemBlobDesc> blobs_;
 
@@ -249,7 +251,8 @@ public:
      * @param attachReadLease [in] whether to hold a DRAM read lease for the caller
      */
     Result GetByRank(const std::vector<std::string> &keys, uint64_t operateId, std::vector<MmcMemMetaDesc> &objMetas,
-                     const std::vector<uint64_t> &sizes = {}, bool attachReadLease = true);
+                     const std::vector<uint64_t> &sizes = {}, bool attachReadLease = true,
+                     uint16_t targetMediaType = MEDIA_NONE, uint8_t readerSlot = 0);
 
     /**
      * @brief Update the state
@@ -510,13 +513,13 @@ public:
     bool IsSsdAvailable(uint32_t rank) const
     {
         std::lock_guard<std::mutex> guard(ssdMutex_);
-        return ssdEnabledRanks_.count(rank) > 0;
+        return storageRanks_.count(rank) != 0;
     }
 
     bool IsAnySsdEnabled() const
     {
         std::lock_guard<std::mutex> guard(ssdMutex_);
-        return !ssdEnabledRanks_.empty();
+        return !storageRanks_.empty();
     }
 
     Result ValidateSsdMetadataSeparation(bool separated) const
@@ -563,6 +566,19 @@ public:
      */
     Result BatchLookupStorage(const std::vector<std::string> &keys, std::vector<Result> &results,
                               std::vector<uint64_t> &sizes, uint32_t requestRank);
+
+    bool CanDirectRead(uint32_t readerRank, uint32_t owner, uint8_t readerSlot, uint8_t &slot) const;
+
+    bool SelectDirectStorage(uint32_t rank, uint8_t readerSlot, uint8_t &slot) const
+    {
+        std::lock_guard<std::mutex> guard(ssdMutex_);
+        const auto it = storageRanks_.find(rank);
+        if (readerSlot == 0 || it == storageRanks_.end() || it->second == 0) {
+            return false;
+        }
+        slot = it->second;
+        return true;
+    }
 
 private:
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
@@ -736,10 +752,12 @@ private:
         std::vector<MmcMemMetaDesc> &objMetas;
         uint32_t opRankId;
         uint32_t opSeq;
+        uint16_t targetMediaType = MEDIA_NONE;
+        uint8_t slot{0};
         std::vector<MmcMemObjMetaPtr> objs;                 // 原始下标对应的 key 粒度元数据。
         std::map<uint32_t, std::vector<size_t>> rankGroups; // 按执行 rank 分组的回温 key 下标。
         std::vector<size_t> pendingWaitList;                // 等待其他请求完成回温的 key 下标。
-        std::vector<size_t> deferredLockList;               // 待统一申请读租约的 DRAM 命中项下标。
+        std::vector<size_t> deferredLockList; // 待统一申请读租约的内存和 SSD 直读命中项下标。
 
         // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
         const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
@@ -823,9 +841,7 @@ private:
     void RewarmRankGroup(uint32_t rank, const std::vector<size_t> &indices, const RewarmGroupContext &context,
                          bool attachReadLease = true);
 
-    void AttachReadLocks(const std::vector<std::string> &keys, uint32_t opRankId, uint32_t opSeq,
-                         const std::vector<MmcMemObjMetaPtr> &objs, std::vector<MmcMemMetaDesc> &objMetas,
-                         const std::vector<size_t> &deferredLockList);
+    void AttachReadLocks(GetByRankContext &context);
 
     void PendingWaitAndFill(const std::vector<std::string> &keys, const std::vector<MmcMemObjMetaPtr> &objs,
                             uint32_t opRankId, uint32_t opSeq, std::vector<MmcMemMetaDesc> &objMetas, size_t index,
@@ -885,7 +901,7 @@ private:
     // 由首次成功的存储注册确定，在当前 manager 生命周期内保持固定。
     std::atomic<bool> ssdMetadataSeparated_{false};
     std::atomic<bool> ssdMetadataSeparationResolved_{false};
-    std::unordered_set<uint32_t> ssdEnabledRanks_;
+    std::unordered_map<uint32_t, uint8_t> storageRanks_;
     mutable std::mutex ssdMutex_;
 };
 using MmcMetaManagerPtr = MmcRef<MmcMetaManager>;

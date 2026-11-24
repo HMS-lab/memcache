@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <random>
@@ -303,7 +304,7 @@ Result MmcMetaManager::ResolveAndFillMetaDesc(const std::string &key, uint64_t o
 
 Result MmcMetaManager::GetByRank(const std::vector<std::string> &keys, uint64_t operateId,
                                  std::vector<MmcMemMetaDesc> &objMetas, const std::vector<uint64_t> &sizes,
-                                 bool attachReadLease)
+                                 bool attachReadLease, uint16_t targetMediaType, uint8_t readerSlot)
 {
     const size_t keyCount = keys.size();
     objMetas.resize(keyCount);
@@ -317,6 +318,8 @@ Result MmcMetaManager::GetByRank(const std::vector<std::string> &keys, uint64_t 
     }
     CheckAndEvict(MEDIA_DRAM, 0);
     GetByRankContext context(keys, operateId, objMetas, sizes);
+    context.targetMediaType = targetMediaType;
+    context.slot = readerSlot;
     TP_TRACE_BEGIN(TP_MMC_META_BATCH_GET_CLASSIFY);
     ClassifyAndGroupMetaKeys(context);
     Result classifyRet = MMC_OK;
@@ -343,8 +346,7 @@ Result MmcMetaManager::GetByRank(const std::vector<std::string> &keys, uint64_t 
         rewarmFutures.emplace_back(std::move(future));
     }
     if (attachReadLease) {
-        AttachReadLocks(context.keys, context.opRankId, context.opSeq, context.objs, context.objMetas,
-                        context.deferredLockList);
+        AttachReadLocks(context);
     }
 
     // pending key 在当前请求线程内等待，并共享同一个截止时间。这样既不会占用回暖 worker，
@@ -472,6 +474,12 @@ void MmcMetaManager::PrepareRewarmTask(const std::string &key, size_t index, con
     context.rankGroups[srcBlob->GetDesc().rank_].push_back(index);
 }
 
+bool MmcMetaManager::CanDirectRead(uint32_t readerRank, uint32_t owner, uint8_t readerSlot, uint8_t &slot) const
+{
+    return readerSlot != 0 && metaNetServer_ != nullptr && metaNetServer_->IsSameNode(readerRank, owner) &&
+           SelectDirectStorage(owner, readerSlot, slot);
+}
+
 void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context)
 {
     const std::string &key = context.keys[index];
@@ -506,6 +514,13 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
     MediaType srcMedia = static_cast<MediaType>(lowerBlob->Type());
     MediaType dstMedia = MoveUp(srcMedia);
     if (dstMedia == MEDIA_HBM || dstMedia == MEDIA_NONE) {
+        context.objMetas[index].FillFrom(memObj, lowerBlob);
+        context.deferredLockList.push_back(index);
+        return;
+    }
+
+    if (srcMedia == MEDIA_SSD && static_cast<MediaType>(context.targetMediaType) == MEDIA_HBM &&
+        CanDirectRead(context.opRankId, lowerBlob->GetDesc().rank_, context.slot, context.objMetas[index].fileSlot)) {
         context.objMetas[index].FillFrom(memObj, lowerBlob);
         context.deferredLockList.push_back(index);
         return;
@@ -863,34 +878,60 @@ void MmcMetaManager::RewarmRankGroup(uint32_t rank, const std::vector<size_t> &i
     TP_TRACE_END(TP_MMC_META_BATCH_GET_REWARM_FINALIZE, MMC_OK);
 }
 
-void MmcMetaManager::AttachReadLocks(const std::vector<std::string> &keys, uint32_t opRankId, uint32_t opSeq,
-                                     const std::vector<MmcMemObjMetaPtr> &objs, std::vector<MmcMemMetaDesc> &objMetas,
-                                     const std::vector<size_t> &deferredLockList)
+void MmcMetaManager::AttachReadLocks(GetByRankContext &context)
 {
     TP_TRACE_BEGIN(TP_MMC_META_BATCH_GET_READ_START);
-    for (auto index : deferredLockList) {
-        auto &memObj = objs[index];
+    for (auto index : context.deferredLockList) {
+        const auto &key = context.keys[index];
+        const auto &memObj = context.objs[index];
+        auto &objMeta = context.objMetas[index];
+        // 清除分组阶段填写的元数据，取得读租约后再生成返回结果。
+        objMeta.blobs_.clear();
+        objMeta.numBlobs_ = 0;
+        objMeta.fileSlot = 0;
+        objMeta.ssdRouteUnavailable = false;
         if (memObj == nullptr) {
-            MMC_LOG_WARN("GetByRank: deferred memObj lost for key=" << keys[index]);
+            MMC_LOG_WARN("GetByRank: deferred memObj lost for key=" << key);
             continue;
         }
 
+        // 持对象锁重新选择可读副本，优先使用上层介质。
         std::unique_lock<std::mutex> guard(memObj->Mutex());
         auto classified = ClassifyBlobs(memObj);
         auto &blob = classified.upperBlob != nullptr ? classified.upperBlob : classified.lowerBlob;
         if (blob == nullptr) {
-            MMC_LOG_WARN("GetByRank: no readable blob for deferred key=" << keys[index]);
+            MMC_LOG_WARN("GetByRank: no readable blob for deferred key=" << key);
             continue;
         }
 
-        auto ret = blob->UpdateState(keys[index], opRankId, opSeq, MMC_READ_START);
+        const auto rank = blob->Rank();
+        const bool isSsd = blob->Type() == MEDIA_SSD;
+        uint8_t fileSlot = 0;
+        // 分组后 DRAM 副本可能被淘汰。
+        // 若只剩 SSD，仅在目标为 HBM 且同节点 slot 路由有效时直读。
+        if (isSsd &&
+            (context.targetMediaType != MEDIA_HBM || !CanDirectRead(context.opRankId, rank, context.slot, fileSlot))) {
+            objMeta.ssdRouteUnavailable = true;
+            MMC_LOG_DEBUG("SSD direct route unavailable, key=" << key << ", owner=" << rank
+                                                               << ", reader=" << context.opRankId
+                                                               << ", readerSlot=" << static_cast<uint32_t>(context.slot)
+                                                               << ", targetMedia=" << context.targetMediaType);
+            continue;
+        }
+        auto ret = blob->UpdateState(key, context.opRankId, context.opSeq, MMC_READ_START);
         if (ret != MMC_OK) {
-            MMC_LOG_WARN("GetByRank: deferred READ_START failed for key=" << keys[index] << ", ret=" << ret);
+            MMC_LOG_WARN("GetByRank: deferred READ_START failed for key=" << key << ", ret=" << ret);
             continue;
         }
 
-        objMetas[index].FillFrom(memObj, blob);
-        MmcMetaMetricManager::GetInstance().IncrementGetHitDramCounter(blob->GetDesc().rank_);
+        objMeta.FillFrom(memObj, blob);
+        objMeta.fileSlot = fileSlot;
+        auto &metrics = MmcMetaMetricManager::GetInstance();
+        if (isSsd) {
+            metrics.IncrementGetHitSsdCounter(rank);
+        } else {
+            metrics.IncrementGetHitDramCounter(rank);
+        }
     }
     TP_TRACE_END(TP_MMC_META_BATCH_GET_READ_START, MMC_OK);
 }
@@ -1760,7 +1801,8 @@ Result MmcMetaManager::AddSsdBlob(const std::string &key, const MmcMemBlobDesc &
     }
     std::unique_lock<std::mutex> guard(objMeta->Mutex());
     // SSD 副本不走 allocator 释放，无切块语义，allocSize 显式置 0
-    auto ssdBlob = MmcMakeRef<MmcMemBlob>(desc.rank_, 0, desc.size_, MEDIA_SSD, READABLE, 0);
+    auto ssdBlob = MmcMakeRef<MmcMemBlob>(desc.rank_, 0, desc.size_, MEDIA_SSD, READABLE, 0,
+                                          defaultTtlMs_.load(std::memory_order_relaxed));
     if (ssdBlob == nullptr) {
         MMC_LOG_ERROR("Failed to create SSD blob, key=" << key);
         return MMC_MALLOC_FAILED;
@@ -1986,6 +2028,7 @@ Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo 
         MMC_LOG_ERROR("allocator mount failed, loc rank: " << loc.rank_ << " mediaType_: " << loc.mediaType_);
         return ret;
     }
+
     if (blobList.empty()) {
         return globalAllocator_->Start(loc);
     }
@@ -2045,7 +2088,7 @@ Result MmcMetaManager::Mount(const std::vector<MmcLocation> &locs,
         ssdMetadataSeparated_.store(storageOptions.ssdMetadataSeparated, std::memory_order_release);
         ssdMetadataSeparationResolved_.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> guard(ssdMutex_);
-        ssdEnabledRanks_.insert(locs.front().rank_);
+        storageRanks_.insert_or_assign(locs.front().rank_, storageOptions.slot);
         MMC_LOG_TRACE("Storage enabled for rank=" << locs.front().rank_
                                                   << ", separated=" << storageOptions.ssdMetadataSeparated);
     }
@@ -2207,7 +2250,7 @@ Result MmcMetaManager::Unmount(const MmcLocation &loc, bool deadRank)
         return removeBlobsRet;
     }
     std::lock_guard<std::mutex> guard(ssdMutex_);
-    ssdEnabledRanks_.erase(loc.rank_);
+    storageRanks_.erase(loc.rank_);
     return MMC_OK;
 }
 
@@ -2216,22 +2259,18 @@ Result MmcMetaManager::GetRandomStorageRank(uint32_t preferredRank, uint32_t &st
     if (!IsSsdMetadataSeparated()) {
         return MMC_INVALID_PARAM;
     }
-    std::vector<uint32_t> candidates;
-    {
-        std::lock_guard<std::mutex> guard(ssdMutex_);
-        if (ssdEnabledRanks_.empty()) {
-            return MMC_SSD_NOT_AVAILABLE;
-        }
-        const auto preferred = ssdEnabledRanks_.find(preferredRank);
-        if (preferred != ssdEnabledRanks_.end()) {
-            storageRank = *preferred;
-            return MMC_OK;
-        }
-        candidates.assign(ssdEnabledRanks_.begin(), ssdEnabledRanks_.end());
+    std::lock_guard<std::mutex> guard(ssdMutex_);
+    if (storageRanks_.empty()) {
+        return MMC_SSD_NOT_AVAILABLE;
+    }
+    const auto preferred = storageRanks_.find(preferredRank);
+    if (preferred != storageRanks_.end()) {
+        storageRank = preferred->first;
+        return MMC_OK;
     }
 
-    std::uniform_int_distribution<size_t> distribution(0, candidates.size() - 1U);
-    storageRank = candidates[distribution(g_storageRankRng)];
+    std::uniform_int_distribution<size_t> distribution(0, storageRanks_.size() - 1U);
+    storageRank = std::next(storageRanks_.cbegin(), distribution(g_storageRankRng))->first;
     return MMC_OK;
 }
 

@@ -143,6 +143,7 @@ typedef struct {
     char configFilePath[PATH_MAX_SIZE];
     char bmIpPortDomain[DISCOVERY_URL_SIZE]; // original (domain) form of config_store_url, for periodic re-resolution
     char tag[MMC_TAG_SIZE];
+    bool reserved; // Retains the local service configuration layout.
 } mmc_local_service_config_t;
 
 typedef struct {

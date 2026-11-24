@@ -133,7 +133,7 @@ TEST_F(TestUbsIoEnabled, PutAndGetWithUbsIoFallback)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -216,7 +216,7 @@ TEST_F(TestUbsIoEnabled, BatchGetWithUbsIoFallback)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -317,7 +317,7 @@ TEST_F(TestUbsIoEnabled, ExistOperationsWithUbsIo)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -399,7 +399,7 @@ TEST_F(TestUbsIoEnabled, QueryOperationsWithUbsIo)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -484,7 +484,7 @@ TEST_F(TestUbsIoEnabled, UbsIoFallbackWhenMemcacheFull)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -572,7 +572,7 @@ TEST_F(TestUbsIoEnabled, UbsIoDisabledCompare)
     mmc_local_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;

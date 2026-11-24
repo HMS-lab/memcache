@@ -42,6 +42,7 @@ smemAccHttpServerRegisterHandlerFunc MFAccApi::gSmemAccHttpServerRegisterHandler
 smemAccLinkRetainFunc MFAccApi::gSmemAccLinkRetain = nullptr;
 smemAccLinkReleaseFunc MFAccApi::gSmemAccLinkRelease = nullptr;
 smemAccLinkIdFunc MFAccApi::gSmemAccLinkId = nullptr;
+smemAccLinkGetRemoteIpPortFunc MFAccApi::gSmemAccLinkGetRemoteIpPort = nullptr;
 smemAccLinkSetContextFunc MFAccApi::gSmemAccLinkSetContext = nullptr;
 smemAccLinkGetContextFunc MFAccApi::gSmemAccLinkGetContext = nullptr;
 smemAccLinkSendFunc MFAccApi::gSmemAccLinkSend = nullptr;
@@ -81,6 +82,8 @@ Result MFAccApi::LoadAllSymbols()
     DL_LOAD_SYM(gSmemAccLinkRetain, smemAccLinkRetainFunc, gSmemHandle, "smem_acc_link_retain");
     DL_LOAD_SYM(gSmemAccLinkRelease, smemAccLinkReleaseFunc, gSmemHandle, "smem_acc_link_release");
     DL_LOAD_SYM(gSmemAccLinkId, smemAccLinkIdFunc, gSmemHandle, "smem_acc_link_id");
+    DL_LOAD_SYM(gSmemAccLinkGetRemoteIpPort, smemAccLinkGetRemoteIpPortFunc, gSmemHandle,
+                "smem_acc_link_get_remote_ip_port");
     DL_LOAD_SYM(gSmemAccLinkSetContext, smemAccLinkSetContextFunc, gSmemHandle, "smem_acc_link_set_context");
     DL_LOAD_SYM(gSmemAccLinkGetContext, smemAccLinkGetContextFunc, gSmemHandle, "smem_acc_link_get_context");
     DL_LOAD_SYM(gSmemAccLinkSend, smemAccLinkSendFunc, gSmemHandle, "smem_acc_link_send_v2");
@@ -142,6 +145,7 @@ void MFAccApi::ClearAllSymbols()
     gSmemAccLinkRetain = nullptr;
     gSmemAccLinkRelease = nullptr;
     gSmemAccLinkId = nullptr;
+    gSmemAccLinkGetRemoteIpPort = nullptr;
     gSmemAccLinkSetContext = nullptr;
     gSmemAccLinkGetContext = nullptr;
     gSmemAccLinkSend = nullptr;

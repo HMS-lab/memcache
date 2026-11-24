@@ -23,14 +23,11 @@
 constexpr int32_t K_MOCK_UBSIO_ERROR = -1;
 constexpr int32_t K_MOCK_UBSIO_NOT_FOUND = 7;
 constexpr uint32_t K_NULL_TERMINATOR_SIZE = 1;
+constexpr uint8_t K_MOCK_UBSIO_MAX_LOCAL_FILE_SLOT = 16;
 
 // 全局存储模拟
 std::map<std::string, std::string> gUbsioStorage;
 std::mutex gUbsioMutex;
-
-// 存储分配的内存，以便后续释放
-std::vector<void *> gAllocatedBuffers;
-std::mutex gBufferMutex;
 
 // UBS IO meta event types
 typedef struct {
@@ -48,12 +45,31 @@ extern "C" int32_t UbsioKvCacheInit(int32_t deviceId)
     return 0;
 }
 
-extern "C" int32_t UbsioGetUnderFsType(UbsioUnderFsType *type)
+extern "C" int32_t UbsioKvCacheRegisterMem(void *, size_t)
 {
-    if (type == nullptr) {
+    return 0;
+}
+
+extern "C" int32_t UbsioKvCacheUnregisterMem(void *, size_t)
+{
+    return 0;
+}
+
+namespace {
+UbsioInitInfo gInitInfo{UBSIO_UNDERFS_SHARED, 0, 0};
+}
+
+extern "C" void MockUbsioSetInitInfo(UbsioUnderFsType type, uint8_t slot, uint8_t enabled)
+{
+    gInitInfo = {type, slot, enabled};
+}
+
+extern "C" int32_t UbsioGetInitInfo(UbsioInitInfo *info)
+{
+    if (info == nullptr) {
         return K_MOCK_UBSIO_ERROR;
     }
-    *type = UBSIO_UNDERFS_SHARED;
+    *info = gInitInfo;
     return 0;
 }
 
@@ -185,7 +201,7 @@ extern "C" int32_t UbsioKvCacheBatchGet(const char **keys, uint32_t keys_count, 
 
     std::lock_guard<std::mutex> lock(gUbsioMutex);
     for (uint32_t i = 0; i < keys_count; ++i) {
-        if (keys[i] == nullptr) {
+        if (keys[i] == nullptr || bufs[i] == nullptr) {
             results[i] = -1;
             continue;
         }
@@ -198,24 +214,11 @@ extern "C" int32_t UbsioKvCacheBatchGet(const char **keys, uint32_t keys_count, 
         }
 
         const std::string &value = it->second;
-        // UBSIO为buf分配内存
-        void *allocatedBuf = malloc(value.size() + 1);
-        if (allocatedBuf == nullptr) {
-            results[i] = -1;
+        if (lengths[i] < value.size()) {
+            results[i] = K_MOCK_UBSIO_ERROR;
             continue;
         }
-
-        memcpy(allocatedBuf, value.c_str(), value.size());
-        static_cast<char *>(allocatedBuf)[value.size()] = '\0';
-
-        // 存储分配的内存
-        {
-            std::lock_guard<std::mutex> bufLock(gBufferMutex);
-            gAllocatedBuffers.push_back(allocatedBuf);
-        }
-
-        // 设置返回值
-        bufs[i] = allocatedBuf;
+        memcpy(bufs[i], value.data(), value.size());
         lengths[i] = value.size();
         results[i] = 0;
     }
@@ -321,50 +324,28 @@ extern "C" int32_t UbsioKvCacheBatchStat(const char **keys, uint32_t keysCount, 
 }
 
 // 批量释放地址函数
-extern "C" int32_t UbsioKvCacheBatchFree(void **bufs, uint32_t keys_count)
+extern "C" int32_t UbsioKvCacheBatchFree(void **bufs, uint32_t keysCount)
 {
-    if (bufs == nullptr) {
-        return -1;
-    }
-
-    std::lock_guard<std::mutex> bufLock(gBufferMutex);
-    for (uint32_t i = 0; i < keys_count; ++i) {
-        if (bufs[i] != nullptr) {
-            // 释放分配的内存
-            free(bufs[i]);
-
-            // 从跟踪列表中移除
-            auto it = std::find(gAllocatedBuffers.begin(), gAllocatedBuffers.end(), bufs[i]);
-            if (it != gAllocatedBuffers.end()) {
-                gAllocatedBuffers.erase(it);
-            }
-        }
-    }
-    return 0;
+    return bufs != nullptr && keysCount != 0 ? 0 : K_MOCK_UBSIO_ERROR;
 }
 
-// 退出清理函数
 extern "C" int32_t UbsioKvCacheExit()
 {
     return 0;
 }
 
 // 批量直接读取函数（带HBM）
-extern "C" int32_t UbsioKvCacheBatchGetDirect(const char **keys, uint32_t keys_count, void ***bufs, size_t **lengths,
-                                              uint32_t lengths_rows, uint32_t lengths_cols, int *results,
-                                              uint32_t flags)
+extern "C" int32_t UbsioKvCacheBatchGetDirect(const char *const *keys, uint32_t count, const uint8_t *ownerSlots,
+                                              void *const *const *buffers, const size_t *const *lengths,
+                                              const uint32_t *iovCounts, int *results)
 {
-    (void)flags;
-    (void)bufs;
-    (void)lengths;
-    (void)lengths_rows;
-    (void)lengths_cols;
-    if (keys == nullptr || results == nullptr) {
-        return -1;
+    if (!keys || !ownerSlots || !buffers || !lengths || !iovCounts || !results) {
+        return K_MOCK_UBSIO_ERROR;
     }
-
-    // 简化实现，标记所有为成功
-    for (uint32_t i = 0; i < keys_count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ownerSlots[i] == 0 || ownerSlots[i] > K_MOCK_UBSIO_MAX_LOCAL_FILE_SLOT || iovCounts[i] == 0) {
+            return K_MOCK_UBSIO_ERROR;
+        }
         results[i] = 0;
     }
     return 0;

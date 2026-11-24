@@ -24,25 +24,7 @@
 namespace ock {
 namespace mmc {
 
-using ubsio_client_initFunc = int32_t (*)(int32_t);
-using ubsio_putFunc = int32_t (*)(const char *, void *, size_t, uint32_t);
-using ubsio_getFunc = int32_t (*)(const char *, void *, size_t, uint32_t);
-using ubsio_existFunc = bool (*)(const char *, uint32_t);
-using ubsio_deleteFunc = int32_t (*)(const char *, uint32_t);
-using ubsio_get_lengthFunc = int32_t (*)(const char *, size_t *, uint32_t);
-using ubsio_batch_putFunc = int32_t (*)(const char **, uint32_t, void **, size_t *, int *, uint32_t);
-using ubsio_batch_getFunc = int32_t (*)(const char **, uint32_t, void **, size_t *, int *, uint32_t);
-using ubsio_batch_get_hbmFunc = int32_t (*)(const char **, uint32_t, void ***, size_t **, uint32_t, uint32_t, int *,
-                                            uint32_t);
-using ubsio_batch_existFunc = int32_t (*)(const char **, uint32_t, bool *, uint32_t);
-using ubsio_batch_deleteFunc = int32_t (*)(const char **, uint32_t, int32_t *, uint32_t);
-using ubsio_batch_get_lengthFunc = int32_t (*)(const char **, uint32_t, size_t *, int32_t *, uint32_t);
-using UbsioBatchStatFunc = int32_t (*)(const char **, uint32_t, UbsioKvBatchStat *, uint32_t);
-using ubsio_batch_free_addressFunc = int32_t (*)(void **, uint32_t);
-using ubsio_get_resource_infoFunc = int32_t (*)(UbsioResourceInfo *);
-using UbsioGetUnderFsTypeFunc = int32_t (*)(UbsioUnderFsType *);
-
-// UBS IO metadata event callback types (C ABI for cross-so stability)
+// UBS IO metadata event types (C ABI for cross-so stability)
 enum UbsioMetaEventTypeC {
     UBSIO_META_RECOVER_C = 0,
     UBSIO_META_DELETE_C = 1,
@@ -54,8 +36,6 @@ typedef struct {
     uint32_t keyLen;
 } UbsioMetaEventC;
 
-typedef void (*UbsioMetaEventCallbackC)(void *context, const UbsioMetaEventC *events, uint32_t count);
-
 constexpr uint32_t UBSIO_KV_MAX_KEY_SIZE = 256;
 
 typedef struct {
@@ -65,10 +45,30 @@ typedef struct {
     uint64_t valueLen;               /* Object value length in bytes. */
 } UbsioKvKeyInfo;
 
-using ubsio_register_meta_event_callbackFunc = int32_t (*)(UbsioMetaEventCallbackC callback, void *context);
-using ubsio_kv_cache_exitFunc = void (*)();
-using ubsio_scan_keyFunc = int32_t (*)(const UbsioKvKeyInfo **items, uint64_t *count, bool *hasMore);
-using ubsio_free_scan_key_resultFunc = void (*)(const UbsioKvKeyInfo **items);
+using ubsioMetaEventCallbackFunc = void (*)(void *context, const UbsioMetaEventC *events, uint32_t count);
+using ubsioClientInitFunc = int32_t (*)(int32_t);
+using ubsioPutFunc = int32_t (*)(const char *, void *, size_t, uint32_t);
+using ubsioGetFunc = int32_t (*)(const char *, void *, size_t, uint32_t);
+using ubsioExistFunc = bool (*)(const char *, uint32_t);
+using ubsioDeleteFunc = int32_t (*)(const char *, uint32_t);
+using ubsioGetLengthFunc = int32_t (*)(const char *, size_t *, uint32_t);
+using ubsioBatchPutFunc = int32_t (*)(const char **, uint32_t, void **, size_t *, int *, uint32_t);
+using ubsioBatchGetFunc = int32_t (*)(const char **, uint32_t, void **, size_t *, int *, uint32_t);
+using ubsioBatchGetWithHbmFunc = int32_t (*)(const char *const *, uint32_t, const uint8_t *, void *const *const *,
+                                             const size_t *const *, const uint32_t *, int *);
+using ubsioBatchExistFunc = int32_t (*)(const char **, uint32_t, bool *, uint32_t);
+using ubsioBatchDeleteFunc = int32_t (*)(const char **, uint32_t, int32_t *, uint32_t);
+using ubsioBatchGetLengthFunc = int32_t (*)(const char **, uint32_t, size_t *, int32_t *, uint32_t);
+using ubsioBatchStatFunc = int32_t (*)(const char **, uint32_t, UbsioKvBatchStat *, uint32_t);
+using ubsioBatchFreeAddressFunc = int32_t (*)(void **, uint32_t);
+using ubsioGetResourceInfoFunc = int32_t (*)(UbsioResourceInfo *);
+using ubsioGetInitInfoFunc = int32_t (*)(UbsioInitInfo *);
+using ubsioRegisterMemFunc = int32_t (*)(void *, size_t);
+using ubsioUnregisterMemFunc = int32_t (*)(void *, size_t);
+using ubsioRegisterMetaEventCallbackFunc = int32_t (*)(ubsioMetaEventCallbackFunc callback, void *context);
+using ubsioKvCacheExitFunc = void (*)();
+using ubsioScanKeyFunc = int32_t (*)(const UbsioKvKeyInfo **items, uint64_t *count, bool *hasMore);
+using ubsioFreeScanKeyResultFunc = void (*)(const UbsioKvKeyInfo **items);
 
 class DlUbsioApi {
 public:
@@ -77,12 +77,9 @@ public:
 
     static Result UbsioClientInit(int32_t deviceId, const std::string &confPath = "");
 
-    static inline Result UbsioGetUnderFsType(UbsioUnderFsType &type)
+    static Result UbsioGetInitInfo(UbsioInitInfo &info)
     {
-        if (pUbsioGetUnderFsType == nullptr) {
-            return MMC_NOT_INITIALIZED;
-        }
-        return pUbsioGetUnderFsType(&type);
+        return pUbsioGetInitInfo ? pUbsioGetInitInfo(&info) : MMC_NOT_INITIALIZED;
     }
 
     static inline Result UbsioPut(const char *key, void *buf, size_t length, uint32_t flags)
@@ -143,13 +140,13 @@ public:
         return pUbsioBatchGet(keys, keys_count, bufs, lengths, results, flags);
     }
 
-    static inline Result UbsioBatchGetWithHBM(const char **keys, uint32_t keys_count, void ***bufs, size_t **lengths,
-                                              uint32_t lengthsRows, uint32_t lengthsCols, int *results, uint32_t flags)
+    static Result UbsioBatchGetWithHBM(const char *const *keys, uint32_t keysCount, const uint8_t *ownerSlots,
+                                       void *const *const *buffers, const size_t *const *lengths,
+                                       const uint32_t *iovCounts, int *results)
     {
-        if (pUbsioBatchGetWithHBM == nullptr) {
-            return MMC_NOT_INITIALIZED;
-        }
-        return pUbsioBatchGetWithHBM(keys, keys_count, bufs, lengths, lengthsRows, lengthsCols, results, flags);
+        return pUbsioBatchGetWithHBM
+                   ? pUbsioBatchGetWithHBM(keys, keysCount, ownerSlots, buffers, lengths, iovCounts, results)
+                   : MMC_NOT_INITIALIZED;
     }
 
     static inline Result UbsioBatchExist(const char **keys, uint32_t keys_count, bool *results, uint32_t flags)
@@ -193,7 +190,7 @@ public:
         return pUbsioBatchFreeAddress(bufs, keys_count);
     }
 
-    static inline Result UbsioRegisterMetaEventCallback(UbsioMetaEventCallbackC callback, void *context)
+    static inline Result UbsioRegisterMetaEventCallback(ubsioMetaEventCallbackFunc callback, void *context)
     {
         if (pUbsioRegisterMetaEventCallback == nullptr) {
             MMC_LOG_ERROR("UbsioRegisterMetaEventCallback not loaded");
@@ -227,32 +224,50 @@ public:
         pUbsioKvCacheFreeScanKeyResult(items);
     }
 
+    static inline Result UbsioRegisterMem(void *addr, size_t length)
+    {
+        if (pUbsioRegisterMem == nullptr) {
+            return MMC_NOT_INITIALIZED;
+        }
+        return pUbsioRegisterMem(addr, length);
+    }
+
+    static inline Result UbsioUnregisterMem(void *addr, size_t length)
+    {
+        if (pUbsioUnregisterMem == nullptr) {
+            return MMC_NOT_INITIALIZED;
+        }
+        return pUbsioUnregisterMem(addr, length);
+    }
+
 private:
     static std::mutex gMutex;
     static bool gLoaded;
     static void *ubsioHandle;
     static const std::string gUbsioLibName;
 
-    static ubsio_client_initFunc pUbsioClientInit;
-    static ubsio_putFunc pUbsioPut;
-    static ubsio_getFunc pUbsioGet;
-    static ubsio_existFunc pUbsioExist;
-    static ubsio_deleteFunc pUbsioDelete;
-    static ubsio_get_lengthFunc pUbsioGetLength;
-    static ubsio_batch_putFunc pUbsioBatchPut;
-    static ubsio_batch_getFunc pUbsioBatchGet;
-    static ubsio_batch_get_hbmFunc pUbsioBatchGetWithHBM;
-    static ubsio_batch_existFunc pUbsioBatchExist;
-    static ubsio_batch_deleteFunc pUbsioBatchDelete;
-    static ubsio_batch_get_lengthFunc pUbsioBatchGetLength;
-    static UbsioBatchStatFunc pUbsioBatchStat;
-    static ubsio_batch_free_addressFunc pUbsioBatchFreeAddress;
-    static ubsio_register_meta_event_callbackFunc pUbsioRegisterMetaEventCallback;
-    static ubsio_kv_cache_exitFunc pUbsioKvCacheExit;
-    static ubsio_get_resource_infoFunc pUbsioGetResourceInfo;
-    static UbsioGetUnderFsTypeFunc pUbsioGetUnderFsType;
-    static ubsio_scan_keyFunc pUbsioKvCacheScanKey;
-    static ubsio_free_scan_key_resultFunc pUbsioKvCacheFreeScanKeyResult;
+    static ubsioClientInitFunc pUbsioClientInit;
+    static ubsioPutFunc pUbsioPut;
+    static ubsioGetFunc pUbsioGet;
+    static ubsioExistFunc pUbsioExist;
+    static ubsioDeleteFunc pUbsioDelete;
+    static ubsioGetLengthFunc pUbsioGetLength;
+    static ubsioBatchPutFunc pUbsioBatchPut;
+    static ubsioBatchGetFunc pUbsioBatchGet;
+    static ubsioBatchGetWithHbmFunc pUbsioBatchGetWithHBM;
+    static ubsioBatchExistFunc pUbsioBatchExist;
+    static ubsioBatchDeleteFunc pUbsioBatchDelete;
+    static ubsioBatchGetLengthFunc pUbsioBatchGetLength;
+    static ubsioBatchStatFunc pUbsioBatchStat;
+    static ubsioBatchFreeAddressFunc pUbsioBatchFreeAddress;
+    static ubsioRegisterMetaEventCallbackFunc pUbsioRegisterMetaEventCallback;
+    static ubsioKvCacheExitFunc pUbsioKvCacheExit;
+    static ubsioGetResourceInfoFunc pUbsioGetResourceInfo;
+    static ubsioGetInitInfoFunc pUbsioGetInitInfo;
+    static ubsioScanKeyFunc pUbsioKvCacheScanKey;
+    static ubsioFreeScanKeyResultFunc pUbsioKvCacheFreeScanKeyResult;
+    static ubsioRegisterMemFunc pUbsioRegisterMem;
+    static ubsioUnregisterMemFunc pUbsioUnregisterMem;
 };
 } // namespace mmc
 } // namespace ock

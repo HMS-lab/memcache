@@ -524,6 +524,7 @@ public:
                 SafeCopy(envNodeRole, config.role, PROTOCOL_SIZE);
             }
         }
+        config.reserved = false;
         if (GetBool(ConfConstant::OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT)) {
             config.flags |= SMEM_BM_FLAG_DRAM_BEST_EFFORT;
         }

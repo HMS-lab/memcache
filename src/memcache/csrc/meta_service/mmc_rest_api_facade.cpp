@@ -955,8 +955,8 @@ Result MmcRestApiFacade::BuildPrometheusMetrics(bool serviceReady, std::string &
     AppendMetricValue(oss, "memcache_flush_bytes_total", metricSnapshot.asyncFlushBlobBytes);
     AppendMetricHeader(oss, "memcache_get_hits_dram_total", "Total number of Get hits served from DRAM", "counter");
     AppendMetricValue(oss, "memcache_get_hits_dram_total", metricSnapshot.getHitDramCount);
-    AppendMetricHeader(oss, "memcache_get_hits_ssd_total", "Total number of Get hits served from SSD (rewarm)",
-                       "counter");
+    AppendMetricHeader(oss, "memcache_get_hits_ssd_total",
+                       "Total number of Get hits served from SSD (direct read or rewarm)", "counter");
     AppendMetricValue(oss, "memcache_get_hits_ssd_total", metricSnapshot.getHitSsdCount);
     AppendMetricHeader(oss, "memcache_query_hit_keys_total", "Total number of keys hit by Query and BatchQuery",
                        "counter");

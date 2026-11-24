@@ -14,7 +14,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <memory>
 #include <thread>
 
 #include "mmc_common_includes.h"
@@ -201,7 +200,7 @@ private:
     Result RegisterBatchAllocBlobs(const std::string &key, const std::vector<MmcMemBlobDesc> &blobs, uint64_t operateId,
                                    uintptr_t &gva);
     void WaitFeatures(std::vector<std::tuple<uint32_t, uint32_t, std::future<int32_t>>> &futures,
-                      std::vector<int> &batchResult);
+                      std::vector<int> &batchResult, const std::vector<size_t> &sortedNdsIndices = {});
     Result SyncUpdateState(const BatchUpdateRequest &updateRequest, const std::string &opName,
                            BatchUpdateResponse &updateResponse);
     void AsyncUpdateState(BatchUpdateRequest &updateRequest, const std::string &opName);
@@ -223,18 +222,9 @@ private:
     Result ExecuteConcurrently(const std::vector<void *> &gvas, const std::vector<void *> &buffers,
                                const std::vector<size_t> &sizes, bool isPut, MediaType mediaType, size_t chunkSize);
 
-    // UBS IO相关数据结构，保留供后续 SSD→DRAM 回暖使用
-    struct UbsIoBatchGetData {
-        const std::vector<std::string> &keys;
-        const std::vector<MmcBufferArray> &bufArrs;
-        std::vector<int> &batchResult;
-        std::vector<std::string> &ubsIoKeys;
-        std::vector<void *> &bufs;
-        std::vector<std::string> &fallbackKeys;
-        std::vector<mmc_buffer> &fallbackBuffers;
-    };
-
-    void ProcessUbsIoBatchGetWithHBM(UbsIoBatchGetData &data);
+    void ProcessNdsDirectRead(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
+                              std::vector<int> &batchResult, const std::vector<size_t> &ndsIndices,
+                              const std::vector<uint8_t> &slots = {});
 
 private:
     static std::mutex gClientHandlerMtx;

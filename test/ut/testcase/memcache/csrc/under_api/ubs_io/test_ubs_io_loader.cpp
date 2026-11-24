@@ -25,9 +25,9 @@ int32_t UnusedInit(int32_t)
 
 void UnusedExit() {}
 
-void *LoadWithoutUnderFsTypeQuery(void *, const char *name)
+void *LoadWithoutInitInfoQuery(void *, const char *name)
 {
-    if (std::strcmp(name, "UbsioGetUnderFsType") == 0) {
+    if (std::strcmp(name, "UbsioGetInitInfo") == 0) {
         return nullptr;
     }
     if (std::strcmp(name, "UbsioKvCacheExit") == 0) {
@@ -37,18 +37,18 @@ void *LoadWithoutUnderFsTypeQuery(void *, const char *name)
 }
 } // namespace
 
-TEST(UbsIoLoaderTest, MissingUnderFsTypeSymbolRejectsLibrary)
+TEST(UbsIoLoaderTest, MissingInitInfoSymbolRejectsLibrary)
 {
     DlUbsioApi::CleanupLibrary();
     int handleStorage = 0;
     void *handle = &handleStorage;
     MOCKER(static_cast<void *(*)(const char *, int)>(dlopen)).stubs().will(returnValue(handle));
-    MOCKER(static_cast<void *(*)(void *, const char *)>(dlsym)).stubs().will(invoke(LoadWithoutUnderFsTypeQuery));
+    MOCKER(static_cast<void *(*)(void *, const char *)>(dlsym)).stubs().will(invoke(LoadWithoutInitInfoQuery));
     MOCKER(static_cast<int (*)(void *)>(dlclose)).expects(once()).with(eq(handle)).will(returnValue(0));
     EXPECT_EQ(DlUbsioApi::LoadLibrary(), MMC_ERROR);
-    UbsioUnderFsType type = UBSIO_UNDERFS_BUTT;
-    EXPECT_EQ(DlUbsioApi::UbsioGetUnderFsType(type), MMC_NOT_INITIALIZED);
-    EXPECT_EQ(type, UBSIO_UNDERFS_BUTT);
+    UbsioInitInfo info{UBSIO_UNDERFS_BUTT, 0, 0};
+    EXPECT_EQ(DlUbsioApi::UbsioGetInitInfo(info), MMC_NOT_INITIALIZED);
+    EXPECT_EQ(info.underFsType, UBSIO_UNDERFS_BUTT);
     DlUbsioApi::CleanupLibrary();
     GlobalMockObject::verify();
 }

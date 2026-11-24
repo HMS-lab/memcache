@@ -112,7 +112,7 @@ TEST_F(TestMmcServiceError, metaService)
     mmc_meta_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = INFO_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;
@@ -247,7 +247,7 @@ TEST_F(TestMmcServiceError, metaServiceRebuild)
     mmc_meta_service_t local_service = mmcs_local_service_start(&localServiceConfig);
     ASSERT_TRUE(local_service != nullptr);
 
-    mmc_client_config_t clientConfig;
+    mmc_client_config_t clientConfig{};
     clientConfig.logLevel = ERROR_LEVEL;
     clientConfig.tlsConfig.tlsEnable = false;
     clientConfig.rankId = 0;

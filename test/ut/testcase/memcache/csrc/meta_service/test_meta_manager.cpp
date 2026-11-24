@@ -15,9 +15,11 @@
 #include <iostream>
 #include <limits>
 #include <thread>
+#include <utility>
 #include "gtest/gtest.h"
 #include "mmc_meta_manager.h"
 #include "mmc_meta_mgr_proxy.h"
+#include "mmc_meta_service.h"
 #include "mmc_def.h"
 #include "mmc_ref.h"
 
@@ -36,6 +38,21 @@ public:
     void TearDown() override;
 
 protected:
+    static void AttachDeferredRead(MmcMetaManagerPtr &manager, const std::string &key, uint64_t operateId,
+                                   const MmcMemObjMetaPtr &object, MmcMemMetaDesc &meta, MediaType target, uint8_t slot)
+    {
+        const std::vector<std::string> keys{key};
+        const std::vector<uint64_t> sizes;
+        std::vector<MmcMemMetaDesc> metas{meta};
+        MmcMetaManager::GetByRankContext context(keys, operateId, metas, sizes);
+        context.objs.front() = object;
+        context.deferredLockList.push_back(0);
+        context.targetMediaType = target;
+        context.slot = slot;
+        manager->AttachReadLocks(context);
+        meta = std::move(metas.front());
+    }
+
     // 桥接访问 MmcMetaManager 私有成员（TestMmcMetaManager 是 friend）
     static auto &MetaContainer(MmcRef<MmcMetaManager> &mgr)
     {
@@ -450,6 +467,64 @@ TEST_F(TestMmcMetaManager, StorageSeparationIsResolvedBySuccessfulStorageMount)
         EXPECT_EQ(manager->IsSsdMetadataSeparated(), separated);
         manager->Stop();
     }
+}
+
+TEST_F(TestMmcMetaManager, FileRouteReturnsOwnersSlot)
+{
+    constexpr uint32_t ownerRank = 9;
+    constexpr uint8_t readerSlot = 1;
+    constexpr uint8_t ownerSlot = MAX_LOCAL_FILE_SLOT;
+    auto manager = MmcMakeRef<MmcMetaManager>(2000, 70, 60);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    const MmcLocation location{ownerRank, MEDIA_DRAM};
+    ASSERT_EQ(manager->Mount({location}, {{4096, SIZE_32K}}, blobs, StorageOptions{true, false, ownerSlot}), MMC_OK);
+    uint8_t slot = 0;
+    EXPECT_FALSE(manager->SelectDirectStorage(ownerRank, 0, slot));
+    EXPECT_TRUE(manager->SelectDirectStorage(ownerRank, readerSlot, slot));
+    EXPECT_EQ(slot, ownerSlot);
+    EXPECT_TRUE(manager->IsSsdAvailable(ownerRank));
+    ASSERT_EQ(manager->Unmount(location), MMC_OK);
+    EXPECT_FALSE(manager->IsSsdAvailable(ownerRank));
+    EXPECT_FALSE(manager->SelectDirectStorage(ownerRank, readerSlot, slot));
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DeferredReadRevalidatesSsdAfterDramEviction)
+{
+    constexpr uint32_t owner = 0;
+    constexpr uint8_t readerSlot = 1;
+    constexpr uint8_t ownerSlot = MAX_LOCAL_FILE_SLOT;
+    constexpr uint64_t gva = 4096;
+    const std::string key = "deferred_read_after_dram_eviction";
+    const auto operateId = GenerateOperateId(owner);
+    auto manager = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    manager->SetMetaNetServer(MmcMakeRef<MetaNetServer>(nullptr));
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    ASSERT_EQ(manager->Mount({{owner, MEDIA_DRAM}}, {{gva, SIZE_32K}}, blobs, StorageOptions{true, false, ownerSlot}),
+              MMC_OK);
+
+    auto object = MmcMakeRef<MmcMemObjMeta>();
+    auto dram = MmcMakeRef<MmcMemBlob>(owner, gva, SIZE_32K, MEDIA_DRAM, READABLE, SIZE_32K);
+    auto ssd = MmcMakeRef<MmcMemBlob>(owner, 0, SIZE_32K, MEDIA_SSD, READABLE, 0);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+
+    MmcMemMetaDesc meta;
+    meta.FillFrom(object, dram);
+    AttachDeferredRead(manager, key, operateId, object, meta, MEDIA_DRAM, readerSlot);
+    EXPECT_TRUE(meta.ssdRouteUnavailable);
+    EXPECT_TRUE(meta.blobs_.empty());
+
+    meta.FillFrom(object, dram);
+    AttachDeferredRead(manager, key, operateId, object, meta, MEDIA_HBM, readerSlot);
+    const auto seq = GetSequenceByOperateId(operateId);
+    ASSERT_EQ(meta.blobs_.size(), 1U);
+    EXPECT_EQ(meta.blobs_.front().mediaType_, MEDIA_SSD);
+    EXPECT_EQ(meta.fileSlot, ownerSlot);
+    EXPECT_TRUE(ssd->HasLease(owner, seq));
+    EXPECT_EQ(ssd->UpdateState(key, owner, seq, MMC_READ_FINISH), MMC_OK);
+    manager->Stop();
 }
 
 TEST_F(TestMmcMetaManager, GetRandomStorageRankUsesStorageRegistration)

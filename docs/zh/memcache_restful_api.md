@@ -301,7 +301,7 @@ memcache_flush_bytes_total 0
 # HELP memcache_get_hits_dram_total Total number of Get hits served from DRAM
 # TYPE memcache_get_hits_dram_total counter
 memcache_get_hits_dram_total 0
-# HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (rewarm)
+# HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (direct read or rewarm)
 # TYPE memcache_get_hits_ssd_total counter
 memcache_get_hits_ssd_total 0
 # HELP memcache_rewarm_total Total number of SSD->DRAM rewarm operations
@@ -435,7 +435,7 @@ memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/dis
 | `memcache_flush_blobs_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | 异步 flush 写入 SSD 的 blob 总数；支持 per-rank |
 | `memcache_flush_bytes_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | 异步 flush 写入 SSD 的字节总数；支持 per-rank |
 | `memcache_get_hits_dram_total` | counter | — | `MmcMetaMetricSnapshot::getHitDramCount` | Get 直接命中可读块（HBM/DRAM）返回的 key 数，不触发回温；支持 per-rank |
-| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 且回温成功后由回温目标块返回的 key 数；回温失败不计入（计入 `rewarm_failed_total`）；支持 per-rank |
+| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 后成功取得直读租约或成功回温的 key 数，支持 per-rank |
 | `memcache_rewarm_total` | counter | — | `MmcMetaMetricSnapshot::rewarmCount` | SSD→DRAM 回温操作总数；支持 per-rank |
 | `memcache_rewarm_failed_total` | counter | — | `MmcMetaMetricSnapshot::rewarmFailCount` | 失败的回温操作数；支持 per-rank |
 | `memcache_rewarm_bytes_total` | counter | — | `MmcMetaMetricSnapshot::rewarmBytesCount` | 累计回温字节数；支持 per-rank |
@@ -544,7 +544,7 @@ keys=2 evict=0 rewarm=0 rewarm_fail=0 rewarm_bytes_total=0 rewarm_bytes_current=
 | `flush_blobs` | uint | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | 异步 flush 写入 SSD 的 blob 总数 |
 | `flush_bytes` | uint (bytes) | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | 异步 flush 写入 SSD 的字节总数 |
 | `get_hit_dram` | uint | `MmcMetaMetricSnapshot::getHitDramCount` | Get 直接命中可读块（HBM/DRAM）返回的 key 数，不触发回温 |
-| `get_hit_ssd` | uint | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 且回温成功后由回温目标块返回的 key 数；回温失败不计入（计入 `rewarm_fail`） |
+| `get_hit_ssd` | uint | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 后成功取得直读租约或成功回温的 key 数 |
 | `query_hit_keys` | uint | `MmcMetaMetricSnapshot::queryHitKeysCount` | Query/BatchQuery 成功返回有效查询结果的 key 数 |
 | `hbm_used` | `used/total (xx.xx%)`（人类可读，如 `360KiB/5.0GiB (0.01%)`） | `RestUsageSnapshot`(hbm) | HBM 已用/总容量及使用率 |
 | `dram_used` | `used/total (xx.xx%)`（人类可读，如 `26GiB/4.1TiB (0.62%)`） | `RestUsageSnapshot`(dram) | DRAM 已用/总容量及使用率 |

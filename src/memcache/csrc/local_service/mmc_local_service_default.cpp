@@ -486,6 +486,7 @@ void MmcLocalServiceDefault::RegisterBaseInfo(BmRegisterRequest &req)
     req.role_ = options_.role;
     req.storageEnabled_ = options_.storageEnabled;
     req.ssdMetadataSeparated_ = ubsIoProxyPtr_ != nullptr && ubsIoProxyPtr_->IsSsdMetadataSeparated();
+    req.slot_ = ubsIoProxyPtr_ != nullptr ? ubsIoProxyPtr_->FileSlot() : 0;
     for (MediaType type = MEDIA_HBM; type != MEDIA_NONE;) {
         uint64_t gva = bmProxyPtr_->GetGva(type);
         uint64_t capacity = bmProxyPtr_->GetCapacity(type);

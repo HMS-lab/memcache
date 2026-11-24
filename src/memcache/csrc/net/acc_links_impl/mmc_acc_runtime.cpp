@@ -11,6 +11,8 @@
 */
 #include "mmc_acc_runtime.h"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <sstream>
 
@@ -161,6 +163,16 @@ AccTcpLinkComplex::~AccTcpLinkComplex()
 uint32_t AccTcpLinkComplex::Id() const
 {
     return mmc::MFAccApi::Id(handle_);
+}
+
+bool AccTcpLinkComplex::GetRemoteIpPort(std::string &ipPort) const
+{
+    char address[INET6_ADDRSTRLEN + sizeof("[]:65535")]{};
+    if (!mmc::MFAccApi::GetRemoteIpPort(handle_, address, sizeof(address))) {
+        return false;
+    }
+    ipPort = address;
+    return true;
 }
 
 void AccTcpLinkComplex::UpCtx(uint64_t value)

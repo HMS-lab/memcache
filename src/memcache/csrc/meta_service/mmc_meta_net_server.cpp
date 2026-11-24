@@ -127,7 +127,7 @@ Result MetaNetServer::HandleBmRegister(const NetContextPtr &context)
         return getResult;
     }
     TP_TRACE_BEGIN(TP_MMC_META_BM_REGISTER);
-    const StorageOptions storageOptions{req.storageEnabled_, req.ssdMetadataSeparated_};
+    const StorageOptions storageOptions{req.storageEnabled_, req.ssdMetadataSeparated_, req.slot_};
     auto result = metaService_->BmRegister(req.rank_, req.mediaType_, req.addr_, req.capacity_, req.blobList_,
                                            storageOptions, req.backendId_, req.role_);
     TP_TRACE_END(TP_MMC_META_BM_REGISTER, result);
@@ -136,6 +136,25 @@ Result MetaNetServer::HandleBmRegister(const NetContextPtr &context)
     Response resp;
     resp.ret_ = result;
     return context->Reply(req.msgId, resp);
+}
+
+std::string MetaNetServer::GetNodeIp(uint32_t rank) const
+{
+    std::string ipPort;
+    if (engine_ == nullptr || engine_->GetPeerIpPort(rank, ipPort) != MMC_OK || ipPort.rfind(':') == 0) {
+        return {};
+    }
+    UrlParser parser;
+    return parser.Initialize(ipPort) ? parser.GetIp() : std::string{};
+}
+
+bool MetaNetServer::IsSameNode(uint32_t rankA, uint32_t rankB) const
+{
+    if (rankA == rankB) {
+        return true;
+    }
+    const auto ipA = GetNodeIp(rankA);
+    return !ipA.empty() && ipA == GetNodeIp(rankB);
 }
 
 Result MetaNetServer::HandleBmUnregister(const NetContextPtr &context)
@@ -329,7 +348,12 @@ Result MetaNetServer::HandleBatchGet(const NetContextPtr &context)
 {
     BatchGetRequest req;
     BatchAllocResponse resp;
-    context->GetRequest<BatchGetRequest>(req);
+    const Result parseRet = context->GetRequest<BatchGetRequest>(req);
+    if (parseRet != MMC_OK) {
+        MMC_LOG_ERROR("Failed to deserialize BatchGetRequest, seqNo=" << context->SeqNo() << ", ret=" << parseRet);
+        resp.results_ = {parseRet};
+        return context->Reply(ML_BATCH_GET_REQ, resp);
+    }
 
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
     TP_TRACE_BEGIN(TP_MMC_META_BATCH_GET);

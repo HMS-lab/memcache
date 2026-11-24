@@ -186,9 +186,12 @@ struct MmcLocalMemlInitInfo {
     uint64_t capacity_;
 };
 
+constexpr uint8_t MAX_LOCAL_FILE_SLOT = 16;
+
 struct StorageOptions {
     bool storageEnabled{false};
     bool ssdMetadataSeparated{false};
+    uint8_t slot{0};
 };
 
 union MmcOperateIdUnion {

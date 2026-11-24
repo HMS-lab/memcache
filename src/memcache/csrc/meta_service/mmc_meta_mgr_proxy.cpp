@@ -36,10 +36,15 @@ std::string BuildSegmentId(uint32_t rank, const std::string &medium)
 namespace ock {
 namespace mmc {
 
-static bool HasSsdBlob(const MmcMemMetaDesc &objMeta, const std::string &key, const char *caller)
+static bool HasUnapprovedSsdBlob(const MmcMemMetaDesc &objMeta, const std::string &key, const char *caller,
+                                 const MmcMetaManager *metaMgr = nullptr, bool targetIsHbm = false,
+                                 uint8_t readerSlot = 0)
 {
     for (const auto &blob : objMeta.blobs_) {
-        if (static_cast<MediaType>(blob.mediaType_) == MEDIA_SSD) {
+        uint8_t ownerSlot = 0;
+        if (static_cast<MediaType>(blob.mediaType_) == MEDIA_SSD &&
+            !(targetIsHbm && metaMgr != nullptr && metaMgr->SelectDirectStorage(blob.rank_, readerSlot, ownerSlot) &&
+              ownerSlot == objMeta.fileSlot)) {
             MMC_LOG_WARN(caller << " returned SSD blob for key " << key << ", rank=" << blob.rank_
                                 << ", gva=" << blob.gva_);
             return true;
@@ -282,7 +287,7 @@ Result MmcMetaMgrProxy::Get(const GetRequest &req, AllocResponse &resp)
         return MMC_ERROR;
     }
 
-    if (HasSsdBlob(objMeta, req.key_, "Get")) {
+    if (HasUnapprovedSsdBlob(objMeta, req.key_, "Get")) {
         IncrementResultCounter(metricManager, RestMetricType::GET, MMC_ERROR, rank);
         return MMC_ERROR;
     }
@@ -360,7 +365,8 @@ Result MmcMetaMgrProxy::BatchGet(const BatchGetRequest &req, BatchAllocResponse 
 
     std::vector<MmcMemMetaDesc> objMetas;
     TP_TRACE_BEGIN(TP_MMC_META_BATCH_GET_BY_RANK);
-    Result getRet = metaMangerPtr_->GetByRank(req.keys_, req.operateId_, objMetas);
+    Result getRet =
+        metaMangerPtr_->GetByRank(req.keys_, req.operateId_, objMetas, {}, true, req.targetMediaType_, req.slot_);
     TP_TRACE_END(TP_MMC_META_BATCH_GET_BY_RANK, getRet);
     if (getRet != MMC_OK) {
         MMC_LOG_WARN("BatchGet GetByRank failed, ret=" << getRet << ", key count=" << keyCount);
@@ -369,15 +375,27 @@ Result MmcMetaMgrProxy::BatchGet(const BatchGetRequest &req, BatchAllocResponse 
     for (size_t i = 0; i < keyCount; ++i) {
         metricManager.IncrementRequestCounter(RestMetricType::GET, rank);
         auto &objMeta = objMetas[i];
-        if (objMeta.numBlobs_ == 0 || objMeta.blobs_.empty() || HasSsdBlob(objMeta, req.keys_[i], "BatchGet")) {
+        const bool invalidSsdRoute = HasUnapprovedSsdBlob(objMeta, req.keys_[i], "BatchGet", metaMangerPtr_.Get(),
+                                                          req.targetMediaType_ == MEDIA_HBM, req.slot_);
+        if (objMeta.numBlobs_ == 0 || objMeta.blobs_.empty() || invalidSsdRoute) {
+            MMC_LOG_WARN("BatchGet key: " << req.keys_[i] << " no blob found, numBlobs: "
+                                          << static_cast<unsigned int>(objMeta.numBlobs_)
+                                          << ", blobs.size: " << objMeta.blobs_.size());
             resp.numBlobs_[i] = 0;
             resp.blobs_[i] = {};
             resp.prots_[i] = 0;
             resp.priorities_[i] = 0;
-            resp.results_[i] = MMC_UNMATCHED_KEY;
+            resp.results_[i] =
+                objMeta.ssdRouteUnavailable || invalidSsdRoute ? MMC_SSD_NOT_AVAILABLE : MMC_UNMATCHED_KEY;
         } else {
             resp.numBlobs_[i] = objMeta.numBlobs_;
             resp.blobs_[i] = std::move(objMeta.blobs_);
+            if (objMeta.fileSlot != 0 && resp.blobs_[i].front().mediaType_ == MEDIA_SSD) {
+                if (resp.fileSlots_.empty()) {
+                    resp.fileSlots_.resize(keyCount);
+                }
+                resp.fileSlots_[i] = objMeta.fileSlot;
+            }
             resp.prots_[i] = objMeta.prot_;
             resp.priorities_[i] = objMeta.priority_;
             resp.results_[i] = MMC_OK;

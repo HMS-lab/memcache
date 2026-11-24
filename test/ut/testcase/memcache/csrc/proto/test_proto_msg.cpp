@@ -117,6 +117,65 @@ TEST_F(TestProtoMsg, BmRegisterRequestStorageEnabledRoundTrips)
     }
 }
 
+TEST_F(TestProtoMsg, LocalFileSlotUsesOneOptionalByte)
+{
+    BmRegisterRequest request;
+    NetMsgPacker absent;
+    ASSERT_EQ(request.Serialize(absent), MMC_OK);
+    BmRegisterRequest decoded;
+    request.slot_ = MAX_LOCAL_FILE_SLOT;
+    NetMsgPacker present;
+    ASSERT_EQ(request.Serialize(present), MMC_OK);
+    EXPECT_EQ(present.String().size(), absent.String().size() + sizeof(request.slot_));
+    NetMsgUnpacker presentReader(present.String());
+    ASSERT_EQ(decoded.Deserialize(presentReader), MMC_OK);
+    EXPECT_EQ(decoded.slot_, request.slot_);
+    NetMsgUnpacker absentReader(absent.String());
+    ASSERT_EQ(decoded.Deserialize(absentReader), MMC_OK);
+    EXPECT_EQ(decoded.slot_, 0);
+}
+
+TEST_F(TestProtoMsg, BatchGetRequestValidatesOptionalTail)
+{
+    BatchGetRequest request({"key"}, 0, 0, MEDIA_HBM);
+    request.slot_ = MAX_LOCAL_FILE_SLOT;
+    NetMsgPacker packer;
+    ASSERT_EQ(request.Serialize(packer), MMC_OK);
+    const auto payload = packer.String();
+    const auto legacySize = payload.size() - sizeof(request.targetMediaType_) - sizeof(request.slot_);
+
+    BatchGetRequest decoded;
+    NetMsgUnpacker reader(payload);
+    ASSERT_EQ(decoded.Deserialize(reader), MMC_OK);
+    EXPECT_EQ(decoded.targetMediaType_, MEDIA_HBM);
+    EXPECT_EQ(decoded.slot_, MAX_LOCAL_FILE_SLOT);
+
+    NetMsgUnpacker legacyReader(payload.substr(0, legacySize));
+    ASSERT_EQ(decoded.Deserialize(legacyReader), MMC_OK);
+    EXPECT_EQ(decoded.targetMediaType_, MEDIA_NONE);
+    EXPECT_EQ(decoded.slot_, 0);
+
+    NetMsgUnpacker truncatedReader(payload.substr(0, legacySize + 1));
+    EXPECT_NE(decoded.Deserialize(truncatedReader), MMC_OK);
+
+    auto invalidSlot = payload;
+    invalidSlot.back() = static_cast<char>(MAX_LOCAL_FILE_SLOT + 1);
+    NetMsgUnpacker invalidSlotReader(invalidSlot);
+    EXPECT_EQ(decoded.Deserialize(invalidSlotReader), MMC_INVALID_PARAM);
+}
+
+TEST_F(TestProtoMsg, LocalFileBatchResponseKeepsPerKeySlotOrder)
+{
+    BatchAllocResponse response;
+    response.blobs_.resize(3);
+    response.fileSlots_ = {1, 0, MAX_LOCAL_FILE_SLOT};
+    NetMsgPacker wire;
+    ASSERT_EQ(response.Serialize(wire), MMC_OK);
+    NetMsgUnpacker reader(wire.String());
+    BatchAllocResponse decoded;
+    ASSERT_EQ(decoded.Deserialize(reader), MMC_OK);
+    EXPECT_EQ(decoded.fileSlots_, response.fileSlots_);
+}
 TEST_F(TestProtoMsg, BmRegisterRequestRejectsPayloadWithoutMetadataSeparation)
 {
     NetMsgPacker packer;

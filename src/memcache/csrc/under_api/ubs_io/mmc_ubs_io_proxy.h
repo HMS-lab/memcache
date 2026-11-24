@@ -49,7 +49,8 @@ public:
     Result BatchGet(const std::vector<std::string> &keys, void **bufs, std::vector<size_t> &lengths,
                     std::vector<int> &results);
     Result BatchGetWithHBM(const std::vector<std::string> &keys, std::vector<std::vector<void *>> &npuBufAddrs,
-                           std::vector<std::vector<size_t>> &npuBufLengths, std::vector<int> &results);
+                           std::vector<std::vector<size_t>> &npuBufLengths, std::vector<int> &results,
+                           const std::vector<uint8_t> &slots);
     Result BatchExist(const std::vector<std::string> &keys, bool *results);
     Result BatchDelete(const std::vector<std::string> &keys, std::vector<int32_t> &results);
     Result BatchGetLength(const std::vector<std::string> &keys, std::vector<size_t> &lengths,
@@ -61,6 +62,11 @@ public:
     {
         std::lock_guard<std::mutex> guard(metaEventMutex_);
         metaEventCallback_ = std::move(callback);
+    }
+
+    uint8_t FileSlot() const
+    {
+        return slot_;
     }
 
     bool IsSsdMetadataSeparated() const
@@ -77,6 +83,13 @@ public:
     Result ScanKvCache(const UbsioKvKeyInfo *&items, uint64_t &count, bool &hasMore);
     void FreeScanKeyResult(const UbsioKvKeyInfo *items);
 
+    bool IsNdsDirectEnabled() const
+    {
+        return slot_ != 0;
+    }
+    Result RegisterMem(void *addr, size_t length);
+    Result UnregisterMem(void *addr, size_t length);
+
 private:
     static void StaticMetaEventCallback(void *context, const UbsioMetaEventC *events, uint32_t count);
 
@@ -86,6 +99,7 @@ private:
     UbsIoMetaCallback metaEventCallback_;
     std::mutex metaEventMutex_;
     bool ssdMetadataSeparated_{false};
+    uint8_t slot_{0};
 };
 
 using MmcUbsIoProxyPtr = MmcRef<MmcUbsIoProxy>;
