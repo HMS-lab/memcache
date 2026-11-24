@@ -101,8 +101,10 @@ Result MmcBmProxy::InternalCreateBm(const mmc_bm_create_config_t &createConfig)
         mediaType_ = MEDIA_HBM;
     } else if (createConfig.localDRAMSize > 0 && createConfig.localHBMSize == 0) {
         mediaType_ = MEDIA_DRAM;
-    } else {
+    } else if (createConfig.localDRAMSize > 0 && createConfig.localHBMSize > 0) {
         MMC_LOG_INFO("dram and hbm hybrid pool");
+    } else {
+        MMC_LOG_INFO("local dram and hbm are both zero, create zero capacity bm (proxy)");
     }
 
     smem_bm_data_op_type opType = SMEMB_DATA_OP_BUTT;
