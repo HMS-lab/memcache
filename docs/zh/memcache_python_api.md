@@ -41,7 +41,7 @@ pip install memcache_hybrid
 
 ### 接口概述
 
-Python接口封装了MemCache的客户端功能，使用前需要配置并启动独立的meta service进程。
+Python接口封装了MemCache的客户端功能，使用前需要配置并启动独立的MetaService进程。
 
 ### MetaConfig 类
 
@@ -57,7 +57,7 @@ MetaConfig是元数据服务的启动配置类，用于设置MetaService的监�
 | --------- | ------ | ------- | ------ |
 | meta_service_url | str | "tcp://127.0.0.1:5000" | 元数据服务启动地址 |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store地址 |
-| metrics_url | str | `"http://127.0.0.1:8000"` | Metrics HTTP服务地址 |
+| metrics_url | str | "http://127.0.0.1:8000" | Metrics HTTP服务地址 |
 | alloc_strategy | str | "random" | 全局分配策略：`random`（随机）/ `arrange`（顺序）/ `local_first`（本地节点优先 + 跨节点回退）。由 MetaService 统一管理，per-writer 不再携带策略 |
 | ha_enable | bool | false | 是否启用高可用部署 |
 | log_level | str | "info" | 日志级别：debug, info, warn, error |
@@ -207,7 +207,7 @@ LocalConfig是分布式内存缓存的配置类，用于设置客户端的各种
 
 | 参数名称 | 类型 | 默认值 | 说明 |
 | --------- | ------ | ------- | ------ |
-| meta_service_url | str | "tcp://127.0.0.1:5000" | Meta service的URL地址，格式如"tcp://192.168.1.1:5000" |
+| meta_service_url | str | "tcp://127.0.0.1:5000" | MetaService的URL地址，格式如"tcp://192.168.1.1:5000" |
 | backend_id | str | "" | kv_event 后端标识（如 Pod IP）；为空时回退到环境变量 `MMC_LOCAL_SERVICE_BACKEND_ID` |
 | role | str | "" | 节点角色：`writer`（P 侧，默认）/ `memory`（D 侧，只做内存）。留空表示不覆盖配置层取值（配置项 > 环境变量 > writer） |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store的URL地址 |
@@ -219,8 +219,8 @@ LocalConfig是分布式内存缓存的配置类，用于设置客户端的各种
 | hbm_size | str | "0" | HBM空间使用 |
 | max_dram_size | str | "1TB" | 所有本地进程中dram_size的最大值 |
 | max_hbm_size | str | "0" | 所有本地进程中hbm_size的最大值 |
-| client_retry_milliseconds | int | 0 | 客户端请求meta service时的总重试时间（毫秒） |
-| client_timeout_seconds | int | 60 | 客户端请求超时时间(秒) |
+| client_retry_milliseconds | int | 0 | 客户端请求MetaService时的总重试时间（毫秒） |
+| client_timeout_seconds | int | 60 | 客户端请求超时时间（秒） |
 | read_thread_pool_size | int | 4 | 读线程池大小 |
 | write_thread_pool_size | int | 4 | 写线程池大小 |
 | aggregate_io | bool | true | 是否启用读/写聚合 |
@@ -374,7 +374,7 @@ def put_batch(self, keys: List[str], values: List[bytes], replicateConfig: Repli
 
 **返回值**
 
-`int`：状态码 (0：成功；非零：失败错误码)
+`int`：状态码（0：成功；非零：失败错误码）
 
 **示例**
 
@@ -779,8 +779,8 @@ key_info = store.get_key_info(key, flag=0)
 
 **参数**
 
-- `key`: 数据的键
-- `flag`: 查询标志，Python 接口默认值为 `GET_KEY_INFO_FOR_LAYER_WISE`（LayerWise模式查询，无 DRAM 时从 SSD 回温）。
+- `key`：数据的键。
+- `flag`：查询标志，Python 接口默认值为 `GET_KEY_INFO_FOR_LAYER_WISE`（LayerWise模式查询，无 DRAM 时从 SSD 回温）。
 
 **返回值**
 
@@ -804,8 +804,8 @@ key_infos = store.batch_get_key_info(keys, flag=0)
 
 **参数**
 
-- `keys`: 数据键列表
-- `flag`: 查询标志，Python 接口默认值为 `GET_KEY_INFO_FOR_LAYER_WISE`（LayerWise模式查询，无 DRAM 时从 SSD 回温）。
+- `keys`：数据键列表。
+- `flag`：查询标志，Python 接口默认值为 `GET_KEY_INFO_FOR_LAYER_WISE`（LayerWise模式查询，无 DRAM 时从 SSD 回温）。
 
 **返回值**
 
@@ -875,7 +875,7 @@ assert result == 0
 
 #### GVA 相关接口与常量
 
-#### get_key_info / batch_get_key_info 补充说明
+##### get_key_info / batch_get_key_info 补充说明
 
 - 这两个接口的实际签名分别为 `store.get_key_info(key, flag=0)` 和 `store.batch_get_key_info(keys, flag=0)`。
 - `KeyInfo` 除 `size()`、`loc_list()`、`type_list()` 外，还提供 `gva_list()`，用于返回每个 blob 对应的 GVA 列表。
@@ -886,7 +886,7 @@ key_infos = store.batch_get_key_info(keys)
 gvas = key_info.gva_list()
 ```
 
-#### batch_add_lease
+##### batch_add_lease
 
 ```python
 results = store.batch_add_lease(keys, leaseTtlMs=0)
@@ -931,7 +931,7 @@ store.batch_copy(
 store.batch_remove_lease([keys[idx] for idx in valid_indices])
 ```
 
-#### batch_remove_lease
+##### batch_remove_lease
 
 ```python
 ret = store.batch_remove_lease(keys)
@@ -954,7 +954,7 @@ ret = store.batch_remove_lease(keys)
 
 调用方完成基于 GVA 的读取后，应调用该接口显式释放由 `batch_add_lease` 建立的读租约。
 
-#### batch_alloc
+##### batch_alloc
 
 ```python
 gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
@@ -978,7 +978,7 @@ gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
 - 申请失败或参数非法时，对应元素为 `0`。
 - 调用方必须过滤这两个值，再转换为 NumPy 整数数组或执行拷贝和写完成通知。
 
-#### batch_copy
+##### batch_copy
 
 ```python
 result = store.batch_copy(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L, flag=0)
@@ -1008,7 +1008,7 @@ result = store.batch_copy(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L, f
 - `0`：成功
 - 其他：失败
 
-#### batch_copy_layers
+##### batch_copy_layers
 
 ```python
 result = store.batch_copy_layers(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L, flag=0)
@@ -1021,7 +1021,7 @@ result = store.batch_copy_layers(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY
 > [!NOTE] 说明
 > 与 `batch_copy` 一致，写方向只拷贝数据，不翻转 blob 状态；写完后需调用 `batch_write_finish`。
 
-**参数**:
+**参数**
 
 - `gva_ptrs`：每个对象的起始 GVA 列表。
 - `buffer_ptrs`：二维缓冲区指针列表，外层对应对象，内层对应该对象的各层缓冲区。
@@ -1036,7 +1036,7 @@ result = store.batch_copy_layers(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY
 - `0`：成功
 - 其他：失败
 
-#### batch_write_finish
+##### batch_write_finish
 
 ```python
 results = store.batch_write_finish(keys, res)
@@ -1044,22 +1044,22 @@ results = store.batch_write_finish(keys, res)
 
 **功能**
 
-显式通知 meta service 给定 key 的写入已完成。
+显式通知 MetaService 给定 key 的写入已完成。
 
 > [!NOTE] 说明
 >
-> - 调用方在 `batch_copy` / `batch_copy_layers` 写方向完成后必须调用此接口，meta service 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `batch_get_key_info` / `batch_copy` 读方向读到数据。
+> - 调用方在 `batch_copy` / `batch_copy_layers` 写方向完成后必须调用此接口，MetaService 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `batch_get_key_info` / `batch_copy` 读方向读到数据。
 > - 对于已处于 `READABLE` 的 key，再次调用为幂等并直接返回成功。
 > - 对未分配过的 key 返回 `MMC_UNMATCHED_KEY`。
 
 **参数**
 
 - `keys`：已写入完成的 key 列表。
-- `res`：与 `keys` 等长的每 key 写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，meta service 会移除该 blob）。
+- `res`：与 `keys` 等长的每 key 写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，MetaService 会移除该 blob）。
 
 **返回值**
 
-- `List[int]`：与 `keys` 等长，每个元素为 meta service 对该 key 的实际更新结果。
+- `List[int]`：与 `keys` 等长，每个元素为 MetaService 对该 key 的实际更新结果。
 - `0` 表示成功。
 
 > [!NOTE] 典型 GVA 跨进程读取流程：
@@ -1067,7 +1067,7 @@ results = store.batch_write_finish(keys, res)
 > - 写进程：`batch_alloc` -> `batch_copy` / `batch_copy_layers`（写入数据）-> `batch_write_finish` 显式通知写完成，blob 翻为 READABLE。
 > - 读进程：`batch_get_key_info(...)` 获取 GVA -> `batch_add_lease(...)` 增加读租约并准备 GVA 读取状态 -> `batch_copy` / `batch_copy_layers`（读取）-> `batch_remove_lease(...)` 显式释放读租约。
 
-#### register_buffer
+##### register_buffer
 
 ```python
 result = store.register_buffer(buffer_ptr, size)
@@ -1082,12 +1082,12 @@ result = store.register_buffer(buffer_ptr, size)
 - `buffer_ptr`：缓冲区指针
 - `size`：缓冲区大小
 
-**返回值**:
+**返回值**
 
 - `0`：成功
 - 其他：失败
 
-#### unregister_buffer
+##### unregister_buffer
 
 ```python
 result = store.unregister_buffer(buffer_ptr, size)
@@ -1295,5 +1295,5 @@ store.close()
 - 支持同步和异步两种操作模式。
 - 批量操作可以显著提高处理效率，建议在大量数据操作时使用。
 - TLS配置需要确保证书路径和权限正确。
-- 客户端需要与meta service保持网络连通性。
+- 客户端需要与MetaService保持网络连通性。
 - 初始化时设置init_bm为False将启动纯client模式，不支持数据读写操作。

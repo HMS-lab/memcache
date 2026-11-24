@@ -6,11 +6,11 @@
 
 ***
 
-# 1. 概述
+## 1. 概述
 
-## 1.1 简介
+### 1.1 简介
 
-MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒度打散到集群所有 rank 上。对上层 vLLM 的 KV Block 而言，同一轮对话的 blocks 形成**严格依赖链**（每个 block 依赖前一个），一旦链路中任意一个 block 因所在 rank 故障而丢失，后续整条链全部作废。随机打散 + 大 scale（如 48 ranks）导致**单节点故障扩散率极高**：任何一台机器故障即意味着集群内同时所有请求命中率归零。
+MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒度打散到集群所有 rank 上。对上层 vLLM 的 KV Block 而言，同一轮对话的 blocks 形成**严格依赖链**（每个 block 依赖前一个），一旦链路中任意一个 block 因所在 rank 故障而丢失，后续整条链全部作废。随机打散 + 大 scale（如 48 ranks）导致**单节点故障扩散率极高**：任何一台机器故障即意味着集群内所有请求命中率同时归零。
 
 本方案新增 **节点亲和分配策略** **`ALLOC_LOCAL_FIRST`**，把"按 key 随机打散"升级为"按 backendId（节点）维度分配"：
 
@@ -18,15 +18,15 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 - **写者均匀分流到 memory 节点**：纯内存贡献实例（D，`role=memory`）几乎无写入，通过分布表把各写者的数据按权重均匀引导到 memory 节点（如 3P1D 中 P 侧压力在故障时引导到空闲 D 侧），实现跨实例负载均衡；
 - **同 backendId 内随机**：目标 backendId 内的全部 rank 每次分配随机打乱，避免固定顺序导致的扎堆热点。
 
-## 1.2 动机
+### 1.2 动机
 
-现状问题：`ALLOC_RANDOM` 按 key 粒度打散到所有 rank，负载均衡但忽略了 KV Block 的依赖链特性——故障扩散率高。之前的 `ALLOC_LOCAL_FIRST` WIP 实现（peer 节点顺序环形顺延）有两个缺陷：
+现状问题：`ALLOC_RANDOM` 按 key 粒度打散到所有 rank，负载均衡但忽略了 KV Block 的依赖链特性——故障扩散率高。之前的 `ALLOC_LOCAL_FIRST` WIP 实现（peer 节点顺序环形顺延）有三个缺陷：
 
-1. **不随机**：节点内 rank 顺序固定（`unordered_set` 迭代序），命中全部压在第一个 rank 上，形成热点；
+1. **不随机**：节点内 rank 顺序固定（`unordered_set` 迭代序），命中全部压在第一个 rank 上，形成热点。
 2. **failover 无引导**：跨节点顺延按 backendId 顺序，无法在部署形态为 3P1D（P 写、D 几乎不写）时主动把写压力引导到空闲的 D 侧。
 3. **身份耦合**：Meta 端靠 `preferredRank_[0]` 反推 caller，若调用方显式设置 preferred rank 会破坏本地方向判定。
 
-## 1.3 目标
+### 1.3 目标
 
 **目标：**
 
@@ -43,7 +43,7 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 - 不做数据搬移/恢复（故障后数据恢复属 HA 能力）。
 - 不改变 `put/get/remove` 等公共 API 语义（内部调度能力增强，无 API 破坏性变更）。
 
-# 2. 用例分析（需求分析）
+## 2. 用例分析（需求分析）
 
 | 用例              | 优先级 | 功能与性能目标                                                    | 备注                                                            |
 | --------------- | --- | ---------------------------------------------------------- | ------------------------------------------------------------- |
@@ -54,9 +54,9 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 | caller 身份显式化    | P1  | RPC 消息自带 caller rank，不依赖 `preferredRank_` 反推               | `AllocRequest/BatchAllocRequest` 新增 `rankId_` 字段              |
 | 可维测             | P2  | fallback 次数入 metric（`/metrics/summary`），分布表构建耗时 ptracer 打点 | `local_first_fallback=N`、`TP_MMC_META_BUILD_DIST_TABLE`       |
 
-# 3. 方案设计
+## 3. 方案设计
 
-## 3.1 总体方案
+### 3.1 总体方案
 
 分配策略在 MetaService 侧执行，Client 侧无感（沿用既有 `alloc_strategy` flag 上传通道）。整体分三层：
 
@@ -85,7 +85,7 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 └────────────────────────────────────────────────────────┘
 ```
 
-## 3.2 技术选型
+### 3.2 技术选型
 
 **目标选择：**
 
@@ -100,9 +100,9 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 
 **身份传递：** `AllocRequest`/`BatchAllocRequest` 新增 `uint32_t rankId_` 字段（client 用本进程 `RankId()` 填充），Meta 端直接用，不再读 `preferredRank_[0]`。
 
-## 3.3 功能与性能设计
+### 3.3 功能与性能设计
 
-### 3.3.1 分布表算法（`BuildBackendDistribution`）
+#### 3.3.1 分布表算法（BuildBackendDistribution）
 
 输入：`allBackendIds`（全量）、`writeBackendIds`（writer 角色）、`memoryBackendIds`（memory 角色）。输出：`std::vector<BackendDistribution>`，每个写者 backendId 对应一个权重目标表 `{backendId, weight}[]`。
 
@@ -124,7 +124,7 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 
 **最终分布**（2P1D 场景）：b1 → `{b1:67%, D:33%}`，b2 → `{b2:67%, D:33%}`——每个写者 **2/3 本地 + 1/3 均匀写入 D**，D 被两个写者平均喂满，写者实例写压力均衡。
 
-### 3.3.2 分配执行路径
+#### 3.3.2 分配执行路径
 
 核心：`ExpandLocalFirstRanks`（`MmcMetaService` 成员）——按 caller rank 查分布表权重，并根据权重比例随机选出目标 backendId，取该 backendId 全部 ranks 并 `std::shuffle` 后写入 `options.preferredRank_`，交给既有 `LocalFirstAssign` 逐 rank 尝试。
 
@@ -150,14 +150,14 @@ InnerAlloc（MmcGlobalAllocator，ALLOC_LOCAL_FIRST）
        └─ 成功 → 返回 blob
 ```
 
-### 3.3.3 并发与性能设计
+#### 3.3.3 并发与性能设计
 
 - **分布表读取**：`SelectTargetBackendForRank` 遍历 `writeDistributionTable_`，与 `RebuildWriteDistributionTable`（注册/注销）共用 `rankBackendIdMapLock_`（`std::shared_mutex`），读共享、写独占；分布表在写锁内整体重建（vector 赋值），读取需持锁或拷贝，避免悬垂。
 - **组内 shuffle**：`thread_local mt19937` 免锁；每次 alloc O(组内 rank 数)，量级为卡数（个位数），可忽略。
 - **分布表重算成本**：O(n²)（n = backendId 数，两阶段遍历），仅注册/注销时触发，低频。
 - **批量分配**：`HandleBatchAlloc` 对每个 key 的 options 独立做一次 `ExpandLocalFirstRanks`——每个 key 独立权重随机 + 组内随机，天然打散。如需批量复用分布表可后续优化（每个 key 的分布表一致，仅随机决定不同）。
 
-### 3.3.4 安全隐私与 DFX 设计
+#### 3.3.4 安全隐私与 DFX 设计
 
 **隐私：** 本特性不采集/上报任何用户数据，`backendId`/`role` 为集群拓扑配置，无隐私风险。
 
@@ -178,9 +178,9 @@ InnerAlloc（MmcGlobalAllocator，ALLOC_LOCAL_FIRST）
 - **ptracer**：`TP_MMC_META_BUILD_DIST_TABLE` 打点分布表重建耗时。
 - **debug 日志**：`ExpandLocalFirstRanks` 打印 caller rank、目标 backendId、扩展后的 preferredRank\_ 列表（`RanksToString`）；`LocalFirstAssign` 打印每次 blob 落点 rank；fallback 打印 callerRank + targetBackendId。
 
-## 3.4 编程与调用设计
+### 3.4 编程与调用设计
 
-### 3.4.1 配置说明
+#### 3.4.1 配置说明
 
 **MetaService 侧无新增配置**（全部由 LocalService 注册上报驱动）。**LocalService 侧**新增两个配置（也支持 Python API 覆盖）：
 
@@ -191,7 +191,7 @@ InnerAlloc（MmcGlobalAllocator，ALLOC_LOCAL_FIRST）
 
 Python API 对应 `LocalConfig.backend_id` / `LocalConfig.role`（默认 `"writer"`），`LocalConfig.alloc_strategy = 8` 开启本策略（`ALLOC_LOCAL_FIRST`）。
 
-### 3.4.2 新增/修改接口一览
+#### 3.4.2 新增/修改接口一览
 
 | 位置                                  | 接口                                             | 说明                                                   |
 | ----------------------------------- | ---------------------------------------------- | ---------------------------------------------------- |
@@ -204,7 +204,7 @@ Python API 对应 `LocalConfig.backend_id` / `LocalConfig.role`（默认 `"write
 | `meta_service/mmc_meta_net_server`  | `HandleAlloc/HandleBatchAlloc`                 | 调用 `ExpandLocalFirstRanks` 替换原 `ExpandRanks`         |
 | `meta_service/mmc_global_allocator` | `InnerAlloc` ALLOC\_LOCAL\_FIRST 分支            | LocalFirstAssign 失败 → ALLOC\_RANDOM 重试 + fallback 计数 |
 
-### 3.4.3 文件改动清单
+#### 3.4.3 文件改动清单
 
 **核心实现：**
 
@@ -230,7 +230,7 @@ Python API 对应 `LocalConfig.backend_id` / `LocalConfig.role`（默认 `"write
 - `src/memcache/csrc/meta_service/mmc_rest_api_facade.cpp`：summary 输出
 - `src/memcache/csrc/common/mmc_ptracer.h`：`TP_MMC_META_BUILD_DIST_TABLE`
 
-# 4. 缺点和风险
+## 4. 缺点和风险
 
 | 风险                                                                          | 影响                                 | 应对措施                                                                  |
 | --------------------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------- |
@@ -240,7 +240,7 @@ Python API 对应 `LocalConfig.backend_id` / `LocalConfig.role`（默认 `"write
 | 组内 `mt19937` thread\_local 种子依赖 `std::random_device`，极冷启动时随机源初始化慢           | 首线程首次 alloc 微秒级额外开销                | 一次性成本，仅首个线程首次访问触发，后续复用                                                |
 | 目标 backendId 全满时 fallback 到全局随机，可能落到"故障节点"                                  | 与 ALLOC\_LOCAL\_FIRST 初衷略有背离       | 全局随机兜底仅保证可用性；故障节点的 allocator 由 BmUnregister 移除，不会命中无效位置               |
 
-# 5. 未解决问题
+## 5. 未解决问题
 
 1. 批量请求（`HandleBatchAlloc`）当前逐 key 独立做权重随机 + 组内随机；是否批量共享分布表后仅做一次随机起点，减少重复遍历，待评估。
 2. `quota` 按 backendId 等权是否需升级为"按容量/按 weight 加权"，覆盖 backendId 容量异构场景，待评估。
@@ -248,7 +248,7 @@ Python API 对应 `LocalConfig.backend_id` / `LocalConfig.role`（默认 `"write
 
 ***
 
-附录
+## 附录
 
 - **参考资料：**
   - 源码：`src/memcache/csrc/common/mmc_locality_distribution.*`、`meta_service/mmc_meta_service.*`、`meta_service/mmc_meta_net_server.cpp`、`meta_service/mmc_global_allocator.h`、`proto/mmc_msg_client_meta.h`

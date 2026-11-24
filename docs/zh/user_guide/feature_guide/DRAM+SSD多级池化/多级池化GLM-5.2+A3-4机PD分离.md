@@ -260,7 +260,7 @@ ock.mmc.log_level = info
 ```
 
 > [!TIP] 注意
-> 以上3处 127.0.0.1 需改为启动meta_service服务节点IP。
+> 以上3处`<P0_node_ip>`需改为启动meta_service服务节点IP地址。
 
 **修改LocalService 配置文件：**
 

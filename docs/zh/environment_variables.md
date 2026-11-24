@@ -1,6 +1,6 @@
 # 环境变量说明
 
-本文档列出 MemCache 使用的所有环境变量及其用途。
+本文档列出 MemCache 的核心环境变量及其用途。
 
 ## 运行时环境变量
 
@@ -14,6 +14,12 @@
 | `MMC_LOCAL_SERVICE_ROLE` | `writer` | 节点角色：`writer`（P 侧，参与写分布）/ `memory`（D 侧，只做内存）。配置项 `ock.mmc.local_service.role` 未显式配置时回退到此值；仅 `alloc_strategy = local_first` 时有意义。 |
 | `MMC_ENABLE_PER_RANK_METRICS` | 未设置=关闭 | 开启 per-rank Prometheus 指标，取值 `1`/`true`/`ON`/`on`。仅 MetaService 进程生效。 |
 | `MMC_DEVICE_ID` | 设备总数-1 | Python 示例使用的设备 ID，由 `run_all_examples.sh` 自动选择空闲设备并设置。 |
+
+## SSD 缓存（UBSIO）环境变量
+
+| 环境变量名 | 默认值 | 说明 |
+|-----------|-------|------|
+| `UBSIO_CONFIG_PATH` | 无 | UBSIO 配置文件的路径。启用 SSD 缓存时，通常需要将其设置为与 MMC_LOCAL_CONFIG_PATH 相同的值，以确保 UBSIO 模块能读取到包含 ubsio.* 配置项的 mmc-local.conf 文件。 |
 
 ## HA / K8s 环境变量
 

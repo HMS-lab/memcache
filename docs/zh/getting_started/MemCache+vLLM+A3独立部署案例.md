@@ -87,18 +87,18 @@ if __name__ == "__main__":
 
 1. 首先按原有方案拉起metaservice。
 
-   ```shell
-   export MMC_META_CONFIG_PATH=[mmc-meta.conf PATH]
-   python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
-   ```
+    ```shell
+    export MMC_META_CONFIG_PATH=[mmc-meta.conf PATH]
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
 
 2. 然后拉起memcache独立进程。
 
-   ```shell
-   export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
-   python3 memcache_standalone.py
-   ```
+    ```shell
+    export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
+    python3 memcache_standalone.py
+    ```
 
-   **等待所有节点都启动成功（看到打印"Successfully initialized memcache. "）后再进行下一步**
+    **等待所有节点都启动成功（看到打印"Successfully initialized memcache. "）后再进行下一步**
 
 3. 最后按原有方法拉起推理进程。

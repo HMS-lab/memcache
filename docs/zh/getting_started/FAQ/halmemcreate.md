@@ -1,10 +1,10 @@
-# HalMemCreate 失败（ret: 6）
+# HalMemCreate失败（ret: 6）
 
 ## 问题现象
 
 vmm_segment中调用HalMemCreate，日志中有如下打印：
 
-```text
+```output
 Try HalMemCreate ret: 6
 ```
 
@@ -12,15 +12,15 @@ Try HalMemCreate ret: 6
 
 1. 内存不足（5.10内核情况下）
 
-   如果指定了numa就是当前numa上DRAM不足，如果未指定numa则是当前环境内存不足。
-   因为hccs总线上的DRAM地址范围是固定的，部分环境上并不是所有DRAM都在hccs总线上，
-   只有和hccs地址有交集的部分可以被申请
+   如果指定了NUMA就是当前NUMA上DRAM不足，如果未指定NUMA则是当前环境内存不足。
+   因为HCCS总线上的DRAM地址范围是固定的，部分环境上并不是所有DRAM都在HCCS总线上，
+   只有和HCCS地址有交集的部分可以被申请。
 
 2. 使用了6.6版本内核
 
    6.6的新版本内核的alloc_contig_range函数不支持传入__GFP_NORETRY和__GFP_ACCOUNT，HDK暂未适配该内核版本。
-   该修改见 [Linux 内核提交](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f6037a4a686523dee1967ef7620349822e019ff8)。
-   openEuler在6.6.0-114.0.0合入该修改，可以下载当前os的kernel-source包，并查看mm/page_alloc.c文件是否有该pr的修改。
+   该修改见 [Linux内核提交](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f6037a4a686523dee1967ef7620349822e019ff8)。
+   openEuler在6.6.0-114.0.0合入该修改，可以下载当前OS的kernel-source包，并查看mm/page_alloc.c文件是否有该PR的修改。
 
 ## 解决方法
 

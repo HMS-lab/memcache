@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、SGLang、MindIE等开源推理框架。
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。
 使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
@@ -11,7 +11,8 @@ DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和�
 
 【模型权重】：[DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp)
 
-**注意：由于MemCache在A3上的优选方案（基于HCCS传输的多机池化）对交换机CC包、NPU驱动固件和操作系统内核均有要求，某些客户局点难以完成升级，本案例中采用了MemCache备选方案（基于PCIE传输的单机L2池化），消解了底软不兼容的问题。**
+> [!TIP] 注意
+> 由于MemCache在A3上的优选方案（基于HCCS传输的多机池化）对交换机CC包、NPU驱动固件和操作系统内核均有要求，某些客户局点难以完成升级，本案例中采用了MemCache备选方案（基于PCIE传输的单机L2池化），消解了底软不兼容的问题。
 
 【OS内核版本】：无特殊要求
 
@@ -31,13 +32,14 @@ DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和�
 
 ### 1. 拉取vllm-ascend官方镜像
 
-拉取vllm-ascend官方镜像
+拉取vllm-ascend官方镜像。
 
 ```shell
 docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1
 ```
 
-<span style="color:#e60000;">**备注：** 当前v0.23.0rc1版本的vllm-ascend在A3上开启memcache作为内存池化后端时存在已知兼容性问题</span>，需要在镜像中将以下代码修改，或者通过git补丁的形式合入以规避此问题。目前vllm-ascend仓库中已修复此问题，预计下个release版本正式解决。
+> [!NOTE] 备注
+> <span style="color:#e60000;">当前v0.23.0rc1版本的vllm-ascend在A3上开启memcache作为内存池化后端时存在已知兼容性问题</span>，需要在镜像中修改以下代码，或者通过git补丁的形式合入以规避此问题。目前vllm-ascend仓库中已修复此问题，预计下个release版本正式解决。
 
 ```diff
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
@@ -71,9 +73,9 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 下载链接：
 
-[memfabric](https://pypi.org/project/memfabric-hybrid/#history)
+- [memfabric](https://pypi.org/project/memfabric-hybrid/#history)
 
-[memcache](https://pypi.org/project/memcache-hybrid/#history)
+- [memcache](https://pypi.org/project/memcache-hybrid/#history)
 
 安装其他非正式发布版可以直接源码编译安装，参考 [官方编译文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md) 即可。
 
@@ -81,7 +83,7 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下 （通过 pip show memcache_hybrid 查看具体的路径）
+启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下（通过`pip show memcache_hybrid`查看具体的路径）。
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -91,7 +93,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService负�
 
 #### 准备 MetaService 配置文件
 
-在所有节点准备mmc-meta.conf
+在所有节点准备mmc-meta.conf。
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -111,7 +113,7 @@ ock.mmc.log_level = info
 
 #### LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，根据实际情况调整内存容量
+在每个节点上准备mmc-local.conf配置文件，根据实际情况调整内存容量。
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -139,7 +141,7 @@ ock.mmc.local_service.dram.size = 24GB
 
 #### 4.1 服务拉起辅助脚本
 
-在每个节点上准备脚本 launch_online_dp.py
+在每个节点上准备脚本 launch_online_dp.py。
 
 ```python
 import argparse
@@ -243,9 +245,9 @@ if __name__ == "__main__":
 
 #### 4.2 vLLM启动脚本
 
-在每个节点上准备脚本 `run_dp_template.sh`
+在每个节点上准备脚本 `run_dp_template.sh`。
 
-##### P节点
+**P节点**
 
 ```shell
 unset ftp_proxy
@@ -348,7 +350,7 @@ vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-w8a8
     }' 2>&1 | tee pd_p1.log
 ```
 
-##### D节点
+**D节点**
 
 ```shell
 unset ftp_proxy
@@ -462,49 +464,49 @@ vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-w8a8
 
 在任一节点上准备以下文件：
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)。
+1. 从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)。
 
-再准备启动此py脚本的shell脚本，假设命名为`start_proxy.sh`，根据实际情况（实例数量和并行方式）配置ip和port。
+2. 准备启动此py脚本的shell脚本，假设命名为`start_proxy.sh`，根据实际情况（实例数量和并行方式）配置ip和port。
 
-```shell
-unset http_proxy
-unset https_proxy
-python load_balance_proxy_server_example.py \
-  --port 8025 \
-  --host <proxy_ip> \
-  --prefiller-hosts \
-    <p_ip> \
-    <p_ip> \
-    <p_ip> \
-    <p_ip> \
-  --prefiller-ports \
-    7100 7101 7102 7103 \
-  --decoder-hosts \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-  --decoder-ports \
-    7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115 \
-```
+    ```shell
+    unset http_proxy
+    unset https_proxy
+    python load_balance_proxy_server_example.py \
+    --port 8025 \
+    --host <proxy_ip> \
+    --prefiller-hosts \
+        <p_ip> \
+        <p_ip> \
+        <p_ip> \
+        <p_ip> \
+    --prefiller-ports \
+        7100 7101 7102 7103 \
+    --decoder-hosts \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+    --decoder-ports \
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115 \
+    ```
 
 ### 5. 拉起服务
 
 #### 5.1 拉起MetaService服务
 
-在**所有**节点拉起MetaService元数据管理服务，配置文件路径修改为实际路径
+在**所有**节点拉起MetaService元数据管理服务，配置文件路径修改为实际路径。
 
 ```shell
 export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
@@ -513,15 +515,15 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.2 拉起VLLM推理服务
 
-使用类似如下命令在各节点拉起服务
+使用类似如下命令在各节点拉起服务：
 
-P节点：
+**P节点**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 4 --dp-size-local 4 --dp-rank-start 0 --dp-address <p_ip> --dp-rpc-port 12321 --vllm-start-port 7100
 ```
 
-D节点：
+**D节点**
 
 ```shell
 python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address <d_ip> --dp-rpc-port 12321 --vllm-start-port 7100

@@ -292,6 +292,12 @@ memcache_evict_operations_total 0
 # HELP memcache_evict_running Whether eviction (GC) is currently running (1=yes, 0=no)
 # TYPE memcache_evict_running gauge
 memcache_evict_running 0
+# HELP memcache_flush_blobs_total Total number of blobs flushed to SSD asynchronously
+# TYPE memcache_flush_blobs_total counter
+memcache_flush_blobs_total 0
+# HELP memcache_flush_bytes_total Total bytes flushed to SSD asynchronously
+# TYPE memcache_flush_bytes_total counter
+memcache_flush_bytes_total 0
 # HELP memcache_get_hits_dram_total Total number of Get hits served from DRAM
 # TYPE memcache_get_hits_dram_total counter
 memcache_get_hits_dram_total 0
@@ -425,7 +431,7 @@ memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/dis
 | `memcache_<op>_failures_total` | counter | — | `MmcMetaMetricSnapshot::<op>FailureCount` | `<op>` 失败次数（真实错误，含 `MMC_DUPLICATED_OBJECT`）；支持 per-rank |
 | `memcache_<op>_not_found_total` | counter | — | `MmcMetaMetricSnapshot::<op>NotFoundCount` | `<op>` 未命中次数（`MMC_UNMATCHED_KEY`），不计入 failure；仅 `get`/`batch_get`/`remove`/`batch_remove`/`update_state`/`batch_update_state`/`query`/`batch_query`/`exist_key`/`batch_exist_key` 输出；支持 per-rank |
 | `memcache_evict_operations_total` | counter | — | `MmcMetaMetricSnapshot::evictCount` | 驱逐操作总数；支持 per-rank |
-| `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | 是否正在执行淘汰(GC)（1=是，0=否） |
+| `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | 是否正在执行淘汰（GC）（1=是，0=否） |
 | `memcache_flush_blobs_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | 异步 flush 写入 SSD 的 blob 总数；支持 per-rank |
 | `memcache_flush_bytes_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | 异步 flush 写入 SSD 的字节总数；支持 per-rank |
 | `memcache_get_hits_dram_total` | counter | — | `MmcMetaMetricSnapshot::getHitDramCount` | Get 直接命中可读块（HBM/DRAM）返回的 key 数，不触发回温；支持 per-rank |
@@ -518,7 +524,7 @@ keys=2 evict=0 rewarm=0 rewarm_fail=0 rewarm_bytes_total=0 rewarm_bytes_current=
 | 格式 | 以空格分隔的 `key=value` 串，字段顺序固定 | 统计摘要接口契约 |
 | 成功示例字段 | 成功示例应包含当前约定的全部字段 | 统计摘要接口契约 |
 | 字段顺序固定 | 依次为 `keys`、`evict`、`rewarm`、`rewarm_fail`、`rewarm_bytes_total`、`rewarm_bytes_current`、`flush_blobs`、`flush_bytes`、`get_hit_dram`、`get_hit_ssd`、`query_hit_keys`、`hbm_used`、`dram_used`、`ssd_used`、`alloc_req`、`alloc_success`、`alloc_fail`、`batch_alloc_req`、`batch_alloc_success`、`batch_alloc_fail`、`get_req`、`get_success`、`get_fail`、`get_not_found`、`batch_get_req`、`batch_get_success`、`batch_get_fail`、`batch_get_not_found`、`remove_req`、`remove_success`、`remove_fail`、`remove_not_found`、`batch_remove_req`、`batch_remove_success`、`batch_remove_fail`、`batch_remove_not_found`、`remove_all_req`、`remove_all_success`、`remove_all_fail`、`update_state_req`、`update_state_success`、`update_state_fail`、`update_state_not_found`、`batch_update_state_req`、`batch_update_state_success`、`batch_update_state_fail`、`batch_update_state_not_found`、`query_req`、`query_success`、`query_fail`、`query_not_found`、`batch_query_req`、`batch_query_success`、`batch_query_fail`、`batch_query_not_found`、`get_all_keys_req`、`get_all_keys_success`、`get_all_keys_fail`、`exist_key_req`、`exist_key_success`、`exist_key_fail`、`exist_key_not_found`、`batch_exist_key_req`、`batch_exist_key_success`、`batch_exist_key_fail`、`batch_exist_key_not_found`、`mount_req`、`mount_success`、`mount_fail`、`unmount_req`、`unmount_success`、`unmount_fail` | 统计摘要接口契约 |
-| 容量字段 | `hbm_used` / `dram_used` / `ssd_used` 格式为 `used/total (xx.xx%)`：`used`/`total` 为人类可读容量（`B`/`KiB`/`MiB`/`GiB`/`TiB`/`PiB`/`EiB`，1024 进制，数值 <10 保留 1 位小数、否则取整），`(xx.xx%)` 为使用率（2 位小数）；`total` 为 0（未配置 SSD）时只输出 `0B/0B`、不带百分比；需要精确字节请使用 `/metrics` 的 `memcache_total_capacity_bytes` / `memcache_allocated_bytes` | 统计摘要接口契约 |
+| 容量字段 | `hbm_used` / `dram_used` / `ssd_used` 格式为 `used/total (xx.xx%)`：`used`/`total` 为人类可读容量（`B`/`KiB`/`MiB`/`GiB`/`TiB`/`PiB`/`EiB`，1024 进制，数值 <10 保留 1 位小数，否则取整），`(xx.xx%)` 为使用率（2 位小数）；`total` 为 0（未配置 SSD）时只输出 `0B/0B`，不带百分比；需要精确字节请使用 `/metrics` 的 `memcache_total_capacity_bytes` / `memcache_allocated_bytes` | 统计摘要接口契约 |
 | per-rank 字段 | 开启 `MmcMetaMetricManager::IsPerRankEnabled()` 时，在上述固定字段后以 `<base>_by_rank_<rank>=<val>` 形式追加 per-rank 字段（每个 rank 一项），覆盖驱逐/回温/flush/命中：`evict_by_rank`、`get_hit_dram_by_rank`、`get_hit_ssd_by_rank`、`rewarm_by_rank`、`rewarm_fail_by_rank`、`rewarm_bytes_by_rank`、`rewarm_bytes_current_by_rank`、`flush_blobs_by_rank`、`flush_bytes_by_rank`| per-rank 统计契约 |
 | 结果口径 | `*_success` 表示 `MMC_OK`；`*_fail` 表示真实错误（包括 `MMC_DUPLICATED_OBJECT`）；`*_not_found` 表示 `MMC_UNMATCHED_KEY`，不计入 fail；Batch 字段为接口调用级统计，Batch 子项同时累计到对应非 Batch 字段；Batch 调用级统计中真实错误优先，只有无真实错误且存在子项 `MMC_UNMATCHED_KEY` 时才增加 Batch `*_not_found` | 统计摘要接口契约 |
 | 占位值策略 | 当前无法提供真实值的字段仍保留在成功体中，可使用 `0`、`0B/0B` 或空值占位 | 降级规则 |
@@ -1920,7 +1926,7 @@ curl "http://127.0.0.1:8000/api/v1/mf/cluster_status?unstable=true"
 
 ### 请求参数
 
-| 参数         | 类型     | 必选 | 含义                                                                                          |
+| 参数         | 类型     | 必选 | 描述                                                                                      |
 |------------|--------|----|---------------------------------------------------------------------------------------------|
 | `unstable` | string | 否  | 仅精确 `true` 时在 `groupManager` 内追加 `unstableLinks` 明细及（发生截断时的）`unstableTruncated`；其余取值等价于不带参数 |
 
@@ -1992,7 +1998,7 @@ server 级字段：
 | `server.worldSize`         | 集群约定规模（首个 rank 连接时固定）；未固定时为 `4294967295`（`UINT32_MAX`，序列化为 `-1` 为暂缓规划项）                |
 | `server.listen`            | config store server 监听地址（`ip:port`）                                                    |
 | `server.backendAliveRanks` | backend 层存活的 rank 集合（升序）                                                               |
-| `server.aliveRanks`        | 连接层存活的 rank 集合（升序）；与 `backendAliveRanks` 不一致即为"连接在但 backend 死"的半死状态                    |
+| `server.aliveRanks`        | 连接层存活的 rank 集合（升序）；与 `backendAliveRanks` 不一致即为“连接在但 backend 死”的半死状态                    |
 | `server.reconnectedRanks`  | 启动后发生过重连的 rank 集合                                                                      |
 | `server.lastHeartbeat[]`   | 每 rank 心跳新鲜度，元素 `{"rank": uint, "sinceLastMs": int64}`（距上次心跳的毫秒间隔，按 rank 升序）           |
 | `groupManager`             | 进程内无 group manager 时为 `null`                                                           |
@@ -2027,7 +2033,7 @@ unstableLinks 收录规则（取并集，在 server 侧对链路矩阵单次遍�
 
 **输出规模控制**：`unstableLinks` 输出条目上限为 **256**（`kUnstableLinksMaxEntries`，定义于
 memfabric `smem_tcp_config_store_server.h`）。超出时按 `(retry 降序, elapsedMs 降序)` 截断
-（最可能卡死的排最前），并在响应追加 `"unstableTruncated": <被截掉的数量>`（仅在截断实际发生时出现）。
+（最可能卡死的排最前），并在响应中追加 `"unstableTruncated": <被截掉的数量>`（仅在截断实际发生时出现）。
 该阈值是对外行为契约，修改需走文档变更。
 
 `?unstable=true` 时 `groupManager` 内追加的字段示例：

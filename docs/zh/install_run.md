@@ -46,7 +46,7 @@ git submodule update --init 3rdparty/
 bash script/build_and_pack_run.sh --build_mode RELEASE --build_test OFF
 ```
 
-- build_and_pack_run.sh 支持2个参数，分别是`--build_mode <build_mode>`和`--build_test <build_test>`。
+- build_and_pack_run.sh 支持6个参数，分别是`--build_mode <build_mode>`、`--build_test <build_test>`、`--incremental`、`--build_ubsio`、`--build_cpp_example`和`--build_python_whl_type`。
 - build_mode: 编译类型，可填RELEASE、DEBUG或ASAN，默认RELEASE。
 - build_test: 是否打包测试工具，可填ON或OFF，默认OFF。
 

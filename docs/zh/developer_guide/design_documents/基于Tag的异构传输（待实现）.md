@@ -297,7 +297,7 @@ Affinity allocate, currentRank=0, currentTag=TAG_0, selectedRank=1, selectedTag=
 
 ## 9. 配置与使用注意事项
 
-- tag表示统一传输协议可达关系，应按实际硬件拓扑划分，不能只按业务角色或节点名称划分。
+- tag表示同一传输协议可达关系，应按实际硬件拓扑划分，不能只按业务角色或节点名称划分。
 - 同一个rank挂载不同介质时必须使用相同tag，否则MetaService会拒绝挂载。
 - tag亲和不能替代容量规划；同tag域容量不足时仍会尝试其他tag。
 - 高水位只改变`RandomAssign`中的候选顺序，不会把已经分配的数据迁移到其他tag。

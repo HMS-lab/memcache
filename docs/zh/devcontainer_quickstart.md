@@ -1,9 +1,9 @@
-# MemCache Hybrid — 远端开发 & 全量运行指南
+# MemCache Hybrid—远端开发 & 全量运行指南
 
 ## 前置条件
 
 - **远端服务器**：昇腾 NPU 服务器，已安装 NPU 驱动。
-- **本地机器**：VS Code + Remote—SSH 扩展。
+- **本地机器**：VS Code + Remote-SSH 扩展。
 - **网络**：本地能 SSH 到远端服务器，远端能拉 gitcode + Docker 镜像。
 
 ---
@@ -23,7 +23,7 @@ cd memcache
 
 不需要手动在远端启动 VS Code Server，VS Code 会自动处理。
 
-**方式 A —— 命令行快捷连接**（本地终端执行）
+**方式 A：命令行快捷连接**（本地终端执行）
 
 ```bash
 code --remote ssh-remote+<你的服务器地址> /path/to/memcache
@@ -35,13 +35,12 @@ code --remote ssh-remote+<你的服务器地址> /path/to/memcache
 code --remote ssh-remote+192.168.1.100 /home/user/memcache
 ```
 
-**方式 B —— VS Code UI**
+**方式 B：VS Code UI**
 
 1. `F1` → `Remote-SSH: Connect to Host...`。
 2. 输入 `ssh user@host` 或从 `~/.ssh/config` 选择。
 3. 输入服务器密码。
 4. 连接后 `File > Open Folder...` → 选择 `memcache` 目录。
-5. 输入服务器密码。
 
 > [!NOTE] 说明
 > VS Code 会自动在远端安装 `vscode-server`，首次连接需等待几十秒。
@@ -58,14 +57,14 @@ code --remote ssh-remote+192.168.1.100 /home/user/memcache
 > [!NOTE] 说明
 >
 > - 第一次会拉取 `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1-a3`（约 15-20 GB），耗时较长。
-> - 官方镜像源为 `quay.io/ascend/vllm-ascend:v0.22.1rc1-a3`，配置中使用中国国内镜像加速下载。
-> A2 环境请改用 `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1`。
+> - 官方镜像源为 `quay.io/ascend/vllm-ascend:v0.22.1rc1-a3`，配置中使用国内镜像加速下载。
+> - A2 环境请改用 `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1`。
 
 postCreateCommand 会自动执行以下操作（`.devcontainer/post_create.sh`）：
 
 - 安装 Python 开发依赖（pre-commit、pytest、pybind11 等）。
 - 初始化 `3rdparty/` 子模块。
-- 验证工具链版本（gcc、cmake、ninja、python）。
+- 验证工具链版本（GCC、CMake、ninja、Python）。
 - CMake 冒烟配置测试。
 - 安装 pre-commit hooks。
 
@@ -188,11 +187,11 @@ bash example/benchmark/bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 
 
 ## 常见问题
 
-**Q: 拉镜像太慢 / 超时**
+**Q：拉镜像太慢 / 超时**
 
 `.devcontainer/Dockerfile` 中已将源指向国内 mirror `quay.nju.edu.cn`。如仍需代理，在远端 `/etc/docker/daemon.json` 配置 registry mirror。
 
-**Q: 构建时找不到 `pybind11`**
+**Q：构建时找不到 `pybind11`**
 
 `postCreateCommand` 已安装，如跳过则手动：
 
@@ -200,16 +199,16 @@ bash example/benchmark/bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 
 pip install pybind11
 ```
 
-**Q: 没有 NPU 能不能跑**
+**Q：没有 NPU 能不能跑**
 
 不能。MemCache 依赖昇腾 NPU 驱动（`davinci`、`devmm_svm`）。无 NPU 环境下构建会失败。
 
-**Q: 只想用 Python 不用 C++ 例子**
+**Q：只想用 Python 不用 C++ 例子**
 
 ```bash
 bash script/run_all_examples.sh --python
 ```
 
-**Q: 需要修改 MetaService 或 LocalService 配置**
+**Q：需要修改 MetaService 或 LocalService 配置**
 
 编辑 `config/mmc-meta.conf` 和 `config/mmc-local.conf`，或通过 `--meta-config` / `--local-config` 指定自定义路径。

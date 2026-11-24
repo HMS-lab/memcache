@@ -15,7 +15,7 @@ C++语言接口功能齐全，基于面向对象设计，提供统一的 `Object
 
 **常用字段**
 
-- `meta_service_url`：元服务地址。
+- `meta_service_url`：元数据服务地址。
 - `config_store_url`：配置存储服务地址。
 - `log_level`：日志级别，如 `debug`、`info`、`warn`、`error`。
 - `world_size`：最大 rank 数。
@@ -117,7 +117,7 @@ virtual int TearDown() = 0;
 
 **功能**
 
-释放当前实例占用的所有资源，断开与元服务和本地服务的连接。
+释放当前实例占用的所有资源，断开与元数据服务和本地服务的连接。
 
 **返回值**
 
@@ -280,7 +280,7 @@ virtual KeyInfo GetKeyInfo(const std::string &key, uint32_t flag = 0) = 0;
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`：数据的键，长度小于256字节。
 - `flag`：查询标志，默认值为 `0`。
 
 **返回值**
@@ -557,7 +557,7 @@ virtual std::vector<uintptr_t> BatchMalloc(const std::vector<std::string> &keys,
 
 - `keys`：要申请内存的 key 列表，长度必须与 `sizes` 一致。
 - `sizes`：每个 key 对应的数据大小列表。
-- `media`：申请的介质类型，如 `MEDIA_HBM` 或 `MEDIA_DRAM`。
+- `media`：申请的介质类型，如 `MMC_MEDIA_HBM` 或 `MMC_MEDIA_DRAM`。
 - `leaseTtlMs`：要增加的租约时间，单位为毫秒，默认为 `0`。为 `0` 时使用 meta 侧配置项 `ock.mmc.meta.lease_ttl_ms`。
 
 **返回值**
@@ -603,24 +603,24 @@ virtual std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
 
 **功能**
 
-显式通知 meta service 给定 key 的写入已完成。
+显式通知 MetaService 给定 key 的写入已完成。
 
 > [!NOTE] 说明
-> 调用方在 `BatchCopy` 写方向完成后必须调用此接口，meta service 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `BatchGetKeyInfo` / `BatchCopy` 读方向读到数据。对于已处于 `READABLE` 的 key，再次调用为幂等并直接返回成功；对未分配过的 key 返回 `MMC_UNMATCHED_KEY`。
+> 调用方在 `BatchCopy` 写方向完成后必须调用此接口，MetaService 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `BatchGetKeyInfo` / `BatchCopy` 读方向读到数据。对于已处于 `READABLE` 的 key，再次调用为幂等并直接返回成功；对未分配过的 key 返回 `MMC_UNMATCHED_KEY`。
 
 **参数**
 
-- `keys`：已写入完成的键列表，每个键长度小于 256 个字节。
-- `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，meta service 会移除该 blob）。
+- `keys`：已写入完成的键列表，每个键长度小于256字节。
+- `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，MetaService 会移除该 blob）。
 
 **返回值**
 
-`std::vector<int>`：与 `keys` 等长，每个元素为 meta service 对该键的实际更新结果；`0` 表示成功。
+`std::vector<int>`：与 `keys` 等长，每个元素为 MetaService 对该键的实际更新结果；`0` 表示成功。
 
 > [!NOTE] 典型 GVA 跨进程读取流程：
 >
 > - 写进程：`BatchMalloc -> BatchCopy`（写入数据）-> `BatchWriteFinish` 显式通知写完成，blob 翻为 READABLE。
-> - 读进程：`BatchGetKeyInfo(keys, 0)` 获取 GVA -> `BatchAddLease(...)` 增加读租约并准备 GVA 读取状态 ->  `BatchCopy`（读取）-> `BatchRemoveLease(...)` 显式释放读租约。
+> - 读进程：`BatchGetKeyInfo(keys, 0)` 获取 GVA -> `BatchAddLease(...)` 增加读租约并准备 GVA 读取状态 -> `BatchCopy`（读取）-> `BatchRemoveLease(...)` 显式释放读租约。
 
 ### 5. 分层张量操作
 
@@ -696,7 +696,7 @@ virtual std::vector<int> BatchPutFromLayers(const std::vector<std::string> &keys
 
 **返回值**
 
-返回每个键对应的处理结果列表，每个元素 `0` 表示成功，负数表示失败
+返回每个键对应的处理结果列表，每个元素 `0` 表示成功，负数表示失败。
 
 #### BatchGetIntoLayers
 
@@ -811,6 +811,6 @@ virtual int GetLocalServiceId(uint32_t &localServiceId) = 0;
 
 ## 注意事项
 
-- 所有键的长度必须小于256个字节。
+- 所有键的长度必须小于256字节。
 - 支持同步和异步两种操作模式。
 - 批量操作可以提高处理效率。

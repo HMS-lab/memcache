@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、ang、MindIE等开源推理框架。
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
@@ -191,15 +191,15 @@ vllm serve /home/weights/DeepSeek-V4-Flash-w8a8-mtp \
 
 #### 5.1 在每个节点配置大页内存
 
-host_shm不依赖大页也可以拉起，但是走4K页性能远不如静态大页，建议使用静态大页的方式拉起服务，以获得最佳性能
+host_shm不依赖大页也可以拉起，但是走4K页性能远不如静态大页，建议使用静态大页的方式拉起服务，以获得最佳性能。
 
-宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量
+宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量：
 
 ```shell
 grep -i huge /proc/meminfo
 ```
 
-计算方法为
+计算方法为：
 
 ```ini
 total_hugepages_number = dram_size_per_rank * 8 / Hugepagesize
@@ -207,7 +207,7 @@ total_hugepages_number = dram_size_per_rank * 8 / Hugepagesize
 
 例如，每卡配置100GB内存，大页大小为2MB，则总共需要大页数量为 `100*8*1024/2=409600`。
 
-通过如下命令设置大页数量
+通过如下命令设置大页数量：
 
 ```shell
 echo 409600 > /proc/sys/vm/nr_hugepages
@@ -219,7 +219,7 @@ echo 409600 > /proc/sys/vm/nr_hugepages
 echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
 ```
 
-**tips：如果在容器或POD中使用，需要保证容器内映射了 `/dev/hugepages/`目录**
+**tips：如果在容器或POD中使用，需要保证容器内映射了 `/dev/hugepages/`目录。**
 
 #### 5.2 拉起MetaService元数据管理服务
 
@@ -233,18 +233,19 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ## 测试
 
 使用aisbench前缀测试工具验证：
-case1: 50%前缀，输入token数40K，输出token数200，并发32，共128条请求，其中有32个不同的前缀，每4个请求共享一个前缀
 
-测试结果：
+**case1**: 50%前缀，输入token数40K，输出token数200，并发32，共128条请求，其中有32个不同的前缀，每4个请求共享一个前缀。
+
+**测试结果**
 
 | 是否开启memcache | mean ttft(ms) | mean tpot(ms) | HBM命中率 | DRAM命中率 |
 |--|--|--|--|--|
 | 否 | 24735 | 226.9 | 7.46% | / |
 | 是 | 11696 | 238.3 | 7.11% | 35.13% |
 
-case2: 90%前缀，输入token数128K，输出token数1，并发16，共64条请求，其中有16个不同的前缀，每4个请求共享一个前缀
+**case2**: 90%前缀，输入token数128K，输出token数1，并发16，共64条请求，其中有16个不同的前缀，每4个请求共享一个前缀
 
-测试结果：
+**测试结果**
 
 | 是否开启memcache | mean ttft(ms) | mean tpot(ms) | HBM命中率 | DRAM命中率 |
 |--|--|--|--|--|

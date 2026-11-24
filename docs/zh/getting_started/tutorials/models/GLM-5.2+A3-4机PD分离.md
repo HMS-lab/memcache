@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、SGLang、MindIE等开源推理框架。
 
 GLM-5.2 是面向长任务时代的旗舰模型。支持真正可用的1M上下文，实测可承载项目级工程上下文，长程任务执行更稳定、工程规范遵循更可靠，开发场景成功率进一步提升。一次任务即可完成“从需求到多端可部署产物”的完整开发链路。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
@@ -20,12 +20,15 @@ GLM-5.2 是面向长任务时代的旗舰模型。支持真正可用的1M上下�
 
 ### 环境准备
 
-GLM-5.2-w4a8c8权重下载地址：
-[*https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8*](https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8)
+GLM-5.2-w4a8c8权重[下载地址](https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8)。
 
 拉取vllm镜像：
-``docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1``
-以下保存为start-docker.sh脚本
+
+```bash
+docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1
+```
+
+以下保存为start-docker.sh脚本：
 
 ```bash
 #!/bin/bash
@@ -68,16 +71,23 @@ docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
     "${IMAGES_ID}"
 ```
 
-执行以下命令创建容器
-`bash start-docker.sh 611962961cde glm5.2-memcache`
-执行以下命令进入创建完成的容器
-`docker exec -it glm5.2-memcache bash`
+执行以下命令创建容器：
+
+```bash
+bash start-docker.sh 611962961cde glm5.2-memcache
+```
+
+执行以下命令进入创建完成的容器：
+
+```bash
+docker exec -it glm5.2-memcache bash
+```
 
 ## MemCache
 
 ### 安装
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+vllm-ascend官方镜像中已安装MemCache及其配套，可通过如下方式查询已有版本：
 
 ```shell
 pip list | grep mem
@@ -94,9 +104,8 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 下载链接：
 
-[memfabric](https://pypi.org/project/memfabric-hybrid/#history)
-
-[memcache](https://pypi.org/project/memcache-hybrid/#history)
+- [memfabric](https://pypi.org/project/memfabric-hybrid/#history)
+- [memcache](https://pypi.org/project/memcache-hybrid/#history)
 
 安装其他非正式发布版可以直接源码编译安装，参考 [官方编译文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md) 即可。
 
@@ -116,11 +125,16 @@ which python
 ```
 
 **步骤二：修改配置文件**
+
 假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改，然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
 
-修改MetaService 配置文件：
-`vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf`
-进行如下内容修改：
+**修改MetaService 配置文件：**
+
+```bash
+vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
+```
+
+对如下内容进行修改：
 
 ```ini
 ## Meta service start-up url
@@ -139,10 +153,16 @@ ock.mmc.meta_service.metrics_url = http://<P0_node_ip>:8000
 ock.mmc.log_level = info
 ```
 
-注意：以上3处 127.0.0.1 需改为启动meta_service服务节点IP。
+> [!TIP] 注意
+> 以上3处`<P0_node_ip>`需改为启动meta_service服务节点IP地址。
+
 **修改LocalService 配置文件：**
-`vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`
-进行如下内容修改：
+
+```bash
+vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+```
+
+对如下内容进行修改：
 
 ```ini
 ## Meta service start-up url
@@ -173,11 +193,13 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ## 新增配置
 ```
 
-注意：其中2处 127.0.0.1 需改为启动meta_service服务节点IP
+> [!TIP] 注意
+> 以上3处`<P0_node_ip>`需改为启动meta_service服务节点IP地址。
 
 ### 所有节点清理缓存空间
 
-**若部署服务前已reboot重启过节点，则可跳过此步骤。**
+> [!NOTE] 说明
+> 若部署服务前已reboot重启过节点，则可跳过此步骤。
 
 系统缓存空间中可能占用了部分memcache可用内存地址，执行free -h命令可查看系统缓存空间占用情况，需执行以下命令清理缓存，给memcache分配更多的可用空间。注意：若出现之前拉起模型服务速度快，清理缓存后拉起模型服务的速度变慢属于正常现象，因为缓存中的模型权重被清空，需重新加载，时间变长。
 
@@ -190,7 +212,8 @@ echo 3 > /proc/sys/vm/drop_caches
 
 ### 启动主进程
 
-注意：本操作只需在MetaService启动节点上执行，启动一个MetaService服务即可，不需指定具体目录执行。
+> [!TIP] 注意
+> 本操作只需在MetaService启动节点上执行，启动一个MetaService服务即可，不需指定具体目录执行。
 
 ```bash
 export MMC_META_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
@@ -200,9 +223,10 @@ nohup python3 -c "from memcache_hybrid import MetaService; MetaService.main()" >
 
 ### 所有节点启动独立进程占用memcache可用空间
 
-**注意：四台节点均执行以下步骤，每台节点拉起一个独立进程。**
+> [!NOTE] 注意
+> 四台节点均执行以下步骤，每台节点拉起一个独立进程。
 
-**步骤一**：**复制一份mmc-local配置文件**​，用于memcache独立进程启动使用，并修改其申请的内存容量。
+**步骤一**：复制一份mmc-local配置文件​，用于memcache独立进程启动使用，并修改其申请的内存容量。
 
 ```bash
 mkdir -p /data/glm-5.2-start
@@ -221,10 +245,14 @@ vim /data/deploy_glm5.2_dp32tp1/mmc-local.conf
 ock.mmc.local_service.dram.size = 600GB
 ```
 
-说明：每个节点根据实际情况进行设置，最终可用kv pool空间为4台A3节点设置的dram.size空间总和，如4台节点都设置为600GB，则最终可用池化空间为600GB * 4 = 2400GB。每台节点占用空间可以不同。
+> [!NOTE] 说明
+> 每个节点根据实际情况进行设置，最终可用kv pool空间为4台A3节点设置的dram.size空间总和，如4台节点都设置为600GB，则最终可用池化空间为600GB * 4 = 2400GB。每台节点占用空间可以不同。
+
 **步骤三**：新建独立进程启动脚本。
 
-`vim /data/deploy_glm5.2_dp32tp1/memcache.py`
+```bash
+vim /data/deploy_glm5.2_dp32tp1/memcache.py
+```
 
 脚本内容：
 
@@ -254,13 +282,14 @@ export MMC_LOCAL_CONFIG_PATH=/data/deploy_glm5.2_dp32tp1/mmc-local.conf
 nohup python3 /data/deploy_glm5.2_dp32tp1/memcache.py >> /data/mmc-log/run_mmc-local.log 2>&1 &
 ```
 
-**注意**：独立进程启动脚本执行完后，不要着急拉起GLM-5.2的vllm serve服务，查看/data/mmc-log/run_mmc-local.log日志，待4台节点均出现如下日志时，说明4台节点独立进程占用内存正常。若出现内存分配失败的报错，则需要调低ock.mmc.local_service.dram.size配置，重新拉起独立进程，直到4个独立进程均成功拉起。
+> [!TIP] 注意
+> 独立进程启动脚本执行完后，不要着急拉起GLM-5.2的vllm serve服务，查看/data/mmc-log/run_mmc-local.log日志，待4台节点均出现如下日志时，说明4台节点独立进程占用内存正常。若出现内存分配失败的报错，则需要调低ock.mmc.local_service.dram.size配置，重新拉起独立进程，直到4个独立进程均成功拉起。
 
 ```text
 Successfully initialized memcache.
 ```
 
-也可以通过 `http://<P0_node_ip>:8000/metrics/summary` 页面快速访问确认总kv pool大小
+也可以通过 `http://<P0_node_ip>:8000/metrics/summary` 页面快速访问确认总kv pool大小。
 
 ## 部署GLM-5.2高性能服务
 
@@ -368,7 +397,7 @@ if __name__ == "__main__":
 
 ### 在所有的节点容器中准备部署脚本run_dp_template.sh
 
-P节点
+**P节点**
 
 ```bash
 nic_name="bond0" # change to your own nic name
@@ -454,7 +483,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D节点
+**D节点**
 
 ```bash
 nic_name="eth-bond4" # change to your own nic name
@@ -540,7 +569,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
 
 ### 依次在每个节点上启动推理服务
 
-Prefill1 Node0启动，创建p0-run.sh文件运行，需要修改高亮的地方为实际的ip和端口：
+Prefill1 Node0启动，创建p0-run.sh文件运行，需要修改高亮的地方为实际的IPip和端口：
 
 ```bash
 nohup python launch_online_dp.py \
@@ -580,9 +609,9 @@ nohup python launch_online_dp.py \
   >> launch_dp_output.log 2>&1 &
 ```
 
-### 通过proxy对外提供服务ip和端口
+### 通过proxy对外提供服务IP和端口
 
-脚本从容器中的/vllm-workspace路径下的版本文件中中获取：
+脚本从容器中的/vllm-workspace路径下的版本文件中获取：
 
 ```bash
 root@localhost:/vllm-workspace# find -name load_balance_proxy_server_example.py
@@ -650,15 +679,18 @@ nohup python load_balance_proxy_server_example.py \
 ```
 
 创建好脚本后，执行以下命令拉起代理服务：
-`bash start_proxy.sh`
+
+```bash
+bash start_proxy.sh
+```
 
 ## 部署GLM-5.2长序列（1M）服务
 
-脚本launch_online_dp.py参考前一节高性能服务
+脚本launch_online_dp.py参考前一节高性能服务。
 
 ### 所有节点部署脚本配置
 
-P0节点配置
+**P0节点配置**
 
 ```bash
 nic_name="bond0"
@@ -747,7 +779,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-P1节点配置
+**P1节点配置**
 
 ```bash
 nic_name="bond0"
@@ -836,7 +868,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D0节点配置
+**D0节点配置**
 
 ```bash
 nic_name="eth-bond4"
@@ -925,7 +957,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D1节点配置
+**D1节点配置**
 
 ```bash
 nic_name="eth-bond4"
@@ -1017,12 +1049,13 @@ vllm serve /data/GLM-5.2-w4a8c8 \
 ### 依次在每个节点上启动推理服务
 
 将前一节的四个启动脚本创建成对应的**-run.sh文件，四台机器各自执行：
-`nohup bash p0-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash p1-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash d0-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash d1-run.sh >> launch_dp_output.log 2>&1 &`
 
-### 通过proxy对外提供服务ip和端口
+- `nohup bash p0-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash p1-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash d0-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash d1-run.sh >> launch_dp_output.log 2>&1 &`
+
+### 通过proxy对外提供服务IP和端口
 
 创建start_proxy.sh脚本，拉起代理转发服务，脚本内容如下：
 
@@ -1045,11 +1078,14 @@ nohup python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_
 ```
 
 创建好脚本后，执行以下命令拉起代理服务：
-`bash start_proxy.sh`
+
+```bash
+bash start_proxy.sh
+```
 
 ## 性能测试
 
-在四机A3集群上，基于GLM5.2-w4a8c8量化模型、PD分离架构（2节点组成Prefill + 2节点 Decode）基于高性能服务配置，对MemCache前缀缓存进行了4组场景的性能测试。有缓存测试数据的前缀数量种类是并发数量一半，90%前缀重复，--dp 4预热前缀测试，模拟多用户多种前缀AI Coding场景。主要结果如下
+在四机A3集群上，基于GLM5.2-w4a8c8量化模型、PD分离架构（2节点组成Prefill + 2节点 Decode）基于高性能服务配置，对MemCache前缀缓存进行了4组场景的性能测试。有缓存测试数据的前缀数量种类是并发数量一半，90%前缀重复，--dp 4预热前缀测试，模拟多用户多种前缀AI Coding场景。主要结果如下。
 
 | 场景         | Input Len | 实际 并发 | 有无缓存   | TTFT(ms) | TTFT降幅 | 输出吞吐(token/s) | 输出吞吐提升 |
 | ------------ | --------- | --------- | ---------- | -------- | -------- | ----------------- | ------------ |

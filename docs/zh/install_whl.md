@@ -107,7 +107,7 @@ pip show memcache_hybrid
 
 ```text
 Name: memcache_hybrid
-Version: 1.0.0
+Version: 1.3.1
 Summary: python api for memcache_hybrid
 Home-page: https://gitcode.com/Ascend/memcache
 Author:
@@ -127,7 +127,7 @@ Required-by:
 
 软件运行时，配置文件 mmc-meta.conf（用于设置MetaService参数）、mmc-local.conf（用于设置LocalService参数）和 ubsio.conf（UBSIO/SSD 盘管理配置）可以位于任意目录。
 
-**建议将这两个配置文件复制到其他目录（比如/usr/local）再进行修改，防止重新安装后被覆盖**
+**建议将这三个配置文件复制到其他目录（比如/usr/local）再进行修改，防止重新安装后被覆盖**
 
 运行前可以根据 [配置项说明](./memcache_config.md) 对配置文件 mmc-meta.conf 和 mmc-local.conf 进行相关配置。
 
@@ -135,7 +135,7 @@ Required-by:
 
 通过环境变量来设置配置文件的路径。
 
-- 两个配置文件可以放在任意路径，这里以默认安装路径为例，请修改为实际路径。
+- 三个配置文件可以放在任意路径，这里以默认安装路径为例，请修改为实际路径。
 - whl 包已默认编译带上 ubsio 盘管理功能，如启用 SSD 需修改配置文件并设置此环境变量，详见 SSD 使用文档。
 
 ```bash

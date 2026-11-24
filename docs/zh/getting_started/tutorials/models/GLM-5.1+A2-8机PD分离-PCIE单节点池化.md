@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、SGLang、MindIE等开源推理框架。
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
@@ -12,7 +12,8 @@
 
 【模型权重】：GLM-5.1-w8a8c8-MTP
 
-**注意：由于MemCache在A2上的优选方案（基于卡侧ROCE传输的多机池化）对NPU驱动固件有要求，部分客户环境不符合，本案例中采用了MemCache备选方案（基于PCIE传输的单机L2池化），消解了底软不兼容的问题。**
+> [!TIP] 注意
+> 由于MemCache在A2上的优选方案（基于卡侧ROCE传输的多机池化）对NPU驱动固件和操作系统PAGESIZE有要求，部分客户环境不符合，本案例中采用了MemCache备选方案（基于PCIE传输的单机L2池化），消解了底软不兼容的问题。
 
 【NPU驱动固件】：无特殊要求
 
@@ -39,11 +40,11 @@
 docker pull quay.io/ascend/vllm-ascend:v0.23.0
 ```
 
-启动容器增加 -v /dev/hugepages:/dev/hugepages 参数，可以使用大页内存提升memcache读写带宽
+启动容器增加 -v /dev/hugepages:/dev/hugepages 参数，可以使用大页内存提升memcache读写带宽。
 
 ### 2. 安装MemCache
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+vllm-ascend官方镜像中已安装MemCache及其配套，可通过如下方式查询已有版本：
 
 ```shell
 pip list | grep mem
@@ -70,7 +71,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService集�
 
 #### MetaService 配置文件
 
-在所有节点准备mmc-meta.conf
+在所有节点准备mmc-meta.conf。
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -90,7 +91,7 @@ ock.mmc.log_level = info
 
 #### LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，根据实际情况调整内存容量
+在每个节点上准备mmc-local.conf配置文件，根据实际情况调整内存容量。
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -116,7 +117,7 @@ ock.mmc.local_service.dram.size = 80GB
 
 ### 4. 准备vllm启动脚本
 
-#### 4.1 在每个节点上准备脚本 `launch_online_dp.py`
+#### 4.1 在每个节点上准备脚本 launch_online_dp.py
 
 ```python
 import argparse
@@ -191,7 +192,7 @@ if __name__ == "__main__":
 
 #### 4.2 在每个节点上准备脚本 run_dp_template.sh
 
-##### P Node
+**P Node**
 
 ```shell
 export VLLM_RPC_TIMEOUT=3600000
@@ -304,7 +305,7 @@ vllm serve /home/weights/Eco-Tech/GLM-5.1-w8a8c8-MTP/ \
 
 ```
 
-##### D Node
+**D Node**
 
 ```shell
 export VLLM_RPC_TIMEOUT=3600000
@@ -420,15 +421,15 @@ vllm serve /home/weights/Eco-Tech/GLM-5.1-w8a8c8-MTP/ \
 
 **需要根据环境做相应修改的包括：**
 
-- nic_name：本地网卡名称
-- 权重路径
-- MMC_LOCAL_CONFIG_PATH：MemCache LocalService 配置文件（mmc-local.conf）实际路径
+- nic_name：本地网卡名称。
+- 权重路径。
+- MMC_LOCAL_CONFIG_PATH：MemCache LocalService 配置文件（mmc-local.conf）实际路径。
 
 #### 4.3 请求转发脚本
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)。
 
-准备如下请求转发脚本（需要修改对应ip、port为服务实际启动时所设置的ip、port），命名为start_proxy.sh
+准备如下请求转发脚本（需要修改对应ip、port为服务实际启动时所设置的ip、port），命名为start_proxy.sh。
 
 ```shell
 unset http_proxy
@@ -482,7 +483,7 @@ Hugepagesize:       2048 kB
 Hugetlb:        409600000 kB
 ```
 
-这里 Hugepagesize：2048 kB 表示系统大页大小为2M。
+这里 Hugepagesize：2048 kB 表示系统大页大小为2MB。
 
 然后计算需要配置的大页数量，方法如下：
 
@@ -492,13 +493,13 @@ Hugetlb:        409600000 kB
 
 例如，每卡配置80GB DRAM内存，使用8卡拉起服务，大页大小为2MB，则总共需要大页数量为 `80GB * 8 / 2MB = 327680`。
 
-最后通过如下命令配置大页数量（假设配置327680个大页）
+最后通过如下命令配置大页数量（假设配置327680个大页）：
 
 ```shell
 echo 327680 > /proc/sys/vm/nr_hugepages
 ```
 
-如果是非root用户可使用如下命令
+如果是非root用户可使用如下命令：
 
 ```shell
 echo 327680 | sudo tee /proc/sys/vm/nr_hugepages
@@ -506,7 +507,7 @@ echo 327680 | sudo tee /proc/sys/vm/nr_hugepages
 
 #### 5.2 在各个节点拉起MetaService元数据管理服务
 
-在各个节点拉起MetaService元数据管理服务，配置文件路径修改为实际路径
+在各个节点拉起MetaService元数据管理服务，配置文件路径修改为实际路径。
 
 ```shell
 export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
@@ -547,13 +548,13 @@ bash start_proxy.sh
 
 ## 测试方法
 
-1. 安装ais_bench_benchmark
+1. 安装ais_bench_benchmark。
 
     ```shell
     pip3 install ais_bench_benchmark[full]
     ```
 
-2. 配置aisbench_auto_tools_prefix工具
+2. 配置aisbench_auto_tools_prefix工具。
 
     克隆 [rayn-zzz/aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix) 仓库并按照README说明配置config.py
 
@@ -591,7 +592,7 @@ bash start_proxy.sh
     POD_INFO = ["192.168.41.142:6700", "192.168.41.144:6700", "192.168.41.145:6700", "192.168.41.146:6700"]
     ```
 
-3. 通过如下命令启动测试
+3. 通过如下命令启动测试。
 
     ```shell
     python3 aisbench_test.py --input_len 65536 --output_len 1024 --data_num 160 --concurrency 32 --dataset_type prefix_cache --prefix_num 32 --repeat_rate 0.8 --seed $(date +%s) --prefix_test --dp 4
@@ -599,5 +600,5 @@ bash start_proxy.sh
 
     注意：
 
-    - `--seed $(date +%s)` 表示用时间当随机种子，保证每次测试的数据互相之间不干扰
-    - `--prefix_test --dp 4` 表示启用前缀预热，每个前缀都预热到4个prefill的DP域上
+    - `--seed $(date +%s)` 表示用时间当随机种子，保证每次测试的数据互相不干扰。
+    - `--prefix_test --dp 4` 表示启用前缀预热，每个前缀都预热到4个prefill的DP域上。

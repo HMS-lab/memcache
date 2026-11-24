@@ -2,7 +2,7 @@
 
 ## C接口列表
 
-C语言接口功能齐全，包含metaservice/localservice服务启停接口，客户端初始化和反初始化接口，数据操作接口和日志设置接口。
+C语言接口功能齐全，包含metaservice/localservice服务启停接口、客户端初始化和反初始化接口、数据操作接口和日志设置接口。
 
 ### 1. 服务启动停止接口
 
@@ -88,7 +88,7 @@ int32_t mmc_setup(const local_config *config);
 
 `local_config` 中与节点亲和相关的字段：
 
-  - `backend_id`：kv_event 后端标识（如 Pod IP），为空时回退到环境变量 `MMC_LOCAL_SERVICE_BACKEND_ID`；
+  - `backend_id`：kv_event 后端标识（如 Pod IP），为空时回退到环境变量 `MMC_LOCAL_SERVICE_BACKEND_ID`。
   - `role`：节点角色，`writer`（P 侧，默认）/ `memory`（D 侧，只做内存）；留空表示不覆盖配置层取值（配置项 `ock.mmc.local_service.role` > 环境变量 `MMC_LOCAL_SERVICE_ROLE` > `writer`）。
 
 **返回值**
@@ -142,7 +142,7 @@ int32_t mmcc_init(mmc_client_config_t *config);
 
 **参数**
 
-`config`：客户端配置信息
+`config`：客户端配置信息。
 
 **返回值**
 
@@ -169,7 +169,7 @@ int32_t mmcc_register_buffer(uint64_t addr, uint64_t size);
 
 **功能**
 
-将指定地址和大小的内存缓冲区注册到BM中，以加速device rdma操作。
+将指定地址和大小的内存缓冲区注册到BM中，以加速device RDMA操作。
 
 **参数**
 
@@ -336,9 +336,9 @@ key 在内存层（HBM/DRAM）存在可读副本，或仅存于 SSD，均判定�
 
 **返回值**
 
-- `MMC_OK`（`0`）：key 存在
-- `MMC_UNMATCHED_KEY`（`-3102`）：key 不存在（正常结果，非错误）
-- 其他：失败，如 `MMC_INVALID_PARAM`（`-3000`，key 为空、超长或指针为空）、`MMC_CLIENT_NOT_INIT`（`-3019`）
+- `MMC_OK`（`0`）：key 存在。
+- `MMC_UNMATCHED_KEY`（`-3102`）：key 不存在（正常结果，非错误）。
+- 其他：失败，如 `MMC_INVALID_PARAM`（`-3000`，key 为空、超长或指针为空）、`MMC_CLIENT_NOT_INIT`（`-3019`）。
 
 #### mmcc_batch_query
 
@@ -434,7 +434,7 @@ int32_t mmcc_batch_malloc(const char **keys, uint32_t keys_count, const size_t *
 
 ```c
 int32_t mmcc_batch_copy(const uint64_t *gvas, void **buffers, const size_t *sizes,
-                        uint32_t count, int32_t direct, uint32_t flag = 0);
+                        uint32_t count, int32_t direct, uint32_t flag);
 ```
 
 **功能**
@@ -467,20 +467,20 @@ int32_t mmcc_batch_write_finish(const char **keys, uint32_t keys_count,
 
 **功能**
 
-显式通知 meta service 给定 key 的写入已完成。
+显式通知 MetaService 给定 key 的写入已完成。
 
 > [!NOTE] 说明
 >
-> - 调用方在 `mmcc_batch_copy` 写方向完成后必须调用此接口，meta service 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `mmcc_query` / `mmcc_batch_copy` 读方向读到数据。
+> - 调用方在 `mmcc_batch_copy` 写方向完成后必须调用此接口，MetaService 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `mmcc_query` / `mmcc_batch_copy` 读方向读到数据。
 > - 对于已处于 `READABLE` 的 key，再次调用为幂等并直接返回成功。
 > - 对未分配过的 key 返回 `MMC_UNMATCHED_KEY`。
 
-**参数**:
+**参数**
 
-- `keys`：已写入完成的键列表，每个键长度小于 256 个字节。
+- `keys`：已写入完成的键列表，每个键长度小于256个字节。
 - `keys_count`：键的数量。
-- `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，meta service 会移除该 blob）。
-- `outResults`：与 `keys` 等长的输出数组，每个元素为 meta service 对该键的实际更新结果。
+- `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，MetaService 会移除该 blob）。
+- `outResults`：与 `keys` 等长的输出数组，每个元素为 MetaService 对该键的实际更新结果。
 
 **返回值**
 
@@ -596,7 +596,7 @@ int32_t mmcc_evict_keys(const char **keys, uint32_t keys_count, uint16_t src_med
 
 ```c
 int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer *bufs,
-                       mmc_put_options& options, uint32_t flags, int *results);
+                       mmc_put_options options, uint32_t flags, int *results);
 ```
 
 **功能**
@@ -715,10 +715,10 @@ int32_t mmc_set_log_level(int level);
 
 - `discoveryURL`：发现服务URL。
 - `rankId`：Rank ID。
-- `rpcRetryTimeOut`：rpc重试超时时间。
+- `rpcRetryTimeOut`：RPC重试超时时间。
 - `timeOut`：超时时间。
 - `readThreadPoolNum`：读线程池线程数。
-- `aggregateIO`：是否聚合IO，默认false。
+- `aggregateIO`：是否聚合IO，默认true。
 - `writeThreadPoolNum`：写线程池线程数。
 - `logLevel`：日志级别。
 - `logFunc`：外部日志函数。
@@ -729,7 +729,7 @@ int32_t mmc_set_log_level(int level);
 
 ### ReplicateConfig
 
-客户端配置结构体，包含以下字段：
+副本配置结构体，包含以下字段：
 
 - `replicaNum`：副本数，最大为8，默认为1。
 - `preferredLocalServiceIDs`：强制分配的实例id列表，列表大小必须小于或等于replicaNum。
@@ -740,7 +740,7 @@ int32_t mmc_set_log_level(int level);
 
 - `discoveryURL`：发现服务URL。
 - `configStoreURL`：config store URL。
-- `httpURL`：http服务URL。
+- `httpURL`：HTTP服务URL。
 - `haEnable`：是否使能高可用。
 - `logLevel`：日志级别。
 - `logPath`：日志文件保存路径。
@@ -777,7 +777,7 @@ int32_t mmc_set_log_level(int level);
 - `accTlsConfig`：本地服务的TLS配置。
 - `logLevel`：日志级别。
 - `logFunc`：外部日志函数。
-- `hcomTlsConfig`：本地服务的TLS配置。
+- `hcomTlsConfig`：HCOM的TLS配置。
 - `configStoreTlsConfig`：config store的TLS配置。
 - `dynamicConfigEnable`：是否开启动态配置。
 - `dynamicConfigInterval`：动态配置的刷新间隔（秒）。
@@ -862,5 +862,5 @@ TLS配置结构体，包含以下字段：
 ## 注意事项
 
 - 推荐调用顺序：`mmc_setup` -> `mmc_init` -> 数据读写接口 -> `mmc_uninit`。
-- 所有键的长度必须小于256个字节。
+- 所有键的长度必须小于256字节。
 - 批量操作可以提高处理效率。

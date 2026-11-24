@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、SGLang、MindIE等开源推理框架。
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
@@ -63,9 +63,9 @@ docker pull quay.io/ascend/vllm-ascend:v0.18.0-a3
 
 启动容器的命令参考 [vllm-ascend部署GLM-5.1官方指导文档](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/tutorials/models/GLM5.html)。
 
-### 2. 安装MF
+### 2. 安装MemFabric
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+vllm-ascend官方镜像中已安装MemCache及其配套，可通过如下方式查询已有版本：
 
 ```shell
 pip list | grep mem
@@ -80,9 +80,7 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 如果因网络原因无法在线安装，可以在 [PyPI · The Python Package Index](https://pypi.org/) 下载安装包离线安装。
 
-安装其他非正式发布版可以直接源码编译安装，参考官方文档即可
-
-[memcache/doc/install_run.md](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md)
+安装其他非正式发布版可以直接源码编译安装，参考 [官方编译文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md)即可。
 
 ### 3. 修改配置文件
 
@@ -145,13 +143,16 @@ ock.mmc.local_service.max.dram.size = 1024GB
 
 运行[mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py)脚本扫描可用的物理内存：
 
-`python3 mem_scan.py`
+```bash
+python3 mem_scan.py
+```
 
 ![image.png](https://raw.gitcode.com/user-images/assets/7672916/348c0854-4efb-4803-8222-f6bf19589fa1/image.png 'image.png')
 
-通常2T内存的A3服务器最多有600+GB内存可供MemCache使用。如果扫描结果较少，可以通过下列命令清掉文件缓存
+通常2T内存的A3服务器最多有600+GB内存可供MemCache使用。如果扫描结果较少，可以通过下列命令清掉文件缓存。
 
-<span style="color:#e60000;">！！！注意！！！此命令为清缓存命令，会导致权重等缓存需要从文件系统重新加载，再次拉起vllm框架会变慢，请熟悉其背后代表的含义判断是否使用。</span>
+> [!WARNING] 注意
+> <span style="color:#e60000;">此命令为清缓存命令，会导致权重等缓存需要从文件系统重新加载，再次拉起vllm框架会变慢，请熟悉其背后代表的含义判断是否使用。</span>
 
 ```shell
 echo 3 > /proc/sys/vm/drop_caches
@@ -159,7 +160,7 @@ echo 3 > /proc/sys/vm/drop_caches
 
 如仍然较少，可能是内存碎片导致的，需要重启环境恢复。
 
-假设在上一步中扫描得知环境上至少有600GB可用内存，将如下配置中IP替换为MetaService节点IP，在每个节点上保存为mmc-local-standalone.conf
+假设在上一步中扫描得知环境上至少有600GB可用内存，将如下配置中IP替换为MetaService节点IP，在每个节点上保存为mmc-local-standalone.conf。
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -183,7 +184,7 @@ ock.mmc.local_service.dram.size = 600GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
-更多配置可以参考官方文档[MemCache Configs](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md)
+更多配置可以参考官方文档[MemCache Configs](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md)。
 
 ### 4. 准备推理服务启动相关脚本
 
@@ -294,9 +295,9 @@ if __name__ == "__main__":
 
 #### 4.2 vLLM启动脚本
 
-在每个节点上准备脚本 `run_dp_template.sh`
+在每个节点上准备脚本 `run_dp_template.sh`：
 
-##### P0
+**P0**
 
 ```shell
 nic_name="enp194s0f0" # change to your own nic name
@@ -386,7 +387,7 @@ vllm serve /home/weights/GLM5.1-W8A8 \
     }' 2>&1 | tee output.log
 ```
 
-##### P1
+**P1**
 
 ```shell
 nic_name="enp48s3u1u1" # change to your own nic name
@@ -478,7 +479,7 @@ vllm serve /home/weights/GLM5.1-W8A8 \
     }' 2>&1 | tee output.log
 ```
 
-##### D0
+**D0**
 
 ```shell
 nic_name="enx9c69d302197d" # change to your own nic name
@@ -572,7 +573,7 @@ vllm serve /home/weights/GLM5.1-W8A8 \
     }' 2>&1 | tee output.log
 ```
 
-##### D1
+**D1**
 
 ```shell
 nic_name="enx9c69d3020bab" # change to your own nic name
@@ -667,31 +668,31 @@ vllm serve /home/weights/GLM5.1-W8A8 \
 
 **需要根据环境做相应修改的包括：**
 
-- local_ip：本机IP地址
-- nic_name：本地网卡名称
-- 权重路径
+- local_ip：本机IP地址。
+- nic_name：本地网卡名称。
+- 权重路径。
 
-**相比基线脚本，启用MF时仅涉及以下两点变化**
+**相比基线脚本，启用MF时仅涉及以下两点变化：**
 
-1. 添加环境变量
+1. 添加环境变量。
 
     ```shell
     # 导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
     export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
-    # 设置Python哈子函数随机种子，保证不同实例接收相同请求后生成相同key
+    # 设置Python哈希函数随机种子，保证不同实例接收相同请求后生成相同key
     export PYTHONHASHSEED=0
     ```
 
-2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector
+2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector。
 
-   - MooncakeConnectorV1负责每个请求P=>D传输kvcache
-   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用
+   - MooncakeConnectorV1负责每个请求P=>D传输kvcache。
+   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用。
 
 #### 4.3 请求转发脚本
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)。
 
-使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）
+使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）。
 
 ```shell
 unset http_proxy
@@ -729,7 +730,7 @@ python load_balance_proxy_server_example.py \
 
 #### 5.1 拉起MetaService服务
 
-在之前选定的节点拉起MetaService元数据管理服务
+在之前选定的节点拉起MetaService元数据管理服务：
 
 ```shell
 export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
@@ -738,7 +739,7 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.2 拉起MemCache独立进程
 
-在每个节点上准备如下脚本，命名为memcache_standalone.py。
+在每个节点上准备如下脚本，命名为memcache_standalone.py：
 
 ```python
 import time
@@ -758,7 +759,7 @@ if __name__ == "__main__":
         time.sleep(1)
 ```
 
-在每个节点通过如下命令拉起MemCache独立进程
+在每个节点通过如下命令拉起MemCache独立进程：
 
 ```shell
 export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
@@ -769,33 +770,33 @@ python3 memcache_standalone.py
 
 #### 5.3 拉起推理服务
 
-在每个节点上通过以下命令拉起推理服务
+在每个节点上通过以下命令拉起推理服务。
 
-##### P0
+**P0**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 141.61.39.233 --dp-rpc-port 10521 --vllm-start-port 6700
 ```
 
-##### P1
+**P1**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 2 --dp-rank-start 2 --dp-address 141.61.39.233 --dp-rpc-port 10521 --vllm-start-port 6700
 ```
 
-##### D0
+**D0**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 4 --dp-rank-start 0 --dp-address 141.61.39.237 --dp-rpc-port 10523 --vllm-start-port 6721
 ```
 
-##### D1
+**D1**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 4 --dp-rank-start 4 --dp-address 141.61.39.237 --dp-rpc-port 10523 --vllm-start-port 6721
 ```
 
-最后拉起请求转发脚本
+最后拉起请求转发脚本：
 
 ```shell
 bash start_proxy.sh
@@ -803,9 +804,9 @@ bash start_proxy.sh
 
 ## 测试
 
-推荐使用vLLM官方多轮会话测试工具 [vllm/benchmarks/multi_turn/README.md at main · vllm-project/vllm](https://github.com/vllm-project/vllm/blob/main/benchmarks/multi_turn/README.md)
+推荐使用vLLM官方多轮会话测试工具 [vllm/benchmarks/multi_turn/README.md at main · vllm-project/vllm](https://github.com/vllm-project/vllm/blob/main/benchmarks/multi_turn/README.md)。
 
-在generate_multi_turn.json中可以配置对话数量、轮数、每轮输入输出等关键参数，这里以下面第一组数据为例
+在generate_multi_turn.json中可以配置对话数量、轮数、每轮输入输出等关键参数，这里以下面第一组数据为例。
 
 ```json
 {
@@ -837,7 +838,7 @@ bash start_proxy.sh
 
 ```
 
-使用如下命令启动测试
+使用如下命令启动测试：
 
 ```shell
 python benchmark_serving_multi_turn.py \

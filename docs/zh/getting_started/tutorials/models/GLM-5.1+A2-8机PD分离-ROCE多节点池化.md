@@ -2,7 +2,7 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KV Cache缓存系统，针对昇腾超节点、服务器实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、SGLang、MindIE等开源推理框架。
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
@@ -16,7 +16,7 @@
 
 【NPU驱动固件】：最低要求为25.5.1 [下载地址](https://www.hiascend.com/hardware/firmware-drivers/old/community?product=4&model=32&cann=All&driver=Ascend+HDK+25.5.1)
 
-【OS PAGESIZE】：使用命令 `getconf PAGESIZE` 查询系统页大小，若结果为64K则要求memcache/memfabric版本不低于1.3.1
+【OS PAGESIZE】：使用命令 `getconf PAGESIZE` 查询系统页大小，若结果为64K则要求memcache/memfabric版本不低于1.3.1。
 
 ## 部署
 
@@ -28,7 +28,7 @@ docker pull quay.nju.edu.cn/ascend/vllm-ascend:v0.18.0
 
 ### 2. 安装MemCache
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+vllm-ascend官方镜像中已安装MemCache及其配套，可通过如下方式查询已有版本：
 
 ```shell
 pip list | grep mem
@@ -49,7 +49,7 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下
+启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下。
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -57,7 +57,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService集�
 
 #### MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf
+任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf。
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -77,7 +77,7 @@ ock.mmc.log_level = info
 
 #### LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，根据实际情况修改IP和内存容量
+在每个节点上准备mmc-local.conf配置文件，根据实际情况修改IP和内存容量。
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -211,7 +211,7 @@ if __name__ == "__main__":
 
 #### 4.2 vLLM启动脚本
 
-在所有P节点上准备脚本`run_dp_template.sh`
+在所有P节点上准备脚本`run_dp_template.sh`：
 
 ```shell
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
@@ -324,7 +324,7 @@ vllm serve /data02/weight/GLM-5.1-w8a8_modelers \
 
 ```
 
-在所有D节点准备脚本`run_dp_template.sh`
+在所有D节点准备脚本`run_dp_template.sh`：
 
 ```shell
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
@@ -441,31 +441,31 @@ vllm serve /data02/weight/GLM-5.1-w8a8_modelers \
 
 **需要根据环境做相应修改的包括：**
 
-- local_ip：本机IP地址
-- nic_name：本地网卡名称
-- 权重路径
+- local_ip：本机IP地址。
+- nic_name：本地网卡名称。
+- 权重路径。
 
-**相比基线脚本，启用MF时仅涉及以下变化**
+**相比基线脚本，启用MF时仅涉及以下变化：**
 
-1. 添加了环境变量
+1. 添加了环境变量。
 
     ```shell
     # 导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
     export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
-    # 设置Python哈子函数随机种子，保证不同实例接收相同请求后生成相同key
+    # 设置Python哈希函数随机种子，保证不同实例接收相同请求后生成相同key
     export PYTHONHASHSEED=0
     ```
 
-2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector
+2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector。
 
-   - MooncakeConnectorV1负责每个请求P=>D传输kvcache
-   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用
+   - MooncakeConnectorV1负责每个请求P=>D传输kvcache。
+   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用。
 
 #### 4.3 请求转发脚本
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)。
 
-使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）
+使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）。
 
 ```shell
 unset http_proxy
@@ -504,13 +504,13 @@ python load_balance_proxy_server_example.py \
 
 #### 5.1 在每个节点配置大页内存
 
-宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量
+宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量。
 
 ```shell
 grep -i huge /proc/meminfo
 ```
 
-计算方法为
+计算方法为：
 
 ```text
 每台环境所需大页数量 = 单卡内存量 * 服务使用卡数 / 大页大小
@@ -518,13 +518,13 @@ grep -i huge /proc/meminfo
 
 例如，每台服务器8张卡，每卡配置100GB内存，大页大小为2MB，则每台环境需要大页数量为 `100GB * 8 / 2MB = 409600`。
 
-通过如下命令设置大页数量
+通过如下命令设置大页数量：
 
 ```shell
 echo 409600 > /proc/sys/vm/nr_hugepages
 ```
 
-如果是非root用户可使用如下命令
+如果是非root用户可使用如下命令：
 
 ```shell
 echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
@@ -532,7 +532,7 @@ echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
 
 #### 5.2 拉起MetaService元数据管理服务
 
-在前面选中的MetaService启动节点通过如下脚本拉起MetaService元数据管理服务
+在前面选中的MetaService启动节点通过如下脚本拉起MetaService元数据管理服务。
 
 ```shell
 export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
@@ -541,7 +541,7 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.3 在所有节点拉起推理服务
 
-##### P0~P4
+**P0~P4**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-start 0 --dp-address <prefill_node_0_ip> --dp-rpc-port 63521 --vllm-start-port 6700
@@ -553,7 +553,7 @@ python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-s
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-start 3 --dp-address <prefill_node_0_ip> --dp-rpc-port 63521 --vllm-start-port 6700
 ```
 
-##### D0~D4
+**D0~D4**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 0 --dp-address <decode_node_0_ip> --dp-rpc-port 63523 --vllm-start-port 6721

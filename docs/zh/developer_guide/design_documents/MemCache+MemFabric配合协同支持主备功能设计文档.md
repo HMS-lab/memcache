@@ -1,28 +1,28 @@
 # MemCache MetaService 主备高可用协同设计
 
-**作者 (Authors):** @Ascend/Memcache
+**作者（Authors）：** @Ascend/Memcache
 
-**创建日期 (Created):** 2026-07-29
+**创建日期（Created）：** 2026-07-29
 
-**更新日期 (Updated):** 2026-07-29
+**更新日期（Updated）：** 2026-07-29
 
 ---
 
-# 1. 概述
+## 1. 概述
 
-## 1.1 简介
+### 1.1 简介
 
 本提案面向 MemCache MetaService 的高可用部署场景，提供基于 MetaService 内嵌 mf ConfigStore 能力的主备协同方案。将 mf 的 `AccStoreServer`（ConfigStore 服务端）与 `SmemEtcdStoreBackend`（mf 后端）内嵌到 MetaService 进程中，利用 mf 分布式锁完成主备选主，通过 mf 完成服务发现——leader 地址写入 mf 后端，任何组件通过 mf 查询即可定位当前服务的 MetaService。
 
 核心思路是**将管理面全流程归一化到 mf 底座**：选主、故障检测、事件分发、服务发现全部基于 mf 完成。metaserver & rank 不需要各自实现选主逻辑和心跳检测，统一通过 mf 注册回调响应管理面事件。新 leader 上任后，各 rank 节点通过重新注册完成集群恢复，沿用原有恢复流程。
 
-## 1.2 动机
+### 1.2 动机
 
 当前 MetaService 的 HA 方案依赖 Python 脚本通过外部平台 API 做选主，存在部署环境强绑定、故障恢复链路长的问题。metaserver & rank 各自维护故障检测逻辑，重复且易不一致。
 
 本方案将管理面能力迁移到 mf 底座，消除环境绑定，缩短故障恢复时间，同时通过内嵌 ConfigStore 简化部署拓扑。
 
-## 1.3 目标
+### 1.3 目标
 
 **目标：**
 
@@ -41,7 +41,7 @@
 
 ---
 
-# 2. 用例分析（需求分析）
+## 2. 用例分析（需求分析）
 
 | 用例                                  | 优先级 | 功能与性能目标                     | 备注                                  |
 | ------------------------------------- | ------ | ---------------------------------- | ------------------------------------- |
@@ -56,9 +56,9 @@
 
 ---
 
-# 3. 方案设计
+## 3. 方案设计
 
-## 3.1 总体方案
+### 3.1 总体方案
 
 ```mermaid
 flowchart TB
@@ -197,7 +197,7 @@ sequenceDiagram
     Note over R,MS2: === 服务恢复 ===
 ```
 
-## 3.2 技术选型
+### 3.2 技术选型
 
 | 方案                            | 优点                                            | 缺点                     | 决策         |
 | ------------------------------- | ----------------------------------------------- | ------------------------ | ------------ |
@@ -214,11 +214,11 @@ sequenceDiagram
 | 消除环境绑定     | 不依赖任何平台 API，可在物理机、虚拟机、容器任意环境部署     |
 | 服务发现内置     | 组件通过 mf 查询即知 leader 真实地址，不依赖外部负载均衡     |
 | 消除重复检测逻辑 | metaserver & rank 不需要各自实现心跳检测、leader 轮询，全部由 mf 底座统一完成 |
-| 事件分发一致性   | 所有管理面事件（leader 切换、link 断链、rank 超时）从同一入口到达各组件，避免先后顺序和漏分发 |
+| 事件分发一致性   | 所有管理面事件（leader 切换、link 断链、rank 超时）从同一入口到达各组件，避免先后顺序错乱和漏分发 |
 | 减少适配成本     | 上层只需要适配少量回调接口，后续 mf 底座新增的事件类型自动受益 |
 | 降低根因定位难度 | 所有管理面事件触发路径在 mf 底座有唯一日志记录               |
 
-## 3.3 功能与性能设计
+### 3.3 功能与性能设计
 
 **选主机制（mf 分布式锁）：**
 
@@ -274,7 +274,7 @@ int smem_bm_get_store_server_info(char *ip, size_t ipLen, uint16_t *port);
 | 部署   | 去掉平台环境变量，需要 mf 后端存储                           |
 | 兼容性 | `tcp://` 本地模式不变                                        |
 
-## 3.4 安全隐私与 DFX 设计
+### 3.4 安全隐私与 DFX 设计
 
 **安全设计：**
 
@@ -289,7 +289,7 @@ int smem_bm_get_store_server_info(char *ip, size_t ipLen, uint16_t *port);
 | Standby 宕机    | 重启后成为 standby，通过 mf 连接当前 leader                  |
 | 后端断连        | 等待恢复，不退出                                             |
 | Rank 心跳超时   | mf 检测 → 回调 `ClearResource`                               |
-| 原 leader 恢复  | 成为 standby，通过 mf 锁保证不会双 leader                    |
+| 原 leader 恢复  | 成为 standby，通过 mf 锁保证不会出现双 leader                    |
 | Rank 断连后恢复 | 重连到新 leader 后 BmRegister 重新注册                       |
 
 **测试设计：**
@@ -300,7 +300,7 @@ int smem_bm_get_store_server_info(char *ip, size_t ipLen, uint16_t *port);
 | 双进程集成 | 两进程选主验证、kill leader 升主、mf 查询 leader 地址 |
 | 故障注入   | Leader kill、后端断连、网络分区、rank 批量重注册      |
 
-## 3.5 编程与调用设计
+### 3.5 编程与调用设计
 
 **配置项：**
 
@@ -337,7 +337,7 @@ ock.mmc.log_level = info
 
 ---
 
-# 4. 风险和缺点
+## 4. 风险和缺点
 
 | 风险                       | 说明                             | 缓解措施             |
 | -------------------------- | -------------------------------- | -------------------- |
@@ -346,6 +346,6 @@ ock.mmc.log_level = info
 
 ---
 
-# 5. 现有技术
+## 5. 现有技术
 
 现有方案已验证了基于 mf 的 HA 方案可行性：使用 `SmemEtcdStoreBackend` + `AccStoreServer` 搭建 mf ConfigStore 路径，实现了 `StartConfigStoreWithEtcdBackend()` 流程。本方案在此基础上将 AccStoreServer 内嵌到 MetaService 进程，将管理面全流程（选主、服务发现、故障检测）归一化到 mf 底座，各节点通过重新注册完成集群恢复。

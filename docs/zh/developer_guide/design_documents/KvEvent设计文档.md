@@ -12,39 +12,39 @@
 
 ***
 
-# 1. 概述
+## 1. 概述
 
-## 1.1 简介
+### 1.1 简介
 
 kvevent广播写操作事件。在元数据写入或删除时通过ZMQ PUB发送事件到订阅者。此功能对接PyMotor kv-conductor计算kv亲和度以使能缓存感知prefill调度。
 
-## 1.2 动机
+### 1.2 动机
 
-现状：Agentic AI 多轮对话动辄数十万 Token，请求间共享大量相同前缀（System Prompt、历史消息、RAG 知识库）。
+**现状**：Agentic AI 多轮对话动辄数十万 Token，请求间共享大量相同前缀（System Prompt、历史消息、RAG 知识库）。
 
-痛点： 跨请求随机调度导致 KV Cache 无法命中，每轮重复 Prefill 全量上下文，造成 TTFT 高企与算力严重浪费。
+**痛点**：跨请求随机调度导致 KV Cache 无法命中，每轮重复 Prefill 全量上下文，造成 TTFT 高企与算力严重浪费。
 
-解决方案：缓存感知调度。精准识别最长前缀命中，智能路由请求至最优节点，最大化 KV 复用。
+**解决方案**：缓存感知调度，精准识别最长前缀命中，智能路由请求至最优节点，最大化 KV 复用。
 
-跨请求 KV 复用：基于 Memcache 池化存储保存已算 KV，后续请求直接命中，消除重复 Prefill。
+**跨请求 KV 复用**：基于 Memcache 池化存储保存已算 KV，后续请求直接命中，消除重复 Prefill。
 
-## 1.3 目标
+### 1.3 目标
 
 目标：赋能PyMotor kv池状态感知，使能缓存感知prefill调度，最大化KV复用，降低TTFT。
 
 非目标：kvevent仅广播事件，不做调度、编排。性能提升依赖PyMotor调度kv复用度。
 
-# 2. 用例分析（需求分析）
+## 2. 用例分析（需求分析）
 
 | 用例     | 优先级 | 性能目标 / 功能目标                          | 备注                                                     |
 | ------ | --- | ------------------------------------ | ------------------------------------------------------ |
 | 缓存状态感知 | P0  | 开启kvevent广播功能后memcache性能不劣化          | ZMQ以异步队列+DONTWAIT方式实现，不阻塞功能主路径                         |
 | HA主备切换 | P1  | 主备切换时事件发布不丢、不乱                       | SetActive(false)停写队列、SetActive(true)恢复，HA模式下默认inactive |
-| 状态信息   | P2  | 提供Restful API返回事件发送量、丢弃量等统计信息，提升可维测性 | KvEventStats覆盖published/dropped/skipped等维度             |
+| 状态信息   | P2  | 提供RESTful API返回事件发送量、丢弃量等统计信息，提升可维测性 | KvEventStats覆盖published/dropped/skipped等维度             |
 
-# 3. 方案设计
+## 3. 方案设计
 
-## 3.1 总体方案
+### 3.1 总体方案
 
 在元数据写入/删除操作成功后，通过ZMQ PUB socket异步广播kv事件。整体架构如下：
 
@@ -66,13 +66,13 @@ kvevent广播写操作事件。在元数据写入或删除时通过ZMQ PUB发送
 - **优先级**：REMOVED/CLEARED为高优先级事件，队列满时可挤占STORED位置，确保删除事件不丢。
 - **HA适配**：备节点默认`active=false`，主备切换时通过SetActive动态启停发布。
 
-## 3.2 技术选型
+### 3.2 技术选型
 
 | 方案          | 优势                               | 劣势              | 决策     |
 | ----------- | -------------------------------- | --------------- | ------ |
 | ZMQ PUB/SUB | 成熟稳定、零拷贝发送、天然支持多订阅者、LINGER=0快速关闭 | 无内置重试、需管理SNDHWM | **选用** |
 
-### 加密通讯方案
+#### 加密通讯方案
 
 | 方案           | 优势                                       | 劣势                          | 决策     |
 | ------------ | ---------------------------------------- | --------------------------- | ------ |
@@ -84,31 +84,31 @@ kvevent广播写操作事件。在元数据写入或删除时通过ZMQ PUB发送
 
 CURVE 是 ZMQ 官方推荐的加密通讯机制，基于 NaCl 加密库，提供端到端加密和可选的客户端认证。
 
-- **加密算法**：Curve25519（密钥交换）+ XSalsa20-Poly1305（对称加密）
+- **加密算法**：Curve25519（密钥交换）+ XSalsa20-Poly1305（对称加密）。
 - **密钥格式**：Z85 编码的 40 字符字符串（32 字节二进制）。密钥对必须通过 ZMQ 原生接口 (zmq_curve_keypair()) 或底层 libsodium 库生成。这些接口内部调用操作系统的密码学安全伪随机数生成器 (CSPRNG)，确保密钥具备不可预测的高熵值。
 离线生成原则：密钥的生成过程在部署前的离线环境中完成，严禁在运行时动态生成或使用弱随机源。
-- **认证模式**：支持 server-only 认证（仅加密）或 server+client 双向认证（需 ZAP 协议）
-- **官方文档**：<https://libzmq.readthedocs.io/en/latest/zmq_setsockopt.html>
+- **认证模式**：支持 server-only 认证（仅加密）或 server+client 双向认证（需 ZAP 协议）。
+- **官方文档**：<https://libzmq.readthedocs.io/en/latest/zmq_setsockopt.html>。
 
 本项目采用 server-only 认证模式，仅加密通讯，不做客户端认证。若启用加密但密钥配置异常，系统自动降级为未加密模式并输出 ERROR 日志。
 
-## 3.3 功能与性能设计
+### 3.3 功能与性能设计
 
-### 事件类型
+#### 事件类型
 
 | 事件      | KvEventType | 含义            | 优先级 |
 | ------- | ----------- | ------------- | --- |
 | STORED  | `STORED`    | KV块写入完成       | 普通  |
 | REMOVED | `REMOVED`   | KV块删除完成       | 高   |
-| CLEARED | `CLEARED`   | 指定nd/rank全量清除 | 高   |
+| CLEARED | `CLEARED`   | 指定node/rank全量清除 | 高   |
 
-### 核心数据流
+#### 核心数据流
 
 1. **入队阶段**：调用方线程加锁入队。STORED在队列达`queueCapacity`时直接丢弃；REMOVED/CLEARED在队列达`2×queueCapacity`（HardQueueCapacity）时先挤占STORED，仍满则丢弃并计入`droppedHighPriorityEvents`。
 2. **发送阶段**：Worker线程批量取出（maxBatchSize），逐事件BuildEvent（提取blockHash、填充元数据），msgpack序列化后ZMQ发送。发送失败时计入`droppedEvents`/`droppedStoredEvents`/`droppedHighPriorityEvents`。
 3. **ZMQ帧格式**：三帧多部分消息 — `topic | seq(BE uint64) | payload(msgpack map array)`。
 
-### KvEvent字段
+#### KvEvent字段
 
 | 字段               | 类型                    | 适用事件类型           | 说明                                 |
 | ---------------- | --------------------- | ---------------- | ---------------------------------- |
@@ -130,7 +130,7 @@ CURVE 是 ZMQ 官方推荐的加密通讯机制，基于 NaCl 加密库，提供
 
 > **适用事件类型**：common = STORED/REMOVED/CLEARED均有；stored + removed = 仅STORED和REMOVED（CLEARED在seq\_hashes后直接return）；stored only = 仅STORED。
 
-### objectKey 的 block hash 解析
+#### objectKey 的 block hash 解析
 
 `ExtractBlockHashFromObjectKey` 同时兼容以下格式：
 
@@ -141,19 +141,19 @@ CURVE 是 ZMQ 官方推荐的加密通讯机制，基于 NaCl 加密库，提供
 包含独立 `@partial@` 字段的对象属于请求私有的部分快照，解析返回空值，不把其末尾数字作为共享缓存的 block hash。
 此规则只影响事件 hash 提取，不修改对象存储 key、读写标识或事件线格式。未解析 key 仍沿用现有的统计和事件处理流程。
 
-### 性能约束
+#### 性能约束
 
 - 入队操作：O(1)加锁入队，不影响写入热路径。
 - ZMQ发送：`ZMQ_DONTWAIT`非阻塞，SNDHWM=10000，满则返回EAGAIN并计入dropped统计。
 - 析构安全：`ZMQ_DONTWAIT`保证worker线程不阻塞于send，`stop_`标志+`join()`可靠完成；`ZMQ_LINGER=0`确保socket关闭时丢弃未发送帧。
 
-## 3.4 安全隐私与DFX设计
+### 3.4 安全隐私与DFX设计
 
 兼容性：模块化设计，kvevent代码独立，仅在写入成功时插入广播代码。配置项`mmc_kv_events_config_t`作为`mmc_meta_service_config_t`子结构体，默认`enable=false`，不影响存量配置。
 
 可维护性：Transport以`IKvEventTransport`抽象基类方式，仅暴露`Send(seq, payload)`接口，方便未来支持其他广播方式（如HTTP、gRPC）。
 
-可测试性：代码仓流水线继承UT并跟踪测试覆盖率（行覆盖率>=70%，分支覆盖率>=40%）。UT通过mock transport验证入队、丢包、批量发送、HA切换等场景。
+可测试性：代码仓流水线继承UT并跟踪测试覆盖率（行覆盖率>=70%、分支覆盖率>=40%）。UT通过mock transport验证入队、丢包、批量发送、HA切换等场景。
 
 可靠性：
 
@@ -162,11 +162,13 @@ CURVE 是 ZMQ 官方推荐的加密通讯机制，基于 NaCl 加密库，提供
 - `MmcMetaChangeCallbacks`读写通过`std::mutex`保护，消除Stop()期间回调竞争写入UB。
 - ZMQ `DONTWAIT`避免worker阻塞导致析构挂死。
 
-## 3.5 编程与调用设计
+### 3.5 编程与调用设计
 
-### 3.5.1 编程模型基本设计
+#### 3.5.1 编程模型基本设计
 
-\*\*开发环境设计：\*\*同Memcache主项目（C++17、CMake >= 3.12、Ninja/Make）。
+**开发环境设计：** 
+
+同Memcache主项目（C++17、CMake >= 3.12、Ninja/Make）。
 
 **开发约束：**
 
@@ -177,9 +179,9 @@ CURVE 是 ZMQ 官方推荐的加密通讯机制，基于 NaCl 加密库，提供
 
 - 功能验收：启动meta service配置`kvEvents.enable=true`，订阅端收到STORED/REMOVED/CLEARED事件。
 - 性能验收：开启kv\_events后memcache基准性能不低于关闭时（入队O(1)、ZMQ DONTWAIT不阻塞）。
-- 可维测验收：通过Restful API获取`KvEventStats`，验证published/dropped计数正确。
+- 可维测验收：通过RESTful API获取`KvEventStats`，验证published/dropped计数正确。
 
-### 3.5.2 配置说明
+#### 3.5.2 配置说明
 
 KV事件广播功能通过MetaService配置文件开启，支持以下配置项：
 
@@ -203,11 +205,11 @@ KV事件广播功能通过MetaService配置文件开启，支持以下配置项�
 - 订阅端（如 kv-conductor）需要配置 server 的公钥才能解密接收事件。公钥需通过安全渠道线下分发给订阅端。
 - 密钥生成方式：使用 `zmq_curve_keypair()` 函数或 `zmqcert` 工具预先生成 Z85 编码的密钥对。
 
-### 3.5.3 编程手册设计
+#### 3.5.3 编程手册设计
 
 在已有`doc/memcache_config.md`中新增`kv_events`配置项说明，在`doc/memcache_restful_api.md`中新增`/stats/kv_events`查询接口说明。不单独输出手册。
 
-# 4. 缺点和风险
+## 4. 缺点和风险
 
 | 风险             | 影响                                     | 应对措施                                                                    |
 | -------------- | -------------------------------------- | ----------------------------------------------------------------------- |
@@ -215,7 +217,7 @@ KV事件广播功能通过MetaService配置文件开启，支持以下配置项�
 | HA备节点不发布       | 备节点期间事件不广播，主切换后需重新建立亲和                 | SetActive(true)后立即恢复发布，kv-conductor应容忍短暂空窗                              |
 | objectKey格式不兼容 | seq\_hashes解析失败导致skippedUnparsedKeys增长 | skippedUnparsedKeys统计可观测；ExtractBlockHashFromObjectKey需与上层objectKey格式同步 |
 
-# 5. 现有技术
+## 5. 现有技术
 
 | 项目/社区                   | 设计                                       | 本项目借鉴                    | 差异                                               |
 | ----------------------- | ---------------------------------------- | ------------------------ | ------------------------------------------------ |
@@ -223,18 +225,18 @@ KV事件广播功能通过MetaService配置文件开启，支持以下配置项�
 | Redis Pub/Sub           | 通道发布/订阅，支持多消费者                           | 一对多广播模型                  | Redis需额外部署；本项目ZMQ嵌入式、零依赖                         |
 | Kafka                   | 分布式消息队列，持久化、重试                           | 无                        | Kafka过重，不需要持久化/重放，ZMQ满足低延迟场景                     |
 
-# 6. 未解决问题
+## 6. 未解决问题
 
 1. 通讯加密开发中。
 
 ***
 
-附录
+## 附录
 
-- **参考资料：** vLLM kv-event实现、ZMQ PUB/SUB文档、msgpack规范
+- **参考资料：** vLLM kv-event实现、ZMQ PUB/SUB文档、msgpack规范。
 - **术语表：**
-  - kv-conductor：PyMotor侧KV亲和度计算服务
-  - TTFT：Time To First Token
-  - SNDHWM：ZMQ Send High Water Mark，发送端最大缓冲消息数
-  - DONTWAIT：ZMQ非阻塞发送标志
-- **文档更新计划：** 同步更新`doc/memcache_config.md`（kv\_events配置项）、`doc/memcache_restful_api.md`（stats查询接口）
+  - kv-conductor：PyMotor侧KV亲和度计算服务。
+  - TTFT：Time To First Token。
+  - SNDHWM：ZMQ Send High Water Mark，发送端最大缓冲消息数。
+  - DONTWAIT：ZMQ非阻塞发送标志。
+- **文档更新计划：** 同步更新`doc/memcache_config.md`（kv\_events配置项）、`doc/memcache_restful_api.md`（stats查询接口）。
