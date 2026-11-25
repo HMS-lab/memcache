@@ -58,6 +58,7 @@ nav:
       - 设计文档:
           - KvEvent: developer_guide/design_documents/KvEvent设计文档.md
           - 定时碎片整理和强制淘汰: developer_guide/design_documents/定时碎片整理和强制淘汰设计文档.md
+          - 数据迁移（Drain）: developer_guide/design_documents/数据迁移（drain）功能设计文档.md
           - GVA直接读写功能: developer_guide/design_documents/GVA直接读写功能设计文档.md
           - MemCache+MemFabric配合协同支持主备功能: developer_guide/design_documents/MemCache+MemFabric配合协同支持主备功能设计文档.md
           - 节点亲和分配策略（local_first）（升级版）（WIP): developer_guide/design_documents/节点亲和分配策略（local_first）设计文档（升级版）（WIP).md

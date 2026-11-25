@@ -42,6 +42,8 @@ constexpr auto OCK_MMC_META_LRU_TYPE = std::make_pair("ock.mmc.meta_service.lru_
 constexpr auto OCK_MMC_META_NET_POOL_BASE =
     std::make_pair("ock.mmc.meta_service.net_pool_base", MMC_DEFAULT_META_NET_POOL_BASE);
 constexpr auto OKC_MMC_LOCAL_SERVICE_BACKEND_ID = std::make_pair("ock.mmc.local_service.backend_id", "");
+// drain 的节点标签：一个 label 对应 1~N 个 rank（同机多实例），未配置时仍可用 rank id 排空
+constexpr auto OKC_MMC_LOCAL_SERVICE_NODE_LABEL = std::make_pair("ock.mmc.local_service.node_label", "");
 // GC eviction yield: periodically sleep during eviction loop to release the write lock,
 // allowing blocked Put/Get/Exist requests to acquire the lock and execute.
 // yieldInterval=0 disables yield (backward compatible). Recommended: interval=100, duration=100us.

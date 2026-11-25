@@ -20,10 +20,14 @@
 
 #include "mmc_logger.h"
 #include "mmc_tls_util.h"
+#include "common/mmc_functions.h"
 
 #include "mmc_http_server.h"
 
-constexpr uint32_t kHttpWorkerCount = 2;
+// REST 管理面并发度：drain 是同步 handler，会独占一个 worker，这里按 16 放宽，
+// 避免 2 个长耗时迁移就把 /health、/metrics 一起堵住
+constexpr uint32_t kHttpWorkerCount = 16;
+constexpr uint32_t kDefaultDrainConcurrency = 8;
 constexpr char kContentTypeJsonUtf8[] = "application/json; charset=utf-8";
 constexpr char kContentTypeTextUtf8[] = "text/plain; charset=utf-8";
 constexpr char kContentTypePrometheus[] = "text/plain; version=0.0.4";
@@ -31,7 +35,6 @@ constexpr char kMetadataUpdatedText[] = "metadata updated";
 constexpr char kMetadataDeletedText[] = "metadata deleted";
 constexpr char K_KEY_DELETED_TEXT[] = "key deleted";
 constexpr char K_ALL_KEYS_DELETED_TEXT[] = "all keys deleted";
-constexpr char kErrorNotSupported[] = "Not supported";
 constexpr char kErrorInternalServer[] = "Internal server error";
 constexpr char kErrorKeyNotFound[] = "Key not found";
 constexpr char kErrorSegmentNotFound[] = "Segment not found";
@@ -76,6 +79,26 @@ int ReplyJsonError200(ock::acc::AccHttpRequestContext &ctx, const std::string &m
     errorBody["error_message"] = message;
     errorBody["timestamp"] = CurrentTimestamp();
     return ReplyJsonOk(ctx, errorBody);
+}
+
+/**
+ * @brief 统一错误响应：body 结构与 200 错误一致（success=false + error_message + timestamp），
+ *        仅 HTTP 状态码不同，便于调用方用同一套解析逻辑。
+ */
+int ReplyJsonError(ock::acc::AccHttpRequestContext &ctx, ock::acc::AccHttpStatusCode statusCode,
+                   const std::string &message)
+{
+    nlohmann::json errorBody;
+    errorBody["success"] = false;
+    errorBody["error_message"] = message;
+    errorBody["timestamp"] = CurrentTimestamp();
+    return ctx.Reply(statusCode, kContentTypeJsonUtf8, errorBody.dump());
+}
+
+/** @brief 客户端错误（请求体/参数非法）统一返回 400 */
+int ReplyJsonError400(ock::acc::AccHttpRequestContext &ctx, const std::string &message)
+{
+    return ReplyJsonError(ctx, ock::acc::AccHttpStatusCode::BAD_REQUEST, message);
 }
 
 bool GetRequiredParam(ock::acc::AccHttpRequestContext &ctx, const std::string &paramName, std::string &value)
@@ -566,12 +589,117 @@ void MmcHttpServer::RegisterSegmentManagementEndpoints()
 
 void MmcHttpServer::RegisterDrainJobEndpoints()
 {
-    auto notSupportedHandler = [](acc::AccHttpRequestContext &ctx) -> int32_t {
-        return ReplyJsonError200(ctx, kErrorNotSupported);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/api/v1/drain_jobs", notSupportedHandler);
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/drain_jobs/query", notSupportedHandler);
-    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/api/v1/drain_jobs/cancel", notSupportedHandler);
+    // POST /api/v1/drain_jobs 异步提交 Drain，返回 drain_id。
+    // target_node_labels 省略时自动选目标。迁移进度与结果通过 query 获取。
+    server_->RegisterHttpHandler(
+        acc::AccHttpMethod::POST, "/api/v1/drain_jobs", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+            if (restApiFacade_ == nullptr) {
+                return ReplyJsonError200(ctx, kErrorInternalServer);
+            }
+            nlohmann::json body;
+            try {
+                body = nlohmann::json::parse(BodyToString(ctx));
+            } catch (const nlohmann::json::parse_error &) {
+                return ReplyJsonError400(ctx, "Invalid JSON body");
+            }
+            if (!body.contains("node_label") || !body["node_label"].is_string() ||
+                body["node_label"].get<std::string>().empty()) {
+                return ReplyJsonError400(ctx, "Missing or invalid 'node_label' in request body");
+            }
+            const std::string nodeLabel = body["node_label"].get<std::string>();
+
+            std::vector<std::string> targetNodeLabels;
+            if (body.contains("target_node_labels") && !body["target_node_labels"].is_null()) {
+                if (!body["target_node_labels"].is_array() ||
+                    !GetStringArray(body["target_node_labels"], targetNodeLabels)) {
+                    return ReplyJsonError400(ctx, "'target_node_labels' must be an array of strings");
+                }
+            }
+
+            if (!IsValidNodeLabel(nodeLabel) ||
+                !std::all_of(targetNodeLabels.begin(), targetNodeLabels.end(), IsValidNodeLabel)) {
+                return ReplyJsonError400(ctx, NODE_LABEL_REQUIREMENT);
+            }
+
+            uint32_t maxConcurrency = kDefaultDrainConcurrency;
+            if (body.contains("max_concurrency") && !body["max_concurrency"].is_null()) {
+                const auto &value = body["max_concurrency"];
+                if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > UINT32_MAX)) {
+                    return ReplyJsonError400(ctx, "'max_concurrency' must be an integer no greater than UINT32_MAX");
+                }
+                maxConcurrency =
+                    !value.is_number_unsigned() && value.get<int64_t>() < 1 ? 1U : std::max(1U, value.get<uint32_t>());
+            }
+
+            nlohmann::json result;
+            const Result ret = restApiFacade_->DrainJob(nodeLabel, targetNodeLabels, maxConcurrency, result);
+            if (ret != MMC_OK) {
+                // 请求本身不成立（label 解析不到 / 参数非法）→ 400；其余视为运行期失败，仍回 200 + success=false
+                const bool clientError =
+                    ret == MMC_INVALID_PARAM || ret == MMC_UNMATCHED_KEY || ret == MMC_OBJECT_NOT_EXISTS;
+                if (clientError) {
+                    return ReplyJsonError400(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
+                }
+                return ReplyJsonError200(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
+            }
+            return ReplyJsonOk(ctx, result);
+        });
+
+    // GET /api/v1/drain_jobs/query —— 返回当前处于 draining 的 rank 列表（无 job manager，查询设计待重构）
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/drain_jobs/query",
+                                 [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+                                     if (restApiFacade_ == nullptr) {
+                                         return ReplyJsonError200(ctx, kErrorInternalServer);
+                                     }
+                                     std::string drainId;
+                                     (void)ctx.Param("drain_id", drainId);
+                                     nlohmann::json result;
+                                     const Result ret = restApiFacade_->QueryDrainJob(drainId, result);
+                                     if (ret == MMC_UNMATCHED_KEY) {
+                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND,
+                                                               result.value("message", "drain job not found"));
+                                     }
+                                     if (ret != MMC_OK) {
+                                         return ReplyJsonError200(ctx, result.value("message", kErrorInternalServer));
+                                     }
+                                     return ReplyJsonOk(ctx, result);
+                                 });
+
+    // POST /api/v1/drain_jobs/cancel —— 取消一个进行中的 drain（协作式：只置标志，异步生效）
+    //   body: {"drain_id": "<uuid>"}
+    //   响应：200 {"status":"cancelling"} / 400 缺 drain_id / 404 未找到 / 409 已结束
+    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/api/v1/drain_jobs/cancel",
+                                 [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+                                     if (restApiFacade_ == nullptr) {
+                                         return ReplyJsonError200(ctx, kErrorInternalServer);
+                                     }
+                                     nlohmann::json body;
+                                     try {
+                                         body = nlohmann::json::parse(BodyToString(ctx));
+                                     } catch (const nlohmann::json::parse_error &) {
+                                         return ReplyJsonError400(ctx, "Invalid JSON body");
+                                     }
+                                     if (!body.contains("drain_id") || !body["drain_id"].is_string() ||
+                                         body["drain_id"].get<std::string>().empty()) {
+                                         return ReplyJsonError400(ctx, "Missing or invalid 'drain_id' in request body");
+                                     }
+                                     const std::string drainId = body["drain_id"].get<std::string>();
+
+                                     nlohmann::json result;
+                                     const Result ret = restApiFacade_->CancelDrainJob(drainId, result);
+                                     if (ret == MMC_INVALID_PARAM) {
+                                         return ReplyJsonError400(ctx, result.value("message", "invalid drain_id"));
+                                     }
+                                     if (ret == MMC_UNMATCHED_KEY) {
+                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND,
+                                                               result.value("message", "drain job not found"));
+                                     }
+                                     if (ret != MMC_OK) {
+                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::CONFLICT,
+                                                               result.value("message", "drain job already finished"));
+                                     }
+                                     return ReplyJsonOk(ctx, result);
+                                 });
 }
 
 void MmcHttpServer::RegisterMfClusterStatusEndpoint()

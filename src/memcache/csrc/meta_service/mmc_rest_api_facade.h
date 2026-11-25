@@ -93,6 +93,14 @@ public:
     Result BuildSegmentRemaining(nlohmann::json &result) const;
 
     Result BuildMetricsSummary(bool serviceReady, std::string &result) const;
+
+    // drain job：异步提交排空 node_label 下的全部 HBM/DRAM 副本，返回任务 uuid
+    Result DrainJob(const std::string &nodeLabel, const std::vector<std::string> &targetNodeLabels,
+                    uint32_t maxConcurrency, nlohmann::json &result);
+    // 查询 drain 任务：drainId 非空时按 uuid 精确查询（未找到返回 MMC_UNMATCHED_KEY），为空时返回全部
+    Result QueryDrainJob(const std::string &drainId, nlohmann::json &result) const;
+    // 取消 drain 任务：只置取消标志并立即返回（异步生效），结果通过 query 轮询到 cancelled
+    Result CancelDrainJob(const std::string &drainId, nlohmann::json &result) const;
     Result BuildPrometheusMetrics(bool serviceReady, std::string &result) const;
 
     Result GetPtracerText(std::string &result) const;

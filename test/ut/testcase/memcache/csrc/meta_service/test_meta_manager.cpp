@@ -66,6 +66,14 @@ protected:
     {
         return mgr->rewarmThreadPool_;
     }
+    static auto &DrainThreadPool(MmcRef<MmcMetaManager> &mgr)
+    {
+        return mgr->drainThreadPool_;
+    }
+    static auto &CoordinatorThreadPool(MmcRef<MmcMetaManager> &mgr)
+    {
+        return mgr->threadPool_;
+    }
     // 桥接调用私有方法 ForceEvictForFragmentation（同步执行，返回释放的 key 个数）
     static size_t ForceEvictForFragmentation(MmcRef<MmcMetaManager> &mgr, MediaType media,
                                              const std::vector<uint32_t> &fragmentedRanks, uint64_t wantAllocSize)
@@ -3174,6 +3182,41 @@ TEST_F(TestMmcMetaManager, ForceEvict_MultiReplicaReleasesOnlyTargetRankBlob)
     }
 
     metaMng->Stop();
+}
+
+// 所有协调线程同时等待迁移任务时，独立迁移池仍能执行；Stop 必须等协调和迁移任务都退出。
+TEST_F(TestMmcMetaManager, StopWaitsForCoordinatorsAndIndependentDrainWorkers)
+{
+    constexpr uint64_t defaultTtl = 2000;
+    constexpr uint16_t highWatermark = 70;
+    constexpr uint16_t lowWatermark = 60;
+    constexpr auto readyTimeout = std::chrono::seconds(2);
+    auto mgr = MmcMakeRef<MmcMetaManager>(defaultTtl, highWatermark, lowWatermark);
+    ASSERT_EQ(mgr->Start(), MMC_OK);
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    std::atomic<size_t> entered{0};
+    std::vector<std::future<bool>> coordinators;
+    for (int i = 0; i < METAMGR_POOL_BASE; ++i) {
+        coordinators.emplace_back(CoordinatorThreadPool(mgr)->Enqueue([&mgr, &entered, gate]() {
+            entered.fetch_add(1);
+            gate.wait();
+            auto migration = DrainThreadPool(mgr)->Enqueue([]() { return true; });
+            return migration.valid() && migration.get();
+        }));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + readyTimeout;
+    while (entered.load() != METAMGR_POOL_BASE && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto stopped = std::async(std::launch::async, [&mgr]() { mgr->Stop(); });
+    release.set_value();
+    for (auto &coordinator : coordinators) {
+        EXPECT_TRUE(coordinator.get());
+    }
+    stopped.get();
+    EXPECT_EQ(entered.load(), METAMGR_POOL_BASE);
+    EXPECT_FALSE(DrainThreadPool(mgr)->Enqueue([]() {}).valid());
 }
 
 } // namespace mmc

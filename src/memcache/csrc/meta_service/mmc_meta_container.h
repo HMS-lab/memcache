@@ -41,11 +41,14 @@ public:
     virtual Result EraseIfEmpty(const Key &key, std::function<bool(const Value &)> isEmptyFunc) = 0;
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
-    // EraseIf 并行执行所用线程池，由 meta manager 在启动时注入；未注入时退化为串行。
-    virtual void SetEraseIfPool(MmcThreadPoolPtr pool)
+    // shard 级并行池（ShardLruPool）：EraseIf / IterateIf 共用，由 meta manager 启动时注入；
+    // 未注入时两者都退化为串行。
+    virtual void SetShardLruPool(MmcThreadPoolPtr pool)
     {
         (void)pool;
     }
+    // 注：注入线程池后各 shard 并行遍历，matchFunc 会被并发调用，
+    // 传入的 lambda 若修改共享状态需自行加锁（只读快照类判断天然安全）。
     virtual void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
                            std::map<Key, Value> &matchedValues) = 0;
     virtual void GetAllKeys(std::vector<Key> &keys) = 0;

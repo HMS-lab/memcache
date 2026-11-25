@@ -83,6 +83,19 @@ void DefineMmcStructModule(py::module_ &m)
              Backend identity for kv_event, e.g. pod IP.
          )pbdoc")
             .def_property(
+                "node_label", [](const local_config &cfg) { return std::string(cfg.node_label); },
+                [](local_config &cfg, const std::string &value) {
+                    if (!IsValidNodeLabel(value)) {
+                        throw py::value_error(NODE_LABEL_REQUIREMENT);
+                    }
+                    SafeCopy(value, cfg.node_label, sizeof(cfg.node_label));
+                },
+                R"pbdoc(
+             Node label used by drain jobs, e.g. "node-42-168". One label may cover several ranks
+             (multiple LocalService instances on one machine). Accepts up to 63 UTF-8 bytes without NUL.
+             An empty value falls back to MMC_LOCAL_SERVICE_NODE_LABEL.
+         )pbdoc")
+            .def_property(
                 "role", [](const local_config &cfg) { return std::string(cfg.role); },
                 [](local_config &cfg, const std::string &value) { SafeCopy(value, cfg.role, sizeof(cfg.role)); },
                 R"pbdoc(

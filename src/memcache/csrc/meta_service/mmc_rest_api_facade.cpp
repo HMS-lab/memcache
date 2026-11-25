@@ -698,6 +698,169 @@ Result MmcRestApiFacade::BuildSegmentRemaining(nlohmann::json &result) const
     return MMC_OK;
 }
 
+Result MmcRestApiFacade::DrainJob(const std::string &nodeLabel, const std::vector<std::string> &targetNodeLabels,
+                                  uint32_t maxConcurrency, nlohmann::json &result)
+{
+    if (metaService_ == nullptr || metaService_->GetMetaMgrProxy() == nullptr) {
+        result["status"] = "error";
+        result["message"] = "meta service unavailable";
+        return MMC_NOT_INITIALIZED;
+    }
+    if (nodeLabel.empty()) {
+        result["status"] = "error";
+        result["message"] = "node_label is empty";
+        return MMC_INVALID_PARAM;
+    }
+    const auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
+
+    // 选源：只按 node_label 精确匹配
+    std::vector<uint32_t> srcRanks;
+    Result ret = metaMgrProxy->ResolveRanksByNodeLabel(nodeLabel, srcRanks);
+    if (ret != MMC_OK || srcRanks.empty()) {
+        const Result errRet = (ret == MMC_OK) ? static_cast<Result>(MMC_UNMATCHED_KEY) : ret;
+        MMC_LOG_WARN("DrainJob: no rank matches node_label[" << nodeLabel << "], ret=" << errRet);
+        result["success"] = false;
+        result["message"] = "no rank matches node_label[" + nodeLabel + "]";
+        return errRet;
+    }
+
+    // 目标节点：可传多个 label，取并集；为空则由 manager 自动选择
+    std::vector<uint32_t> dstRanks;
+    for (const auto &target : targetNodeLabels) {
+        std::vector<uint32_t> ranks;
+        Result targetRet = metaMgrProxy->ResolveRanksByNodeLabel(target, ranks);
+        if (targetRet != MMC_OK) {
+            MMC_LOG_WARN("DrainJob: target node_label[" << target << "] resolve failed, ret=" << targetRet);
+            continue;
+        }
+        dstRanks.insert(dstRanks.end(), ranks.begin(), ranks.end());
+    }
+    std::sort(dstRanks.begin(), dstRanks.end());
+    dstRanks.erase(std::unique(dstRanks.begin(), dstRanks.end()), dstRanks.end());
+
+    if (!targetNodeLabels.empty() && dstRanks.empty()) {
+        result["message"] = "no rank matches target_node_labels";
+        return MMC_INVALID_PARAM;
+    }
+    const uint32_t concurrency = std::max(1U, maxConcurrency);
+    MMC_LOG_INFO("DrainJob submit: node_label[" << nodeLabel << "], srcRanks=" << srcRanks.size()
+                                                << ", dstRanks=" << dstRanks.size() << ", concurrency=" << concurrency);
+    // 异步：只提交任务并返回 uuid，立即返回；进度与结果由 GET /api/v1/drain_jobs/query?drain_id=<uuid> 轮询
+    std::string drainId;
+    ret = metaMgrProxy->SubmitDrain(dstRanks, srcRanks, concurrency, drainId);
+    result["success"] = (ret == MMC_OK);
+    result["status"] = (ret == MMC_OK) ? "submitted" : "error";
+    result["drain_id"] = drainId;
+    result["src_ranks"] = srcRanks;
+    result["dst_ranks"] = dstRanks;
+    if (ret != MMC_OK) {
+        result["message"] = "submit drain failed, ret=" + std::to_string(ret);
+        result["ret"] = ret;
+    }
+    return ret;
+}
+
+namespace {
+/* drain 状态 -> REST 字符串 */
+const char *DrainStatusToString(ock::mmc::MmcDrainStats::DrainStatus status)
+{
+    switch (status) {
+        case ock::mmc::MmcDrainStats::SUBMITTED:
+            return "submitted";
+        case ock::mmc::MmcDrainStats::DONE:
+            return "done";
+        case ock::mmc::MmcDrainStats::FAILED:
+            return "failed";
+        case ock::mmc::MmcDrainStats::CANCELLED:
+            return "cancelled";
+        default:
+            return "unknown";
+    }
+}
+
+nlohmann::json DrainStatsToJson(const ock::mmc::MmcDrainStats &stats)
+{
+    nlohmann::json item;
+    item["drain_id"] = stats.id;
+    item["status"] = DrainStatusToString(stats.status.load());
+    item["total_keys"] = stats.totalKeys.load();
+    item["successful_keys"] = stats.successfulKeys.load();
+    item["skipped_keys"] = stats.skippedKeys.load();
+    item["failed_keys"] = stats.failedKeys.load();
+    item["cancelled_keys"] = stats.cancelledKeys.load();
+    item["oom_keys"] = stats.oomKeys.load();
+    item["total_blobs"] = stats.totalBlobs.load();
+    item["moved_blobs"] = stats.movedBlobs.load();
+    item["moved_bytes"] = stats.movedBytes.load();
+    return item;
+}
+} // namespace
+
+Result MmcRestApiFacade::CancelDrainJob(const std::string &drainId, nlohmann::json &result) const
+{
+    if (metaService_ == nullptr || metaService_->GetMetaMgrProxy() == nullptr) {
+        result["status"] = "error";
+        result["message"] = "meta service unavailable";
+        return MMC_NOT_INITIALIZED;
+    }
+    if (drainId.empty()) {
+        result["status"] = "error";
+        result["message"] = "missing 'drain_id' in request body";
+        return MMC_INVALID_PARAM;
+    }
+    const Result ret = metaService_->GetMetaMgrProxy()->CancelDrain(drainId);
+    if (ret == MMC_UNMATCHED_KEY) {
+        result["status"] = "error";
+        result["message"] = "drain job not found, drain_id=" + drainId;
+        return ret;
+    }
+    if (ret != MMC_OK) {
+        result["status"] = "error";
+        result["message"] = "drain job already finished, drain_id=" + drainId;
+        return ret;
+    }
+    // 只表示"取消请求已受理"：迁移线程会在下一个 blob 边界退出，结果用 query 轮询到 cancelled
+    result["success"] = true;
+    result["status"] = "cancelling";
+    result["drain_id"] = drainId;
+    return MMC_OK;
+}
+
+Result MmcRestApiFacade::QueryDrainJob(const std::string &drainId, nlohmann::json &result) const
+{
+    if (metaService_ == nullptr || metaService_->GetMetaMgrProxy() == nullptr) {
+        result["status"] = "error";
+        result["message"] = "meta service unavailable";
+        return MMC_NOT_INITIALIZED;
+    }
+    const auto &proxy = metaService_->GetMetaMgrProxy();
+    if (!drainId.empty()) {
+        // 按 uuid 精确查询：直接把该任务的每个字段平铺返回（对齐 Mooncake 的 query=uuid 用法）
+        const auto stats = proxy->GetDrainStats(drainId);
+        if (stats == nullptr) {
+            result["status"] = "error";
+            result["message"] = "drain job not found, drain_id=" + drainId;
+            return MMC_UNMATCHED_KEY;
+        }
+        result = DrainStatsToJson(*stats);
+        result["success"] = true;
+        return MMC_OK;
+    }
+
+    // 不带 drain_id：返回全部任务 + 当前 draining 的 rank 列表
+    nlohmann::json drains = nlohmann::json::array();
+    for (const auto &stats : proxy->GetDrainStats()) {
+        if (stats != nullptr) {
+            drains.push_back(DrainStatsToJson(*stats));
+        }
+    }
+    result["success"] = true;
+    result["draining_ranks"] = proxy->GetDrainingRanks();
+    result["count"] = result["draining_ranks"].size();
+    result["drains"] = drains;
+    return MMC_OK;
+}
+
 Result MmcRestApiFacade::BuildMetricsSummary(bool serviceReady, std::string &result) const
 {
     (void)serviceReady;
@@ -974,7 +1137,7 @@ Result MmcRestApiFacade::BuildPrometheusMetrics(bool serviceReady, std::string &
     AppendMetricValue(oss, "memcache_stored_keys", keyCount);
 
     const kv_event::KvEventStats kvStats =
-        metaService_ != nullptr ? metaService_->GetKvEventStats() : kv_event::KvEventStats{};
+        metaManager_ != nullptr ? metaManager_->GetKvEventStats() : kv_event::KvEventStats{};
     AppendMetricHeader(oss, "memcache_kv_events_published_total", "Total KV cache events published", "counter");
     AppendMetricValue(oss, "memcache_kv_events_published_total", kvStats.publishedEvents);
     AppendMetricHeader(oss, "memcache_kv_events_published_by_type_total",
@@ -1046,9 +1209,9 @@ void MmcRestApiFacade::AppendClientMetrics(std::ostringstream &oss) const
 nlohmann::json MmcRestApiFacade::BuildKvEventsStatus() const
 {
     nlohmann::json body;
-    const bool enabled = metaService_ != nullptr && metaService_->KvEventsEnabled();
+    const bool enabled = metaManager_ != nullptr && metaManager_->KvEventsEnabled();
     const kv_event::KvEventStats stats =
-        metaService_ != nullptr ? metaService_->GetKvEventStats() : kv_event::KvEventStats{};
+        metaManager_ != nullptr ? metaManager_->GetKvEventStats() : kv_event::KvEventStats{};
     body["enabled"] = enabled;
     body["published_batches"] = stats.publishedBatches;
     body["published_events"] = stats.publishedEvents;

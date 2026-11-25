@@ -70,6 +70,7 @@ constexpr int kHttpCandidatePortAttemptStride = 3;
 constexpr int kHttpDefaultSocketProtocol = 0;
 constexpr uint16_t kHttpInvalidPort = 0;
 constexpr int kHttpStatusOk = 200;
+constexpr int kHttpStatusBadRequest = 400;
 constexpr in_port_t kHttpEphemeralPort = 0;
 constexpr int kHttpDiscoveryPortOffset = 0;
 constexpr int kHttpConfigStorePortOffset = 1;
@@ -428,7 +429,7 @@ TEST_F(MmcMetaServiceHttpTest, RoutesContract)
     ASSERT_NE(drainJobResponse, nullptr);
     auto drainJobJson = nlohmann::json::parse(drainJobResponse->body);
     EXPECT_FALSE(drainJobJson.at("success").get<bool>());
-    EXPECT_EQ(drainJobJson.at("error_message"), "Not supported");
+    EXPECT_EQ(drainJobJson.at("error_message"), "Missing or invalid 'node_label' in request body");
 
     auto deleteMetadataResponse = client.Delete(std::string("/metadata?key=") + kHttpMetaKey);
     ASSERT_NE(deleteMetadataResponse, nullptr);
@@ -1225,6 +1226,220 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_LazyFlagOnSsdOnlyKey_ReportsEvicted)
     auto queryJson = nlohmann::json::parse(queryResponse->body);
     EXPECT_FALSE(queryJson.at("success").get<bool>());
     EXPECT_EQ(queryJson.at("error_message"), "Key not found");
+}
+
+// ==================== drain job endpoints ====================
+
+TEST_F(MmcMetaServiceHttpTest, DrainJob_InvalidJson_ReturnsError)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    auto response = client.Post("/api/v1/drain_jobs", "not valid json", "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_EQ(json.at("error_message"), "Invalid JSON body");
+}
+
+TEST_F(MmcMetaServiceHttpTest, DrainJob_TargetLabelsMustBeStringArray)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["node_label"] = "node-a";
+    body["target_node_labels"] = "not-an-array";
+    auto response = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_EQ(json.at("error_message"), "'target_node_labels' must be an array of strings");
+}
+
+TEST_F(MmcMetaServiceHttpTest, DrainJob_MaxConcurrencyMustBeInteger)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["node_label"] = "node-a";
+    body["max_concurrency"] = 1.5;
+    auto response = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_EQ(json.at("error_message"), "'max_concurrency' must be an integer no greater than UINT32_MAX");
+}
+
+// An unknown source label is a client error even when the request body is valid.
+TEST_F(MmcMetaServiceHttpTest, DrainJob_UnknownNodeLabel_ReturnsError)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["node_label"] = "no-such-node";
+    auto response = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->status, kHttpStatusBadRequest);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_NE(json.at("error_message").get<std::string>().find("no rank matches node_label"), std::string::npos);
+}
+
+// Both source and target labels must fit the registration buffer, including when another target is valid.
+TEST_F(MmcMetaServiceHttpTest, DrainJob_InvalidLabelRejectedBeforeRankLookup)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    const std::string prefix(PROTOCOL_SIZE - 1, 'a');
+    for (const auto &invalid : {prefix + "x", std::string("a\0b", 3)}) {
+        for (const auto &body : {nlohmann::json{{"node_label", invalid}},
+                                 nlohmann::json{{"node_label", prefix}, {"target_node_labels", {"valid", invalid}}}}) {
+            auto response = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+            ASSERT_NE(response, nullptr);
+            EXPECT_EQ(response->status, kHttpStatusBadRequest);
+            EXPECT_EQ(nlohmann::json::parse(response->body).at("error_message"), NODE_LABEL_REQUIREMENT);
+        }
+    }
+}
+
+TEST_F(MmcMetaServiceHttpTest, DrainJob_QueryBeforeAnyDrain_ReturnsEmptyDrainingRanks)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    auto response = WaitForResponse(client, "/api/v1/drain_jobs/query");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_TRUE(json.at("success").get<bool>());
+    EXPECT_TRUE(json.at("draining_ranks").is_array());
+    EXPECT_EQ(json.at("count").get<uint64_t>(), 0);
+}
+
+// 正常路径：两个 rank 都注册，把 rank0 上的 key 迁到 rank1，随后 query 能读到同一份统计
+TEST_F(MmcMetaServiceHttpTest, DrainJob_CancelUnknownId_ReturnsNotFound)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["drain_id"] = "no-such-drain-id";
+    auto response = client.Post("/api/v1/drain_jobs/cancel", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_NE(json.at("error_message").get<std::string>().find("drain job not found"), std::string::npos);
+}
+
+TEST_F(MmcMetaServiceHttpTest, DrainJob_CancelWithoutId_ReturnsBadRequest)
+{
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["node_label"] = "node-a"; // 缺少 drain_id
+    auto response = client.Post("/api/v1/drain_jobs/cancel", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    EXPECT_FALSE(json.at("success").get<bool>());
+    EXPECT_NE(json.at("error_message").get<std::string>().find("drain_id"), std::string::npos);
+}
+
+// 请求远大于迁移池大小的 concurrency，任务仍应正常完成并返回正确统计。
+TEST_F(MmcMetaServiceHttpTest, DrainJob_MovesKeyAndQueryReturnsStats)
+{
+    constexpr uint32_t kDstRankId = 1;
+    std::vector<MmcLocation> dstLocations{MmcLocation{kDstRankId, MEDIA_HBM}, MmcLocation{kDstRankId, MEDIA_DRAM}};
+    std::vector<MmcLocalMemlInitInfo> dstInfos{MmcLocalMemlInitInfo{kHttpInitInfoRankId, kHttpSegmentCapacityBytes},
+                                               MmcLocalMemlInitInfo{kHttpInitInfoRankId, kHttpSegmentCapacityBytes}};
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> dstBlobMap;
+    ASSERT_EQ(metaManager_->Mount(dstLocations, dstInfos, dstBlobMap, StorageOptions{}), MMC_OK);
+
+    ASSERT_EQ(metaManager_->RegisterRank(kHttpRankId, "node-a", "be-0", {MEDIA_HBM, MEDIA_DRAM}, false, "writer"),
+              MMC_OK);
+    ASSERT_EQ(metaManager_->RegisterRank(kDstRankId, "node-b", "be-1", {MEDIA_HBM, MEDIA_DRAM}, false, "writer"),
+              MMC_OK);
+
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body;
+    body["node_label"] = "node-a";
+    body["target_node_labels"] = {std::to_string(kDstRankId)};
+    auto invalidTarget = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+    ASSERT_NE(invalidTarget, nullptr);
+    EXPECT_EQ(invalidTarget->status, 400);
+    EXPECT_EQ(nlohmann::json::parse(invalidTarget->body).at("error_message"), "no rank matches target_node_labels");
+    body["target_node_labels"] = {"node-b"};
+    constexpr uint32_t requestedConcurrency = 100000;
+    body["max_concurrency"] = requestedConcurrency;
+    auto response = client.Post("/api/v1/drain_jobs", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    auto json = nlohmann::json::parse(response->body);
+    ASSERT_TRUE(json.at("success").get<bool>()) << response->body;
+    // 异步提交：POST 立即返回 submitted + drain_id，统计要按 uuid 轮询 query
+    EXPECT_EQ(json.at("status").get<std::string>(), "submitted");
+    const std::string drainId = json.at("drain_id").get<std::string>();
+    EXPECT_FALSE(drainId.empty());
+
+    constexpr int kMaxPollTimes = 100;
+    constexpr int kPollIntervalMs = 100;
+    nlohmann::json drainStats;
+    for (int i = 0; i < kMaxPollTimes && drainStats.is_null(); ++i) {
+        auto queryResponse = WaitForResponse(client, "/api/v1/drain_jobs/query?drain_id=" + drainId);
+        ASSERT_NE(queryResponse, nullptr);
+        auto queryJson = nlohmann::json::parse(queryResponse->body);
+        ASSERT_TRUE(queryJson.at("success").get<bool>());
+        // 按 uuid 查询时字段是平铺的
+        const std::string status = queryJson.value("status", "");
+        if (status == "done" || status == "failed") {
+            drainStats = queryJson;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+    }
+    ASSERT_FALSE(drainStats.is_null()) << "drain job did not finish in time";
+    EXPECT_EQ(drainStats.value("status", ""), "done");
+
+    const auto &result = drainStats;
+    const uint64_t totalKeys = result.at("total_keys").get<uint64_t>();
+    const uint64_t totalBlobs = result.at("total_blobs").get<uint64_t>();
+    EXPECT_GE(totalKeys, static_cast<uint64_t>(1));
+    EXPECT_GE(totalBlobs, totalKeys); // 一个 key 至少一份源副本
+    // key 级结果构成一次划分：successful + skipped + failed + oom == total_keys
+    EXPECT_EQ(result.at("successful_keys").get<uint64_t>() + result.at("skipped_keys").get<uint64_t>() +
+                  result.at("failed_keys").get<uint64_t>() + result.at("oom_keys").get<uint64_t>(),
+              totalKeys);
+    // blob 级：成功搬迁的 blob 数不超过计划搬迁数（一个 task 搬一个 blob）
+    EXPECT_LE(result.at("moved_blobs").get<uint64_t>(), totalBlobs);
+
+    // 查询：drain 后源 rank 保持 draining 状态
+    auto queryResponse = WaitForResponse(client, "/api/v1/drain_jobs/query");
+    ASSERT_NE(queryResponse, nullptr);
+    auto queryJson = nlohmann::json::parse(queryResponse->body);
+    ASSERT_TRUE(queryJson.at("success").get<bool>());
+    const auto drainingRanks = queryJson.at("draining_ranks").get<std::vector<uint32_t>>();
+    EXPECT_NE(std::find(drainingRanks.begin(), drainingRanks.end(), kHttpRankId), drainingRanks.end());
+}
+
+// A zero-capacity writer releases its frozen rank on disconnect. A new owner stays frozen until its last medium leaves.
+TEST_F(MmcMetaServiceHttpTest, DrainFreezeFollowsRankRegistration)
+{
+    constexpr uint32_t rank = kHttpRankId + 1;
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    const std::vector<uint32_t> expectedRanks{rank};
+    auto drain = [&]() {
+        std::string id;
+        ASSERT_EQ(metaManager_->SubmitDrain({}, expectedRanks, 1, id), MMC_OK);
+        const auto stats = metaManager_->GetDrainStats(id);
+        ASSERT_NE(stats, nullptr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (stats->status.load() == MmcDrainStats::SUBMITTED && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_EQ(stats->status.load(), MmcDrainStats::DONE);
+        EXPECT_EQ(metaManager_->GetDrainingRanks(), expectedRanks);
+    };
+
+    ASSERT_EQ(metaService_->BmRegister(rank, {}, {}, {}, blobs, {}, "", "old-writer"), MMC_OK);
+    ASSERT_NO_FATAL_FAILURE(drain());
+    ASSERT_EQ(metaService_->ClearResource(rank), MMC_OK);
+    EXPECT_TRUE(metaManager_->GetDrainingRanks().empty());
+
+    ASSERT_EQ(metaService_->BmRegister(rank, {MEDIA_HBM, MEDIA_DRAM}, {0, 0}, {SIZE_32K, SIZE_32K}, blobs, {}, "",
+                                       "new-worker"),
+              MMC_OK);
+    EXPECT_TRUE(metaManager_->GetDrainingRanks().empty());
+    ASSERT_NO_FATAL_FAILURE(drain());
+    ASSERT_EQ(metaService_->BmUnregister(rank, MEDIA_HBM), MMC_OK);
+    EXPECT_EQ(metaManager_->GetDrainingRanks(), expectedRanks);
+    ASSERT_EQ(metaService_->BmUnregister(rank, MEDIA_DRAM), MMC_OK);
+    EXPECT_TRUE(metaManager_->GetDrainingRanks().empty());
 }
 
 TEST_F(MmcMetaServiceHttpTest, RegistrationRpcLatchesSeparationAndRejectsConflictingRank)

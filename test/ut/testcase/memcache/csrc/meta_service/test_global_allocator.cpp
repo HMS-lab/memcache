@@ -294,6 +294,100 @@ TEST_F(TestMmcGlobalAllocator, FreeCrossRank)
               size * (allocReq.preferredRank_.empty() ? 0 : allocReq.preferredRank_[0]) + 1 * allocReq.blobSize_);
 }
 
+/* drain 特性：draining rank 必须从分配候选中剔除；stop/unmount 后恢复 */
+TEST_F(TestMmcGlobalAllocator, DrainExcludesRanksFromAlloc)
+{
+    MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
+    uint64_t size = SIZE_32K * 10U;
+    for (uint32_t i = 0; i < 4; i++) {
+        MmcLocation loc;
+        MmcLocalMemlInitInfo info;
+        loc.mediaType_ = MEDIA_DRAM;
+        loc.rank_ = i;
+        info.bmAddr_ = size * i;
+        info.capacity_ = size;
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+        allocator->Mount(loc, info);
+        allocator->BuildFromBlobs(loc, blobMap);
+        allocator->Start(loc);
+    }
+
+    EXPECT_FALSE(allocator->IsDraining(0));
+    allocator->StartDraining({0, 1});
+    EXPECT_TRUE(allocator->IsDraining(0));
+    EXPECT_TRUE(allocator->IsDraining(1));
+    EXPECT_FALSE(allocator->IsDraining(2));
+    EXPECT_EQ(allocator->GetDrainingRanks().size(), 2U);
+
+    /* 随机分配 20 次，落点只能是 rank 2/3 */
+    for (int i = 0; i < 20; i++) {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
+        std::vector<MmcMemBlobPtr> blobs;
+        Result ret = allocator->Alloc(allocReq, blobs);
+        ASSERT_EQ(ret, MMC_OK);
+        ASSERT_EQ(blobs.size(), 1U);
+        EXPECT_NE(blobs[0]->Rank(), 0U);
+        EXPECT_NE(blobs[0]->Rank(), 1U);
+        allocator->Free(blobs);
+    }
+
+    /* 显式指定 draining rank 也不允许 */
+    {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.preferredRank_.push_back(0);
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
+        std::vector<MmcMemBlobPtr> blobs;
+        EXPECT_NE(allocator->Alloc(allocReq, blobs), MMC_OK);
+        /* Alloc 内部失败路径已 Free，这里不再重复释放 */
+        blobs.clear();
+    }
+
+    /* 取消 draining 后 rank 0 重新可用 */
+    allocator->StopDraining({0, 1});
+    EXPECT_FALSE(allocator->IsDraining(0));
+    {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.preferredRank_.push_back(0);
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
+        std::vector<MmcMemBlobPtr> blobs;
+        EXPECT_EQ(allocator->Alloc(allocReq, blobs), MMC_OK);
+        allocator->Free(blobs);
+    }
+}
+
+// 强制卸载一个介质后，rank 仍保持冻结，直到完整注销。
+TEST_F(TestMmcGlobalAllocator, ForceUnmountKeepsRankDraining)
+{
+    MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
+    uint64_t size = SIZE_32K * 10U;
+    MmcLocation loc;
+    MmcLocalMemlInitInfo info;
+    loc.mediaType_ = MEDIA_DRAM;
+    loc.rank_ = 7;
+    info.bmAddr_ = 0;
+    info.capacity_ = size;
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    allocator->Mount(loc, info);
+    allocator->BuildFromBlobs(loc, blobMap);
+    allocator->Start(loc);
+
+    allocator->StartDraining({7});
+    EXPECT_TRUE(allocator->IsDraining(7));
+
+    EXPECT_EQ(allocator->ForceUnmount(loc), MMC_OK);
+    EXPECT_TRUE(allocator->IsDraining(7));
+}
+
 TEST_F(TestMmcGlobalAllocator, MountUnmount)
 {
     MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();

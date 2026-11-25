@@ -67,6 +67,25 @@ static local_config CreateLocalConfigWithCurrentDefaults()
     return config;
 }
 
+// Preserve every byte of a maximum-length label and reject input that cannot round-trip through the C API.
+TEST_F(TestMmcConfiguration, NodeLabelBoundaries)
+{
+    ClientConfig clientConfig;
+    auto config = CreateLocalConfigWithCurrentDefaults();
+    const std::string prefix(sizeof(config.node_label) - 1, 'a');
+    SafeCopy(prefix, config.node_label, sizeof(config.node_label));
+    ASSERT_TRUE(clientConfig.Setup(&config));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.nodeLabel, prefix);
+    config.node_label[sizeof(config.node_label) - 1] = 'x';
+    ClientConfig unterminated;
+    EXPECT_FALSE(unterminated.Setup(&config));
+    const auto &key = ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first;
+    EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, prefix + "y"));
+    EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, std::string("a\0b", 3)));
+}
+
 TEST_F(TestMmcConfiguration, ValidateTLSConfigTest)
 {
     mmc_tls_config tlsConfig{};

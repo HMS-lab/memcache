@@ -32,7 +32,10 @@ public:
     MmcKvEventRuntime(const MmcKvEventRuntime &) = delete;
     MmcKvEventRuntime &operator=(const MmcKvEventRuntime &) = delete;
 
-    void Start(const mmc_meta_service_config_t &options, std::function<std::string(uint32_t)> backendIdResolver = {});
+    // config 由调用方（MetaService）用 BuildKvEventConfig 从 meta 配置构建后传入；
+    // haEnable 决定初始是否广播（HA 场景 standby 不广播）。
+    void Start(const kv_event::KvEventConfig &config, bool haEnable,
+               std::function<std::string(uint32_t)> backendIdResolver = {});
     void PublishCleared(uint32_t rank);
     void Shutdown();
     void SetPublishActive(bool active);

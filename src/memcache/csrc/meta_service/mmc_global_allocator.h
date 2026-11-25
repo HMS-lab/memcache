@@ -70,6 +70,21 @@ public:
             allocReq.mediaType_ = static_cast<uint16_t>(GetTopLayerMediumType());
         }
         std::unordered_set<uint32_t> excludeRanks;
+        AppendDrainingRanks(excludeRanks);
+        // ForceAssign 不接收 excludeRanks（见米 MmcLocalityStrategy::ForceAssign），只能前置拒绝；
+        // 其余 flag（ARRANGE/RANDOM/LOCAL_FIRST）的候选过滤由 InnerAlloc 内部的 excludeRanks 完成，
+        // 不能在这里整单拒绝，否则 LOCAL_FIRST 的同节点候选里只要有一个 draining rank 就会误杀。
+        if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
+            for (const auto rank : allocReq.preferredRank_) {
+                if (excludeRanks.find(rank) != excludeRanks.end()) {
+                    // 返回 -3016（容量不足）而非 MMC_ERROR：drain 的 worker 只对 -3016 换目标重试，
+                    // 这样"目标 rank 在迁移途中被别的 drain 标成 draining"时能自动改投别的 rank，
+                    // 也堵住"数据被复制到已 draining 的 rank、该 rank 不再被任何人迁移"的窗口
+                    MMC_LOG_WARN("Alloc rejected: rank " << rank << " is draining, req: " << allocReq);
+                    return MMC_NOT_ENOUGH_MEMORY;
+                }
+            }
+        }
         globalAllocLock_.LockRead();
         // ALLOC_LOCAL_FIRST: preferredRank_已被HandleAlloc扩展为同节点所有rank，
         if (isLocalFirst) {
@@ -86,6 +101,8 @@ public:
             Free(blobs);
             globalAllocLock_.LockRead();
             excludeRanks.clear();
+            // 回退到全 ranks 随机时仍然要避开 draining rank，否则 drain 期间会把数据又写回源节点
+            AppendDrainingRanks(excludeRanks);
             AllocOptions randomReq = allocReq;
             randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
             randomReq.preferredRank_.clear();
@@ -106,7 +123,12 @@ public:
             globalAllocLock_.UnlockRead();
             if (ret != MMC_OK) {
                 Free(blobs);
-                MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+                if (ret == MMC_NOT_ENOUGH_MEMORY) {
+                    // 容量性失败（可重试）：调用方会重试/换目标，这里不能打 ERROR
+                    MMC_LOG_WARN("Simple alloc out of space, ret: " << ret << ", allocReq: " << allocReq);
+                } else {
+                    MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+                }
             }
             return ret;
         }
@@ -358,6 +380,33 @@ public:
             totalSize[i] = totalSize_[i].load(std::memory_order_relaxed);
             usedSize[i] = usedSize_[i].load(std::memory_order_relaxed);
         }
+
+        // draining rank 已不参与分配（Alloc 会跳过），但它的容量与已用仍留在上面的计数器里。
+        // 若直接用它算水位，drain 中后期（源 rank 已搬空、存活 rank 快满）会出现
+        // "存活 rank 已满、全局水位却没到 high" → 淘汰不触发，写入持续 -3016。
+        // 因此这里把 draining rank 的 capacity 与实际占用从总量里扣掉，得到"可分配池"的水位。
+        // 占用用 allocatedSize_（含对齐/padding 的实际申请量），不用 requestedSize_（逻辑内容大小）。
+        const auto drainingRanks = GetDrainingRanks();
+        if (drainingRanks.empty()) {
+            return;
+        }
+        globalAllocLock_.LockRead();
+        for (const auto &entry : allocators_) {
+            const auto &location = entry.first;
+            const auto &allocator = entry.second;
+            if (allocator == nullptr || drainingRanks.find(location.rank_) == drainingRanks.end()) {
+                continue;
+            }
+            const int media = static_cast<int>(location.mediaType_);
+            if (media < 0 || media >= MEDIA_NONE) {
+                continue;
+            }
+            const auto usage = allocator->GetUsageInfo(); // {capacity_, allocatedSize_}
+            // 计数器是近似的（先 Mount 后累加），这里做饱和减法，避免瞬时为负下溢
+            totalSize[media] = totalSize[media] > usage.first ? totalSize[media] - usage.first : 0;
+            usedSize[media] = usedSize[media] > usage.second ? usedSize[media] - usage.second : 0;
+        }
+        globalAllocLock_.UnlockRead();
     }
 
     uint64_t GetFreeSpace(MediaType type)
@@ -625,7 +674,71 @@ public:
         return maxAlignedSize_.load(std::memory_order_relaxed);
     }
 
+    /**
+     * @brief 把一批 rank 置为 draining：drain 期间这些 rank 不再参与分配（Alloc 会跳过）
+     * @param ranks [in] rank 列表，重复/不存在都安全
+     */
+    void StartDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        drainingRanks_.insert(ranks.begin(), ranks.end());
+    }
+
+    /**
+     * @brief 原子地领取一批待 drain 的 rank：返回本次真正领到的（此前不在 draining 集合里的）。
+     *        并发调用时同一个 rank 只会被一个调用方领到，避免重复迁移同一批副本。
+     *        语义上等价于"过滤掉已 draining 的 rank + 把它们标记为 draining"，但 check 与 mark
+     *        在同一把锁内完成，不存在两次调用都读到旧集合的窗口。
+     */
+    std::vector<uint32_t> TryStartDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        std::vector<uint32_t> claimed;
+        claimed.reserve(ranks.size());
+        for (const auto rank : ranks) {
+            if (drainingRanks_.insert(rank).second) { // second=false 表示已被别的 drain 领走
+                claimed.push_back(rank);
+            }
+        }
+        return claimed;
+    }
+
+    /**
+     * @brief 清除指定 rank 的 draining 标记
+     */
+    void StopDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        for (const auto rank : ranks) {
+            drainingRanks_.erase(rank);
+        }
+    }
+
+    /**
+     * @brief 是否处于 draining 状态
+     */
+    bool IsDraining(uint32_t rank) const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        return drainingRanks_.find(rank) != drainingRanks_.end();
+    }
+
+    /**
+     * @brief 当前 draining rank 快照（drain 选源时用）
+     */
+    std::unordered_set<uint32_t> GetDrainingRanks() const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        return drainingRanks_;
+    }
+
 private:
+    void AppendDrainingRanks(std::unordered_set<uint32_t> &excludeRanks) const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        excludeRanks.insert(drainingRanks_.begin(), drainingRanks_.end());
+    }
+
     static void SubSat(std::atomic<uint64_t> &value, uint64_t delta)
     {
         uint64_t current = value.load(std::memory_order_relaxed);
@@ -678,6 +791,9 @@ private:
     std::atomic<bool> enableMaxValueMode_{false};
     MmcAllocators allocators_;
     ReadWriteLock globalAllocLock_;
+    // drain 期间不允许分配的 rank 集合；与 globalAllocLock_ 分开一把小锁，避免分配热路径写锁竞争
+    mutable std::mutex drainingMutex_;
+    std::unordered_set<uint32_t> drainingRanks_;
     // Approximate per-media usage, updated on the allocation/free hot path so
     // watermark checks no longer need to lock and walk every rank allocator.
     std::atomic<uint64_t> usedSize_[MEDIA_NONE]{};

@@ -16,6 +16,7 @@
 #include "mmc_blob_allocator.h"
 #include "mmc_global_allocator.h"
 #include "mmc_locality_strategy.h"
+#include "mmc_meta_manager.h"
 #include "mmc_meta_service.h"
 #include "mmc_ref.h"
 
@@ -251,7 +252,7 @@ TEST_F(TestLocalFirstStrategy, LocalFirstWithGvaMallocMask)
     EXPECT_EQ(blobs[1]->Rank(), 1);
 }
 
-// ==================== MmcMetaService GetBackendIdForRank / GetRanksForBackendId tests ====================
+// ==================== MmcMetaManager backendId/role 查询用例 ====================
 
 class TestMetaServiceBackendId : public testing::Test {
 public:
@@ -264,30 +265,45 @@ public:
 protected:
 };
 
-// 未注册任何rank时，GetBackendIdForRank返回空字符串
+// backendId<->rank 双向表已下沉到 MetaManager：直接对 manager 校验未注册场景
 TEST_F(TestMetaServiceBackendId, GetBackendIdForRank_Unregistered)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    // 未启动、未BmRegister，rankBackendIdMap_为空
-    std::string backendId = svc->GetBackendIdForRank(0);
-    EXPECT_TRUE(backendId.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    EXPECT_TRUE(mgr->GetBackendId(0).empty());
+    EXPECT_TRUE(mgr->GetBackendRole("card-0").empty());
 }
 
-// 未注册任何rank时，GetRanksForBackendId返回空vector
+// 未注册任何 rank 时，GetRanksForBackendId 返回空 vector
 TEST_F(TestMetaServiceBackendId, GetRanksForBackendId_UnknownBackendId)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    std::vector<uint32_t> ranks = svc->GetRanksForBackendId("card-0");
-    EXPECT_TRUE(ranks.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    EXPECT_TRUE(mgr->GetRanksForBackendId("card-0").empty());
 }
 
-// GetRanksForBackendId返回结果（本地ranks保留自然顺序，不强制排序）
-TEST_F(TestMetaServiceBackendId, GetRanksForBackendId_NoSortResult)
+// 注册 rank 后：rank->backendId、backendId->ranks、backendId->role 双向可查
+TEST_F(TestMetaServiceBackendId, RegisterRankBuildsBothDirections)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    std::vector<uint32_t> ranks = svc->GetRanksForBackendId("");
-    EXPECT_TRUE(ranks.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    ASSERT_EQ(mgr->RegisterRank(3, "node-a", "card-0", {MEDIA_DRAM}, false, "writer"), MMC_OK);
+    ASSERT_EQ(mgr->RegisterRank(4, "node-a", "card-0", {MEDIA_DRAM}, false, "writer"), MMC_OK);
+
+    EXPECT_EQ(mgr->GetBackendId(3), "card-0");
+    EXPECT_EQ(mgr->GetBackendRole("card-0"), "writer");
+    auto ranks = mgr->GetRanksForBackendId("card-0");
+    EXPECT_EQ(ranks.size(), 2U);
+
+    // 同一 backendId 的 role 不被后到者覆盖
+    ASSERT_EQ(mgr->RegisterRank(5, "node-b", "card-0", {MEDIA_HBM}, false, "memory"), MMC_OK);
+    EXPECT_EQ(mgr->GetBackendRole("card-0"), "writer");
+
+    // 注销后反向表同步收缩
+    ASSERT_EQ(mgr->UnregisterRank(3), MMC_OK);
+    ASSERT_EQ(mgr->UnregisterRank(4), MMC_OK);
+    EXPECT_EQ(mgr->GetRanksForBackendId("card-0").size(), 1U); // 5 号仍挂在 card-0
+    ASSERT_EQ(mgr->UnregisterRank(5), MMC_OK);
+    EXPECT_TRUE(mgr->GetRanksForBackendId("card-0").empty());
+    EXPECT_TRUE(mgr->GetBackendRole("card-0").empty());
 }

@@ -149,7 +149,7 @@ ADD_UNIT_TEST(test_meta_service_unit
         BUILD_FLAGS -fpermissive --coverage
 )
 
-# ALLOC_LOCAL_FIRST strategy unit test — LocalFirstAssign + GetBackendIdForRank/GetRanksForBackendId
+# ALLOC_LOCAL_FIRST strategy unit test — LocalFirstAssign + GetBackendId/GetRanksForBackendId
 file(GLOB_RECURSE local_first_strategy_src
         ${CMAKE_CURRENT_SOURCE_DIR}/test_local_first_strategy.cpp
 )

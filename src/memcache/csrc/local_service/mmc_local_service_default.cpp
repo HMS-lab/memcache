@@ -109,6 +109,7 @@ Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
 
     // 初始化BM，并更新bmRankId
     options_ = config;
+    MMC_RETURN_ERROR(ResolveNodeLabel(), "Invalid local service node label");
     MMC_RETURN_ERROR(ock::mmc::MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(options_.logLevel)),
                      "failed to set log level " << options_.logLevel);
     if (options_.logFunc != nullptr) {
@@ -483,6 +484,7 @@ void MmcLocalServiceDefault::RegisterBaseInfo(BmRegisterRequest &req)
 {
     req.rank_ = options_.rankId;
     req.backendId_ = ResolveBackendId();
+    req.nodeLabel_ = options_.nodeLabel;
     req.role_ = options_.role;
     req.storageEnabled_ = options_.storageEnabled;
     req.ssdMetadataSeparated_ = ubsIoProxyPtr_ != nullptr && ubsIoProxyPtr_->IsSsdMetadataSeparated();
@@ -844,6 +846,21 @@ std::string MmcLocalServiceDefault::ResolveBackendId()
                  "capacity, so the pool looks bigger than the capacity actually in use");
     return std::string();
 }
+Result MmcLocalServiceDefault::ResolveNodeLabel()
+{
+    if (options_.nodeLabel[0] != '\0') {
+        MMC_VALIDATE_RETURN(strnlen(options_.nodeLabel, sizeof(options_.nodeLabel)) < sizeof(options_.nodeLabel),
+                            NODE_LABEL_REQUIREMENT, MMC_INVALID_PARAM);
+        return MMC_OK;
+    }
+
+    const std::string envNodeLabel = SafeGetEnv("MMC_LOCAL_SERVICE_NODE_LABEL");
+    MMC_VALIDATE_RETURN(IsValidNodeLabel(envNodeLabel), "MMC_LOCAL_SERVICE_NODE_LABEL: " << NODE_LABEL_REQUIREMENT,
+                        MMC_INVALID_PARAM);
+    SafeCopy(envNodeLabel, options_.nodeLabel, sizeof(options_.nodeLabel));
+    return MMC_OK;
+}
+
 std::vector<Result> MmcLocalServiceDefault::BatchCopyBlob(const std::vector<std::string> &keys,
                                                           const std::vector<MmcMemBlobDesc> &srcBlobs,
                                                           const std::vector<MmcMemBlobDesc> &dstBlobs)

@@ -115,11 +115,6 @@ public:
      */
     explicit NetMsgUnpacker(const std::string &value) : inStream_(value) {}
 
-    bool HasRemaining()
-    {
-        return inStream_.rdbuf()->in_avail() > 0;
-    }
-
     /**
      * @brief Take data and deserialize to POD data
      *

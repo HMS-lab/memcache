@@ -13,7 +13,6 @@
 #ifndef MF_HYBRID_MMC_MSG_CLIENT_META_H
 #define MF_HYBRID_MMC_MSG_CLIENT_META_H
 
-#include <algorithm>
 #include "mmc_mem_blob.h"
 #include "mmc_msg_base.h"
 #include "mmc_msg_packer.h"
@@ -163,18 +162,6 @@ struct GetRequest : MsgBase {
     }
 };
 
-inline Result UnpackFileSlot(NetMsgUnpacker &packer, uint8_t &slot)
-{
-    slot = 0;
-    if (!packer.HasRemaining()) {
-        return MMC_OK;
-    }
-    if (packer.Deserialize(slot) != MMC_OK || slot == 0 || slot > MAX_LOCAL_FILE_SLOT || packer.HasRemaining()) {
-        return MMC_INVALID_PARAM;
-    }
-    return MMC_OK;
-}
-
 struct BatchGetRequest : MsgBase {
     uint64_t operateId_;
     uint32_t rankId_;
@@ -198,9 +185,7 @@ struct BatchGetRequest : MsgBase {
         packer.Serialize(rankId_);
         packer.Serialize(keys_);
         packer.Serialize(targetMediaType_);
-        if (slot_ != 0) {
-            packer.Serialize(slot_);
-        }
+        packer.Serialize(slot_);
         return MMC_OK;
     }
 
@@ -212,11 +197,9 @@ struct BatchGetRequest : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(operateId_), "deserialize operateId failed");
         MMC_RETURN_ERROR(packer.Deserialize(rankId_), "deserialize rankId failed");
         MMC_RETURN_ERROR(packer.Deserialize(keys_), "deserialize keys failed");
-        targetMediaType_ = MEDIA_NONE;
-        if (packer.HasRemaining()) {
-            MMC_RETURN_ERROR(packer.Deserialize(targetMediaType_), "deserialize targetMediaType failed");
-        }
-        return UnpackFileSlot(packer, slot_);
+        MMC_RETURN_ERROR(packer.Deserialize(targetMediaType_), "deserialize targetMediaType failed");
+        MMC_RETURN_ERROR(packer.Deserialize(slot_), "deserialize slot failed");
+        return MMC_OK;
     }
 };
 
@@ -345,32 +328,22 @@ struct BatchAllocResponse : MsgBase {
         packer.Serialize(numBlobs_);
         packer.Serialize(blobs_);
         packer.Serialize(results_);
-        if (!fileSlots_.empty()) {
-            packer.Serialize(fileSlots_);
-        }
+        packer.Serialize(fileSlots_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(prots_);
-        packer.Deserialize(priorities_);
-        packer.Deserialize(leases_);
-        packer.Deserialize(numBlobs_);
-        packer.Deserialize(blobs_);
-        packer.Deserialize(results_);
-        fileSlots_.clear();
-        if (!packer.HasRemaining()) {
-            return MMC_OK;
-        }
-        if (packer.Deserialize(fileSlots_) != MMC_OK || fileSlots_.size() != blobs_.size() || packer.HasRemaining() ||
-            std::any_of(fileSlots_.begin(), fileSlots_.end(),
-                        [](uint8_t slot) { return slot > MAX_LOCAL_FILE_SLOT; })) {
-            return MMC_INVALID_PARAM;
-        }
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "deserialize msgVer failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "deserialize msgId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "deserialize destRankId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(prots_), "deserialize prots failed");
+        MMC_RETURN_ERROR(packer.Deserialize(priorities_), "deserialize priorities failed");
+        MMC_RETURN_ERROR(packer.Deserialize(leases_), "deserialize leases failed");
+        MMC_RETURN_ERROR(packer.Deserialize(numBlobs_), "deserialize numBlobs failed");
+        MMC_RETURN_ERROR(packer.Deserialize(blobs_), "deserialize blobs failed");
+        MMC_RETURN_ERROR(packer.Deserialize(results_), "deserialize results failed");
+        MMC_RETURN_ERROR(packer.Deserialize(fileSlots_), "deserialize fileSlots failed");
         return MMC_OK;
     }
 };
@@ -616,6 +589,8 @@ struct BatchUpdateResponse : MsgBase {
 struct BmRegisterRequest : MsgBase {
     uint32_t rank_{UINT32_MAX};
     std::string backendId_{};
+    // 节点标签：drain 的选源单位，与 kv_event 的 backendId 解耦
+    std::string nodeLabel_{};
     std::string role_{}; // "writer"(P,写者) / "memory"(D,仅提供内存)，节点亲和分配用
     std::vector<uint16_t> mediaType_{};
     std::vector<uint64_t> addr_{};
@@ -641,9 +616,8 @@ struct BmRegisterRequest : MsgBase {
         packer.Serialize(blobList_);
         packer.Serialize(storageEnabled_);
         packer.Serialize(ssdMetadataSeparated_);
-        if (slot_ != 0) {
-            packer.Serialize(slot_);
-        }
+        packer.Serialize(nodeLabel_);
+        packer.Serialize(slot_);
         return MMC_OK;
     }
 
@@ -661,7 +635,9 @@ struct BmRegisterRequest : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(blobList_), "deserialize blobList failed");
         MMC_RETURN_ERROR(packer.Deserialize(storageEnabled_), "deserialize storageEnabled failed");
         MMC_RETURN_ERROR(packer.Deserialize(ssdMetadataSeparated_), "deserialize ssdMetadataSeparated failed");
-        return UnpackFileSlot(packer, slot_);
+        MMC_RETURN_ERROR(packer.Deserialize(nodeLabel_), "deserialize nodeLabel failed");
+        MMC_RETURN_ERROR(packer.Deserialize(slot_), "deserialize slot failed");
+        return MMC_OK;
     }
 };
 

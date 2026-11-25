@@ -15,7 +15,6 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -24,12 +23,10 @@
 
 #include "mmc_def.h"
 #include "mmc_global_allocator.h"
-#include "mmc_locality_distribution.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_meta_mgr_proxy.h"
 #include "mmc_periodic_task.h"
 #include "smem_config_store_api.h"
-#include "kv_event/mmc_kv_event_runtime.h"
 
 namespace ock {
 namespace mmc {
@@ -66,7 +63,7 @@ public:
     Result BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
                       std::vector<uint64_t> capacity, std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
                       const StorageOptions &storageOptions = {}, const std::string &backendId = "",
-                      const std::string &role = "");
+                      const std::string &nodeLabel = "", const std::string &role = "");
 
     Result BmUnregister(uint32_t rank, uint16_t mediaType);
 
@@ -88,32 +85,25 @@ public:
 
     Result DeleteMetadata(const std::string &key);
 
+    // kv_event 开关：HA 切主/切备时由本对象转发给 MetaManager（standby 期间不广播）
     void SetPublishActive(bool active);
     void SetPeriodicEvictActive(bool active);
-    bool KvEventsEnabled() const;
-    kv_event::KvEventStats GetKvEventStats() const;
 
     void OnBecomeLeader();
     void OnBecomeStandby();
 
-    std::string GetBackendIdForRank(uint32_t rank);
-    std::vector<uint32_t> GetRanksForBackendId(const std::string &backendId);
-    std::vector<std::string> GetAllBackendIds();
     // 节点亲和分配拓扑：backendId 角色("writer"/"memory") 与写者分布表，注册/注销时自动重算。
-    std::string GetBackendRole(const std::string &backendId);
     // 节点亲和分配：按 caller rank 查分布表，权重选出一个目标 backendId；无配置/非写者返回空串（调用方回退随机）。
-    std::string SelectTargetBackendForRank(uint32_t callerRank);
     // 节点亲和分配（ALLOC_LOCAL_FIRST）：将 options.preferredRank_ 扩展为目标 backendId 的全部 ranks 并随机打乱。
     // callerRank 由请求的 rankId_ 字段显式携带，不依赖 options.preferredRank_ 内容；非 LOCAL_FIRST 直接返回。
-    void ExpandLocalFirstRanks(AllocOptions &options, uint32_t callerRank);
 
 private:
-    void RebuildWriteDistributionTable();
     void RegisterHaLeaderCallback();
     Result StartMetaNetServer();
     void StopMetaNetServer();
     Result BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType, bool deadRank = false);
-    void PublishClearedForRanks(const std::vector<uint32_t> &ranks);
+    // rank 已无任何介质时清掉 MetaManager 里的 rank registry（含 0G 纯 client rank）
+    void EraseRankRegistryIfEmpty(uint32_t rank);
 
 private:
     MetaNetServerPtr metaNetServer_;
@@ -128,16 +118,8 @@ private:
     mmc_meta_service_config_t options_;
     NetEngineOptions netOptions_;
     std::unordered_map<uint32_t, std::unordered_set<uint16_t>> rankMediaTypeMap_;
-    // 共用读写锁：1. 保护 backendId/rank 映射; 2.backendId 角色表与节点亲和分布表（读多写少，读共享、写独占）
-    std::shared_mutex rankBackendIdMapLock_;
-    std::unordered_map<uint32_t, std::string> rankBackendIdMap_;
-    std::unordered_map<std::string, std::unordered_set<uint32_t>> backendIdRankMap_;
-    std::unordered_map<std::string, std::string> backendIdRoleMap_; // backendId -> "writer"/"memory"
-    std::vector<BackendDistribution> writeDistributionTable_; // 节点亲和分配缓存，LocalService注册/注销时重算
     std::unordered_map<std::string, std::string> metadata_;
     ock::smem::StorePtr confStore_ = nullptr;
-    MmcKvEventRuntime kvEvents_;
-    bool kvEventsPublishActive_{false};
     std::atomic<bool> periodicEvictActive_{false};
     void StartMetricsReportTask();
     bool IsSsdAvailable(uint32_t rank) const;

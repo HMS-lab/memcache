@@ -209,6 +209,7 @@ LocalConfig是分布式内存缓存的配置类，用于设置客户端的各种
 | --------- | ------ | ------- | ------ |
 | meta_service_url | str | "tcp://127.0.0.1:5000" | MetaService的URL地址，格式如"tcp://192.168.1.1:5000" |
 | backend_id | str | "" | kv_event 后端标识（如 Pod IP）；为空时回退到环境变量 `MMC_LOCAL_SERVICE_BACKEND_ID` |
+| node_label | str | "" | Drain 节点标签，按 UTF-8 编码最多 63 字节。超长或含 NUL 时赋值抛出 `ValueError`。空值回退到 `MMC_LOCAL_SERVICE_NODE_LABEL`。 |
 | role | str | "" | 节点角色：`writer`（P 侧，默认）/ `memory`（D 侧，只做内存）。留空表示不覆盖配置层取值（配置项 > 环境变量 > writer） |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store的URL地址 |
 | log_level | str | "info" | 日志级别：debug, info, warn, error |

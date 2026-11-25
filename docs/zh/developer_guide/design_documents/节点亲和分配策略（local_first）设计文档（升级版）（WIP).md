@@ -126,7 +126,7 @@ MemCache 现有 `ALLOC_RANDOM` 策略会把一次 put 请求的 keys 按 key 粒
 
 #### 3.3.2 分配执行路径
 
-核心：`ExpandLocalFirstRanks`（`MmcMetaService` 成员）——按 caller rank 查分布表权重，并根据权重比例随机选出目标 backendId，取该 backendId 全部 ranks 并 `std::shuffle` 后写入 `options.preferredRank_`，交给既有 `LocalFirstAssign` 逐 rank 尝试。
+核心：`ExpandLocalFirstRanks`（`MmcMetaManager` 成员，由 `MetaService` 的分配请求经 proxy 转发）——按 caller rank 查分布表权重，并根据权重比例随机选出目标 backendId，取该 backendId 全部 ranks 并 `std::shuffle` 后写入 `options.preferredRank_`，交给既有 `LocalFirstAssign` 逐 rank 尝试。
 
 ```text
 Put/BatchPut（client，本地填充 rankId_）

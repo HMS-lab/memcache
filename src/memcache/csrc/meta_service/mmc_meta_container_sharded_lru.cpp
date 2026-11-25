@@ -86,9 +86,9 @@ public:
         return MMC_OK;
     }
 
-    void SetEraseIfPool(MmcThreadPoolPtr pool) override
+    void SetShardLruPool(MmcThreadPoolPtr pool) override
     {
-        eraseIfPool_ = std::move(pool);
+        shardLruPool_ = std::move(pool);
     }
 
     void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) override
@@ -97,7 +97,7 @@ public:
         if (shardCount == 0) {
             return;
         }
-        if (eraseIfPool_ == nullptr) {
+        if (shardLruPool_ == nullptr) {
             for (size_t i = 0; i < shardCount; ++i) {
                 shards_[i]->EraseIf(matchFunc);
             }
@@ -107,7 +107,7 @@ public:
         std::vector<std::future<void>> futures;
         futures.reserve(shardCount);
         for (size_t i = 0; i < shardCount; ++i) {
-            auto future = eraseIfPool_->Enqueue([this, i, &matchFunc]() { shards_[i]->EraseIf(matchFunc); });
+            auto future = shardLruPool_->Enqueue([this, i, &matchFunc]() { shards_[i]->EraseIf(matchFunc); });
             if (!future.valid()) {
                 // 线程池已停止（Enqueue 返回无效 future）：当前 shard 退化为串行执行
                 shards_[i]->EraseIf(matchFunc);
@@ -127,8 +127,41 @@ public:
     void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
                    std::map<Key, Value> &matchedValues) override
     {
-        for (size_t i = 0; i < shards_.size(); ++i) {
-            shards_[i]->IterateIf(matchFunc, matchedValues);
+        const size_t shardCount = shards_.size();
+        if (shardCount == 0) {
+            return;
+        }
+        if (shardLruPool_ == nullptr) {
+            for (size_t i = 0; i < shardCount; ++i) {
+                shards_[i]->IterateIf(matchFunc, matchedValues);
+            }
+            return;
+        }
+
+        // 并行遍历：每个 shard 写自己的结果 map，避免并发写同一个 std::map；
+        // 合并阶段单线程执行，语义与串行版本一致（matchFunc 需线程安全，见头文件约定）。
+        std::vector<std::map<Key, Value>> shardResults(shardCount);
+        std::vector<std::future<void>> futures;
+        futures.reserve(shardCount);
+        for (size_t i = 0; i < shardCount; ++i) {
+            auto future = shardLruPool_->Enqueue(
+                [this, i, &matchFunc, &shardResults]() { shards_[i]->IterateIf(matchFunc, shardResults[i]); });
+            if (!future.valid()) {
+                // 线程池已停止（Enqueue 返回无效 future）：当前 shard 退化为串行执行
+                shards_[i]->IterateIf(matchFunc, shardResults[i]);
+                continue;
+            }
+            futures.emplace_back(std::move(future));
+        }
+        for (auto &future : futures) {
+            try {
+                future.get();
+            } catch (const std::exception &e) {
+                MMC_LOG_WARN("IterateIf shard task failed: " << e.what());
+            }
+        }
+        for (auto &result : shardResults) {
+            matchedValues.insert(result.begin(), result.end());
         }
     }
 
@@ -520,7 +553,7 @@ private:
 
     uint64_t shardSelectShift_;
     std::vector<std::unique_ptr<MmcMetaContainerLRU<Key, Value>>> shards_;
-    MmcThreadPoolPtr eraseIfPool_;
+    MmcThreadPoolPtr shardLruPool_;
 };
 
 template class MmcMetaContainerShardedLRU<std::string, MmcMemObjMetaPtr>;

@@ -18,6 +18,8 @@
 #include <functional>
 #include <list>
 #include <mutex>
+#include <random>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -25,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "mmc_locality_distribution.h"
 #include "mmc_defrag_evict.h"
 #include "mmc_global_allocator.h"
 #include "mmc_mem_obj_meta.h"
@@ -32,22 +35,87 @@
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_thread_pool.h"
+#include "kv_event/mmc_kv_event_runtime.h"
 
 namespace ock {
 namespace mmc {
 
+/**
+ * @brief drain 统计
+ *
+ *        口径分两级：
+ *        - key 级（totalKeys / successfulKeys / skippedKeys / failedKeys / oomKeys）：
+ *          统计对象是"计划迁移的 key"（源 rank 上有 HBM/DRAM 副本的 key，不含只有 SSD 副本的 key），
+ *          且四个结果字段构成一次划分：successful + skipped + failed + oom + cancelled == totalKeys。
+ *          一个 key 有多份源副本时，任一副本出现更严重的结果就按最严重的一类计一次
+ *          （严重度：oom > failed > skipped > successful）。
+ *        - blob 级（totalBlobs / movedBlobs / movedBytes）：统计对象是"要搬的 blob"，
+ *          即 key 在源 rank 上的 HBM/DRAM 副本；一次迁移操作（一个 task）只搬一个 blob。
+ *          因此 totalBlobs = Σ_keys(该 key 在源 rank 上的 HBM/DRAM 副本数)，
+ *          且 movedBlobs ≤ totalBlobs（差额 = 失败/跳过/未执行的 blob，key 级已给出归类）。
+ *
+ *        字段按"何时可读"分组：控制参数（cancelRequested/status）随时可读；快照类
+ *        （totalKeys/totalBlobs）在快照后固定；实时类（movedBlobs/movedBytes）由 worker
+ *        并发累加，迁移中即可读；结束类（successful/skipped/failed/oom/cancelled）在 worker 全部
+ *        退出后一次性汇总，迁移过程中恒为 0。各字段都是 atomic，跨线程读取安全。
+ */
+struct MmcDrainStats {
+    /* cancel 请求标志（控制参数）：worker 在 blob 边界检查到后提前退出；只停后续迁移，不回滚已完成的 */
+    std::atomic<bool> cancelRequested{false};
+
+    /* drain 任务标识（uuid）：SubmitDrain 生成后透传，query 用它精确查询；同一对象内只读 */
+    std::string id;
+
+    /* drain 生命周期状态（控制参数）：submit 后为 SUBMITTED，迁移流程结束置 DONE/FAILED/CANCELLED */
+    enum DrainStatus : uint8_t {
+        SUBMITTED = 0, /* 已提交，迁移进行中 */
+        DONE = 1,      /* 迁移流程正常结束（可能含 oom/failed 的 key） */
+        FAILED = 2,    /* 整体无法执行（参数非法、无可用目标等） */
+        CANCELLED = 3, /* 收到 cancel 请求后提前停止，已迁移的数据不回滚 */
+    };
+    std::atomic<DrainStatus> status{SUBMITTED};
+
+    /* ---- 快照后即确定（迁移开始后不再变化） ---- */
+    std::atomic<uint64_t> totalKeys{0}; /* 计划迁移的 key 数（src rank 上有 HBM/DRAM 副本，不含 SSD） */
+    std::atomic<uint64_t> totalBlobs{0}; /* 计划搬迁的 blob 数（各 key 在源 rank 上的 HBM/DRAM 副本数之和） */
+
+    /* ---- 实时累加（worker 并发更新，迁移过程中即可读到进度） ---- */
+    std::atomic<uint64_t> movedBlobs{0}; /* 已成功搬迁的 blob 数：一个 task 只搬一个 blob */
+    std::atomic<uint64_t> movedBytes{0}; /* 已成功迁移的字节数 */
+
+    /* ---- 结束时一次性收集（worker 全部 join 后由主线程汇总，迁移过程中恒为 0） ---- */
+    std::atomic<uint64_t> successfulKeys{0}; /* 源上的副本已全部迁到目标、且目标副本可读 */
+    std::atomic<uint64_t> skippedKeys{0}; /* 计划迁移但合理放弃：迁移时 key 在源侧已找不到（被删除/后台清掉） */
+    std::atomic<uint64_t> failedKeys{0}; /* 迁移失败（-3016 之外的原因，例如拷贝 RPC 失败） */
+    std::atomic<uint64_t> cancelledKeys{0};
+    std::atomic<uint64_t> oomKeys{0}; /* 目标空间不足(-3016)、换目标重试耗尽后仍失败 */
+
+    void Reset()
+    {
+        for (auto *field : {&totalKeys, &successfulKeys, &skippedKeys, &failedKeys, &oomKeys, &cancelledKeys,
+                            &totalBlobs, &movedBlobs, &movedBytes}) {
+            field->store(0, std::memory_order_relaxed);
+        }
+        status.store(SUBMITTED, std::memory_order_relaxed);
+        cancelRequested.store(false, std::memory_order_relaxed);
+    }
+};
+
 constexpr int METAMGR_POOL_BASE = 16;
 constexpr int REWARM_POOL_BASE = 32;
 constexpr int REMOVE_POOL_BASE = 16;
+constexpr size_t DRAIN_POOL_BASE = 16;
 
-struct MmcMetaChangeCallbacks {
-    using Callback = std::function<void(const std::string &key, uint32_t rank, uint16_t mediaType)>;
-    using ClearedCallback = std::function<void(uint32_t rank, uint16_t mediaType)>;
-
-    mutable std::mutex mutex;
-    Callback stored;
-    Callback removed;
-    ClearedCallback cleared;
+// LocalService 注册进 MetaManager 后的 rank 描述。所有 "这个 rank 是什么" 的追踪都收敛在这里：
+// node_label（drain 选源）、backend_id（kv_event 上报）、介质集合、是否启用 SSD。
+// 后续新增字段只改结构体，不动调用点。
+struct MmcRankInfo {
+    uint32_t rank{0};
+    std::string nodeLabel;                   // 空 = 未配置，不参与 label 匹配
+    std::string backendId;                   // kv_event 上报 + local_first 选目标键
+    std::string role;                        // "writer"(P) / "memory"(D)，local_first 用
+    std::unordered_set<uint16_t> mediaTypes; // 空 = 0G 纯 client rank
+    bool storageEnabled{false};
 };
 
 struct MmcMemMetaDesc {
@@ -128,6 +196,9 @@ struct MmcMemMetaDesc {
 struct MmcMetaExtConfig {
     bool prefetchEnabled = false;
     uint64_t pendingWaitTimeoutMs = 300U;
+    // kv_event 配置由 MetaService 从 meta 配置构建后传入，manager 不再依赖 mmc_meta_service_config_t。
+    kv_event::KvEventConfig kvEventConfig{};
+    bool haEnable{false};
 };
 
 class MmcMetaManager : public MmcReferable {
@@ -177,6 +248,9 @@ public:
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(threadPool_->Start(), "thread pool start failed");
+        drainThreadPool_ = MmcMakeRef<MmcThreadPool>("drain_pool", DRAIN_POOL_BASE);
+        MMC_ASSERT_LOG_AND_RETURN(drainThreadPool_ != nullptr, "drainThreadPool_ is nullptr", MMC_MALLOC_FAILED);
+        MMC_RETURN_ERROR(drainThreadPool_->Start(), "drain thread pool start failed");
         rewarmThreadPool_ = MmcMakeRef<MmcThreadPool>("rewarm_pool", REWARM_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(rewarmThreadPool_ != nullptr, "rewarmThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(rewarmThreadPool_->Start(), "rewarm thread pool start failed");
@@ -186,14 +260,15 @@ public:
         removeThreadPool_ = MmcMakeRef<MmcThreadPool>("remove_pool", REMOVE_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(removeThreadPool_ != nullptr, "removeThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(removeThreadPool_->Start(), "remove thread pool start failed");
-        // EraseIf 专用线程池：与 shard 数量对齐，上限 kShardLruPoolMax（可按需调整）。
-        // 断链清理会一次锁住全部 shard，线程数与 shard 数一致时收益最大。
+        // shard 级并行操作（EraseIf / IterateIf）共用的线程池：与 shard 数量对齐，
+        // 上限 kShardLruPoolMax（可按需调整）。断链清理会一次锁住全部 shard，
+        // 线程数与 shard 数一致时收益最大。
         constexpr uint32_t kShardLruPoolMax = 32;
         shardLruThreadPool_ =
-            MmcMakeRef<MmcThreadPool>("shardlru_pool", std::min<uint32_t>(lruShardCount_, kShardLruPoolMax));
+            MmcMakeRef<MmcThreadPool>("ShardLruPool", std::min<uint32_t>(lruShardCount_, kShardLruPoolMax));
         MMC_ASSERT_LOG_AND_RETURN(shardLruThreadPool_ != nullptr, "shardLruThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(shardLruThreadPool_->Start(), "shardlru thread pool start failed");
-        metaContainer_->SetEraseIfPool(shardLruThreadPool_);
+        metaContainer_->SetShardLruPool(shardLruThreadPool_);
         // P4: 注册 FreeBlobs 的 SSD 预释放回调，在释放 SSD blob 前通过 RPC 删除远端数据
         MmcMemBlob::ssdPreFreeHandler_ = [this](const std::string &key, const MmcMemBlobDesc &desc) {
             threadPool_->Enqueue([this, key, desc]() {
@@ -204,6 +279,14 @@ public:
                 }
             });
         };
+        // kv_event 在 manager 内部启动：backend_id 由本对象的 rank registry 回答，
+        // 不再需要 MetaService 注入回调。
+        kvEvents_.Start(extConfig_.kvEventConfig, extConfig_.haEnable,
+                        [this](uint32_t rank) { return GetBackendId(rank); });
+        {
+            std::lock_guard<std::mutex> statsGuard(drainStatsMutex_);
+            acceptingDrainJobs_ = true;
+        }
         started_ = true;
         return MMC_OK;
     }
@@ -214,15 +297,32 @@ public:
         if (!started_) {
             return;
         }
+        {
+            std::lock_guard<std::mutex> statsGuard(drainStatsMutex_);
+            acceptingDrainJobs_ = false;
+            for (const auto &stats : drainStats_) {
+                if (stats->status.load() == MmcDrainStats::SUBMITTED) {
+                    stats->cancelRequested.store(true);
+                }
+            }
+        }
+        // 先等协调任务完成，它们仍需使用 drain pool；全部 worker 退出后再销毁迁移池。
+        threadPool_->Destroy();
+        drainThreadPool_->Destroy();
         // 先断开容器对线程池的引用，再销毁线程池：避免停止阶段的 EraseIf 走并行分支拿无效 future
         if (metaContainer_ != nullptr) {
-            metaContainer_->SetEraseIfPool(nullptr);
+            metaContainer_->SetShardLruPool(nullptr);
         }
-        threadPool_->Destroy();
         shardLruThreadPool_->Destroy();
         rewarmThreadPool_->Destroy();
         removeThreadPool_->Destroy();
         MmcMemBlob::ssdPreFreeHandler_ = nullptr;
+        // 事件通道最后关：先对所有已注册 rank 发 cleared，再用写锁等掉在途广播，最后销毁 runtime
+        PublishClearedForAllRanks();
+        {
+            std::unique_lock<std::shared_mutex> kvGuard(kvEventMutex_);
+            kvEvents_.Shutdown();
+        }
         started_ = false;
         MMC_LOG_TRACE("Stop MmcMetaManager");
     }
@@ -479,9 +579,46 @@ public:
     Result ReplicateBlob(const std::string &key, const MmcLocation &loc);
 
     /**
-     * @brief from src loc copy blob to dst loc, and delete the blobs which belong to src loc
+     * @brief Copy a blob to the destination and release the source replicas.
+     * @param updateLru Update LRU membership and position. Pass false for same-media relocation.
      */
-    Result MoveBlob(const std::string &key, const MmcLocation &src, const MmcLocation &dst);
+    Result MoveBlob(const std::string &key, const MmcLocation &src, const MmcLocation &dst, bool updateLru = true);
+
+    /**
+     * @brief 提交一次异步 drain：提交到 manager 的线程池，立即返回。
+     *        统计在提交时登记，调用方通过 GetDrainStats() 轮询状态与计数。
+     * @param dstRanks    [in] 目标 rank 列表，空表示自动选择
+     * @param srcRanks    [in] 源 rank 列表（迁移开始时被标记为 draining）
+     * @param concurrency [in] 内部迁移并发度，0 视作 1
+     * @param drainId     [out] 本次任务 uuid（提交前生成并返回，供上层按 id 轮询 query）
+     * @return MMC_OK 表示任务已入队；状态非法或提交失败返回错误码
+     */
+    Result SubmitDrain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks,
+                       uint32_t concurrency, std::string &drainId);
+
+    /**
+     * @brief 取所有 drain 的统计快照（含 submitted/done/failed），供 REST query 轮询。
+     * @return 统计对象指针的拷贝；对象本身由 manager 持有，读取其 atomic 字段是安全的
+     */
+    std::vector<std::shared_ptr<MmcDrainStats>> GetDrainStats() const;
+
+    /**
+     * @brief 按 uuid 取单个 drain 的统计。
+     * @param drainId [in] 任务 uuid
+     * @return 命中返回统计对象指针，未找到返回 nullptr
+     */
+    std::shared_ptr<MmcDrainStats> GetDrainStats(const std::string &drainId) const;
+
+    /**
+     * @brief 请求取消一个进行中的 drain：只置 cancelRequested 标志，迁移线程在 blob 边界退出。
+     *        已迁移的数据不回滚；draining 标记保持不变（节点仍处于排空中，只是这次没搬完）。
+     * @param drainId [in] 任务 uuid
+     * @return MMC_OK 已受理；MMC_UNMATCHED_KEY 未找到该任务；MMC_ERROR 任务已结束
+     */
+    Result CancelDrain(const std::string &drainId);
+
+    // 当前处于 draining 状态的 rank 列表（升序），供 REST 查询
+    std::vector<uint32_t> GetDrainingRanks() const;
 
     MmcThreadPoolPtr GetRewarmThreadPool() const
     {
@@ -494,13 +631,38 @@ public:
         metaNetServer_ = metaNetServer;
     }
 
-    void SetChangeCallbacks(const MmcMetaChangeCallbacks &callbacks)
-    {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        changeCallbacks_.stored = callbacks.stored;
-        changeCallbacks_.removed = callbacks.removed;
-        changeCallbacks_.cleared = callbacks.cleared;
-    }
+    // ---------------------------------------------------------------------
+    // rank registry：LocalService 注册的唯一入口（BmRegister -> 这里）
+    // ---------------------------------------------------------------------
+    // 幂等；blobList 分片、0G 纯 client rank 都要调用。nodeLabel/backendId 直接覆盖，
+    // 允许节点改标签后通过重新注册生效。
+    Result RegisterRank(uint32_t rank, const std::string &nodeLabel, const std::string &backendId,
+                        const std::vector<uint16_t> &mediaTypes, bool storageEnabled, const std::string &role = "");
+    // 该 rank 已无任何介质时调用，清掉 registry 条目
+    Result UnregisterRank(uint32_t rank);
+    std::string GetBackendId(uint32_t rank) const;
+    // 只按 node_label 精确匹配
+    Result ResolveRanksByNodeLabel(const std::string &nodeLabel, std::vector<uint32_t> &ranks) const;
+    // 选源/选目标的统一解析：① node_label 精确匹配；② 回退为十进制 rank id；③ 都没有则报错
+    Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const;
+    std::string GetBackendRole(const std::string &backendId) const;
+
+    // ---------------------------------------------------------------------
+    // 节点亲和分配（local_first）：backendId <-> rank 双向表 + 写者分布表都由 manager 维护
+    // ---------------------------------------------------------------------
+    // backendId -> ranks（反查；与 rankRegistry_[rank].backendId 构成双向表）
+    std::vector<uint32_t> GetRanksForBackendId(const std::string &backendId) const;
+    // ALLOC_LOCAL_FIRST：按写者分布表选目标 backendId，展开为其全部 ranks 作为候选
+    void ExpandLocalFirstRanks(AllocOptions &options, uint32_t callerRank);
+
+    // ---------------------------------------------------------------------
+    // kv_event：runtime 由 manager 持有，MetaService 只做 leader/standby 开关转发
+    // ---------------------------------------------------------------------
+    void SetKvEventPublishActive(bool active);
+    bool KvEventsEnabled() const;
+    kv_event::KvEventStats GetKvEventStats() const;
+    // 进程/节点停止前对所有已注册 rank 发 cleared，再关停 publisher
+    void PublishClearedForAllRanks();
 
     // UBS IO metadata event handlers
     Result RemoveSsdBlob(const std::string &key, uint32_t rank);
@@ -620,30 +782,25 @@ private:
     void DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
                        bool triggerSsdPreFree);
 
-    // 发布 KV 事件。内部自行加 changeCallbacks_.mutex 并判空，调用方不得再持有该锁。
-    // 契约：不要在持有 meta->Mutex() 时调用（外部回调可能阻塞）。
+    // 发布 KV 事件：读锁（shared）保护 publisher 生命周期，广播之间互不阻塞；
+    // 只有 Stop 里的 Shutdown 取写锁，等所有在途广播退出后才销毁 runtime。
+    // 契约：不要在持有 objMeta->Mutex() 时调用（publisher 队列满时 Enqueue 会阻塞）。
     void KvEventStored(const std::string &key, uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.stored) {
-            changeCallbacks_.stored(key, rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaStored(key, rank, mediaType);
     }
 
     void KvEventRemoved(const std::string &key, uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.removed) {
-            changeCallbacks_.removed(key, rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaRemoved(key, rank, mediaType);
     }
 
     void KvEventCleared(uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.cleared) {
-            changeCallbacks_.cleared(rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaCleared(rank, mediaType);
     }
 
     EvictResult EvictCallBackFunction(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType);
@@ -859,6 +1016,23 @@ private:
                        const MmcMemBlobDesc &srcDesc, const MmcMemBlobPtr &dstBlob, const RewarmCtx &ctx,
                        MmcMemMetaDesc &objMeta, bool attachReadLease = true);
 
+    /**
+     * @brief 重建写者分布表 writeDistributionTable_：按 backendId 的角色（writer/memory）及其
+     *        下 rank 数量做加权，供 local_first 分配挑选目标 backend。
+     * @note 调用方必须已持有 rankRegistryMutex_ 的写锁（unique_lock）。本函数直接读取
+     *       backendIdRoleMap_ / backendIdRankMap_ 等派生表，内部不再加锁。
+     */
+    void RebuildWriteDistributionTable();
+
+    /**
+     * @brief 为写入方 rank 挑选一个目标 backendId，是 local_first 均衡写入的入口。
+     * @param callerRank [in] 发起写入的 rank
+     * @return 目标 backendId；caller 未注册、不是 writer、或分布表中无可用目标时返回空串，
+     *         调用方据此退回默认分配策略。
+     * @note 内部自行取 rankRegistryMutex_ 读锁（shared_lock），调用方无需持锁。
+     */
+    std::string SelectTargetBackendForRank(uint32_t callerRank);
+
 private:
     static constexpr uint32_t kEvictThresholdShift = 16;
 
@@ -893,16 +1067,46 @@ private:
     MetaNetServerPtr metaNetServer_;
     MmcThreadPoolPtr threadPool_;
 
-    MmcMetaChangeCallbacks changeCallbacks_;
+    // 保护 rankRegistry_ 及下面两张派生表（backendIdRankMap_ / backendIdRoleMap_ /
+    // writeDistributionTable_）；读多写少：查询走 shared，注册/注销走 unique。
+    mutable std::shared_mutex rankRegistryMutex_;
+    // rank 元信息注册表：rank -> {node_label, backend_id, role, 介质集合, storage_enabled}。
+    // 后续新增的 rank 级元信息（例如容量权重、拓扑/亲和标签）统一往 MmcRankInfo 里加字段，
+    // 不要再在 MetaService 等上层另建同质 map —— rank 描述的单一真源就是这个结构体。
+    std::unordered_map<uint32_t, MmcRankInfo> rankRegistry_;
+    // local_first 分配：backendId -> ranks 反查表，帮助 rank 反查它所在节点的 backendId
+    //（与 rankRegistry_[rank].backendId 构成双向表，RegisterRank/UnregisterRank 增量维护）
+    std::unordered_map<std::string, std::unordered_set<uint32_t>> backendIdRankMap_;
+    // local_first：确认 backendId 的节点身份，"writer" 承载写入 / "memory" 不写入、只贡献内存
+    //（同一 backendId 的 role 以先到者为准，后到者冲突只告警）
+    std::unordered_map<std::string, std::string> backendIdRoleMap_;
+    // local_first：按节点身份构建的均衡分配表（写者 -> 加权目标 backendId 列表，registry 的派生缓存）
+    std::vector<BackendDistribution> writeDistributionTable_;
+
+    // kv_event runtime 与生命周期锁：广播走 shared，Shutdown 走 unique
+    MmcKvEventRuntime kvEvents_;
+    mutable std::shared_mutex kvEventMutex_;
+
+    // 仅执行 Drain 迁移 worker；协调任务留在 threadPool_，避免同池等待子任务。
+    MmcThreadPoolPtr drainThreadPool_;
     MmcThreadPoolPtr rewarmThreadPool_;
     MmcThreadPoolPtr removeThreadPool_;
-    // EraseIf 并行执行专用池：线程数按 shard 数对齐（上限 kShardLruPoolMax）
+    // shard 级并行池（EraseIf / IterateIf 共用）：线程数按 shard 数对齐（上限 kShardLruPoolMax）
     MmcThreadPoolPtr shardLruThreadPool_;
     // 由首次成功的存储注册确定，在当前 manager 生命周期内保持固定。
     std::atomic<bool> ssdMetadataSeparated_{false};
     std::atomic<bool> ssdMetadataSeparationResolved_{false};
     std::unordered_map<uint32_t, uint8_t> storageRanks_;
     mutable std::mutex ssdMutex_;
+
+    // 异步 drain 的统计登记表：SubmitDrain 起线程前登记，Drain 结束时回写 status。
+    // 用 shared_ptr 是因为 MmcDrainStats 含 atomic 成员，不可拷贝/移动，vector 里放指针；
+    // push_back 与 query 读取并发，统一由 drainStatsMutex_ 保护
+    mutable std::mutex drainStatsMutex_;
+    Result Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks, uint32_t concurrency,
+                 const std::shared_ptr<MmcDrainStats> &stats);
+    bool acceptingDrainJobs_{false};
+    std::vector<std::shared_ptr<MmcDrainStats>> drainStats_;
 };
 using MmcMetaManagerPtr = MmcRef<MmcMetaManager>;
 } // namespace mmc

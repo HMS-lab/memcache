@@ -129,7 +129,7 @@ Result MetaNetServer::HandleBmRegister(const NetContextPtr &context)
     TP_TRACE_BEGIN(TP_MMC_META_BM_REGISTER);
     const StorageOptions storageOptions{req.storageEnabled_, req.ssdMetadataSeparated_, req.slot_};
     auto result = metaService_->BmRegister(req.rank_, req.mediaType_, req.addr_, req.capacity_, req.blobList_,
-                                           storageOptions, req.backendId_, req.role_);
+                                           storageOptions, req.backendId_, req.nodeLabel_, req.role_);
     TP_TRACE_END(TP_MMC_META_BM_REGISTER, result);
     MMC_LOG_TRACE("HandleBmRegister rank: " << req.rank_ << ", storageEnabled: " << req.storageEnabled_
                                             << ", rebuild blob size: " << req.blobList_.size() << ", ret: " << result);
@@ -229,7 +229,7 @@ Result MetaNetServer::HandleAlloc(const NetContextPtr &context)
     // ALLOC_LOCAL_FIRST: preferredRank_扩展为权重选中backendId包含的所有ranks，
     // alloc时LocalFirstAssign会先逐个尝试这些ranks，全部失败则回退到全局随机(ALLOC_RANDOM)
     if ((req.options_.flags_ & 0xFF) == ALLOC_LOCAL_FIRST) {
-        metaService_->ExpandLocalFirstRanks(req.options_, req.rankId_);
+        metaService_->GetMetaMgrProxy()->ExpandLocalFirstRanks(req.options_, req.rankId_);
     }
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
     TP_TRACE_BEGIN(TP_MMC_META_PUT);
@@ -269,7 +269,7 @@ Result MetaNetServer::HandleBatchAlloc(const NetContextPtr &context)
             req.options_[i].flags_ = (req.options_[i].flags_ & ~0xFF) | metaStrategy;
         }
         if ((req.options_[i].flags_ & 0xFF) == ALLOC_LOCAL_FIRST) {
-            metaService_->ExpandLocalFirstRanks(req.options_[i], req.rankId_);
+            metaService_->GetMetaMgrProxy()->ExpandLocalFirstRanks(req.options_[i], req.rankId_);
         }
     }
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
@@ -353,6 +353,12 @@ Result MetaNetServer::HandleBatchGet(const NetContextPtr &context)
         MMC_LOG_ERROR("Failed to deserialize BatchGetRequest, seqNo=" << context->SeqNo() << ", ret=" << parseRet);
         resp.results_ = {parseRet};
         return context->Reply(ML_BATCH_GET_REQ, resp);
+    }
+    if (req.slot_ > MAX_LOCAL_FILE_SLOT) {
+        MMC_LOG_ERROR("BatchGetRequest invalid file slot, rank=" << req.rankId_
+                                                                 << ", slot=" << static_cast<unsigned int>(req.slot_));
+        resp.results_ = {MMC_INVALID_PARAM};
+        return context->Reply(req.msgId, resp);
     }
 
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();

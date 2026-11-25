@@ -740,6 +740,13 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
                                 << ", numBlobs=" << response.numBlobs_.size());
         return MMC_ERROR;
     }
+    if (!response.fileSlots_.empty() && (response.fileSlots_.size() != response.blobs_.size() ||
+                                         std::any_of(response.fileSlots_.begin(), response.fileSlots_.end(),
+                                                     [](uint8_t slot) { return slot > MAX_LOCAL_FILE_SLOT; }))) {
+        MMC_LOG_ERROR("client " << name_ << " batch get response has invalid file slots, slots="
+                                << response.fileSlots_.size() << ", blobs=" << response.blobs_.size());
+        return MMC_INVALID_PARAM;
+    }
     // read data — 从此时开始计时, alloc 失败不会产生虚假指标
     BandwidthGuard guard(MetricOp::BATCH_GET, bandwidthCollector_, bufArrs, batchResult);
     std::vector<uint64_t> localLeaseDeadlinesMs = ToLocalLeaseDeadlinesMs(response.blobs_);

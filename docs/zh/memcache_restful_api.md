@@ -1261,21 +1261,53 @@ curl "http://127.0.0.1:8000/query_segment?segment=rank-0-hbm"
 
 ### 作用
 
-目标契约为返回固定字段顺序的单行文本摘要；当前源码尚未按该契约实现。
+排空（drain）一个 `node_label` 下的全部 HBM/DRAM 副本到目标节点。**异步接口**：请求只负责提交任务并立即返回（`status=submitted`），迁移在 meta 后台线程中执行；进度与结果通过 `GET /api/v1/drain_jobs/query` 轮询获取。
 
 ### curl
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs"
+curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs" \
+  -H "Content-Type: application/json" \
+  -d '{"node_label": "node-a", "target_node_labels": ["node-b"]}'
 ```
 
 ### 请求参数
 
-无
+请求体 `application/json`：
+
+| 字段 | 类型 | 必填 | 描述 |
+|---|---|---|---|
+| `node_label` | String | 是 | 非空源标签，按注册标签精确匹配，UTF-8 编码最多 63 字节，禁止 NUL |
+| `target_node_labels` | Array[String] | 否 | 目标标签列表，每项 UTF-8 编码最多 63 字节，禁止 NUL。缺省、`null` 或空数组时由 Meta 自动选择 |
+| `max_concurrency` | Integer | 否 | 每个任务的迁移并发上限，缺省或 `null` 时为 8，小于 1 按 1，最大可表示值为 `UINT32_MAX`。所有任务共享 16 个迁移线程 |
+
+同一目标标签可匹配多个 rank，多个标签取 rank 并集。部分目标标签匹配不到时使用其余有效目标。迁移按介质排除源和 draining rank。
 
 ### 成功示例
 
-无；该接口当前版本不提供成功返回。
+`application/json; charset=utf-8`：
+
+```json
+{
+  "success": true,
+  "status": "submitted",
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+  "src_ranks": [1],
+  "dst_ranks": [2]
+}
+```
+
+提交成功返回任务 ID。按 §19 轮询该任务的 `status` 和搬迁进度，终态为 `done`、`failed` 或 `cancelled`。
+
+**解释**
+
+| 字段 | 含义 | 来源 |
+|---|---|---|
+| `success` | 任务是否提交成功 | 统一返回规则 |
+| `status` | 提交成功时为 `submitted` | 接口实现 |
+| `drain_id` | 任务 uuid，用于 §19 精确查询该任务的进度与统计 | `MmcDrainStats::id` |
+| `src_ranks` | 被排空的 rank 列表 | 由 `node_label` 解析得到 |
+| `dst_ranks` | 目标 rank 列表（未指定时为空，由 meta 自动选择） | 由 `target_node_labels` 解析得到 |
 
 ### 错误示例
 
@@ -1284,7 +1316,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs"
 ```json
 {
   "success": false,
-  "error_message": "Not supported",
+  "error_message": "Missing or invalid 'node_label' in request body",
   "timestamp": 0
 }
 ```
@@ -1293,41 +1325,110 @@ curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs"
 
 | 字段 | 含义 | 来源 |
 |---|---|---|
-| `success` | 请求是否成功；该接口当前固定返回 `false` | “不实现，统一错误格式”要求 |
-| `error_message` | 实际错误原因；该接口当前为 `Not supported` | 未实现接口约定 |
-| `timestamp` | 错误返回格式中的时间戳字段 | 统一错误格式 |
+| `success` | 固定 `false` | 统一错误格式 |
+| `error_message` | 失败原因，见下表 | 接口实现 |
+| `timestamp` | 错误响应生成时间 | 统一错误格式 |
 
-## 19 `GET /api/v1/drain_jobs/query?job_id=...`
+| 场景 | HTTP 状态码 | `error_message` |
+|---|---|---|
+| 请求体非合法 JSON | 400 | `Invalid JSON body` |
+| 缺 `node_label` 或为空 | 400 | `Missing or invalid 'node_label' in request body` |
+| `target_node_labels` 非字符串数组 | 400 | `'target_node_labels' must be an array of strings` |
+| `max_concurrency` 非整数或超过 UINT32_MAX | 400 | `'max_concurrency' must be an integer no greater than UINT32_MAX` |
+| 任意源或目标标签超过 63 字节或含 NUL | 400 | `node label must be at most 63 bytes and contain no NUL` |
+| `node_label` 匹配不到 rank | 400 | `no rank matches node_label[<label>]` |
+| 指定的目标标签均匹配不到 rank | 400 | `no rank matches target_node_labels` |
+| meta service 未就绪 / 运行期失败 | 200 | `meta service unavailable` 等 |
+
+源和目标 rank 重合时，提交可成功返回 HTTP 200，随后后台任务状态变为 `failed`。每个 key 的迁移结果通过查询接口获取。
+
+## 19 `GET /api/v1/drain_jobs/query`
 
 ### 作用
 
-目标契约为返回固定字段顺序的单行文本摘要；当前源码尚未按该契约实现。
+查询**当前处于 draining（排空）状态的 rank 列表**，以及所有 drain 任务的统计与状态（用于轮询异步 drain）。
+
+Meta 在内存中保留任务记录，支持按 `drain_id` 查询，进程重启后记录丢失。已冻结的 rank 在任务结束或取消后仍保持 draining，直到整个 rank 注销。
 
 ### curl
 
 ```bash
-curl "http://127.0.0.1:8000/api/v1/drain_jobs/query?job_id=job_1"
+# 按 uuid 查询单个任务（推荐，与 submit 返回的 drain_id 对应）
+curl "http://127.0.0.1:8000/api/v1/drain_jobs/query?drain_id=3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"
+# 不带 drain_id 时返回全部任务
+curl "http://127.0.0.1:8000/api/v1/drain_jobs/query"
 ```
 
 ### 请求参数
 
 | 参数名 | 类型 | 必填 | 描述 |
 |---|---|---|---|
-| `job_id` | String | 是 | drain job 标识 |
+| `drain_id` | String | 否 | `POST /api/v1/drain_jobs` 返回的任务 uuid；指定时只返回该任务，未找到返回 404 |
 
 ### 成功示例
 
-无；该接口当前版本不提供成功返回。
+按 `drain_id` 查询单个任务（**字段平铺**，每个统计项都是顶层字段）：
 
-### 错误示例
+```json
+{
+  "success": true,
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+  "status": "done",
+  "total_keys": 8,
+  "successful_keys": 8,
+  "skipped_keys": 0,
+  "failed_keys": 0,
+  "oom_keys": 0,
+  "cancelled_keys": 0,
+  "total_blobs": 8,
+  "moved_blobs": 8,
+  "moved_bytes": 8388608
+}
+```
 
-`application/json; charset=utf-8`：
+`drain_id` 查不到时返回 **404 Not Found**：
 
 ```json
 {
   "success": false,
-  "error_message": "Not supported",
-  "timestamp": 0
+  "error_message": "drain job not found, drain_id=3f2a9c1d-...",
+  "timestamp": 1794368042
+}
+```
+
+不带 `drain_id` 时返回全部任务：
+
+```json
+{
+  "success": true,
+  "draining_ranks": [1],
+  "count": 1,
+  "drains": [
+    {
+      "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+      "status": "done",
+      "total_keys": 8,
+      "successful_keys": 8,
+      "skipped_keys": 0,
+      "failed_keys": 0,
+      "oom_keys": 0,
+      "cancelled_keys": 0,
+      "total_blobs": 8,
+      "moved_blobs": 8,
+      "moved_bytes": 8388608
+    }
+  ]
+}
+```
+
+无任务记录且无 rank 处于 draining 时：
+
+```json
+{
+  "success": true,
+  "draining_ranks": [],
+  "count": 0,
+  "drains": []
 }
 ```
 
@@ -1335,51 +1436,66 @@ curl "http://127.0.0.1:8000/api/v1/drain_jobs/query?job_id=job_1"
 
 | 字段 | 含义 | 来源 |
 |---|---|---|
-| `success` | 请求是否成功；该接口当前固定返回 `false` | “不实现，统一错误格式”要求 |
-| `error_message` | 实际错误原因；该接口当前为 `Not supported` | 未实现接口约定 |
-| `timestamp` | 错误返回格式中的时间戳字段 | 统一错误格式 |
+| `success` | 请求是否成功 | 统一返回规则 |
+| `draining_ranks` | 当前 draining 的 rank 列表（升序） | `MmcGlobalAllocator::GetDrainingRanks` |
+| `count` | draining rank 数量 | 列表长度 |
+| `drain_id` | 任务 uuid（仅按 uuid 查询时出现在顶层） | `MmcDrainStats::id` |
+| `status` | `submitted` 为排队或执行中，`done` 为迁移流程结束，`failed` 为任务级失败，`cancelled` 为取消结束 | `MmcDrainStats::status` |
+| `total_keys` / `total_blobs` | 计划迁移的 key 和 Blob 数，仅统计源上的 HBM/DRAM 副本 | 快照和迁移计划 |
+| `moved_blobs` / `moved_bytes` | 已成功搬迁的 Blob 数和字节数，执行中可查询 | 迁移进度 |
+| `successful_keys` | 计划副本均已迁移的 key 数 | 结束时汇总 |
+| `skipped_keys` | 源副本在迁移时已消失等跳过情况 | 结束时汇总 |
+| `failed_keys` | 非空间不足引起的失败，例如无可用目标或拷贝失败 | 结束时汇总 |
+| `oom_keys` | 目标空间不足，重试耗尽后仍未迁移的 key 数 | 结束时汇总 |
+| `cancelled_keys` | 由于取消而仍有计划副本未领取的 key 数 | 结束时汇总 |
+| `drains` | 所有 drain 任务的统计与状态（仅不带 `drain_id` 时返回） | `MmcMetaManager::GetDrainStats` |
 
-## 20 `POST /api/v1/drain_jobs/cancel?job_id=...`
+`done` 表示迁移流程结束，`failed_keys` 或 `oom_keys` 仍可大于 0。正常结束或取消时，每个计划 key 归入一个结果类别，已转移的副本计入 `moved_blobs` 和 `moved_bytes`。
+
+## 20 `POST /api/v1/drain_jobs/cancel`
 
 ### 作用
 
-当前版本不实现该接口；返回统一错误格式，实际 `error_message` 为 `Not supported`。
+对还未结束的 Drain 任务设置取消标志并立即返回。迁移线程在领取下一个 Blob 前检查取消标志，已搬迁的副本保留。已经冻结的源 rank 继续保持 draining，直到整个 rank 注销。
 
 ### curl
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs/cancel?job_id=job_1"
+curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs/cancel" \
+  -H "Content-Type: application/json" \
+  -d '{"drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"}'
 ```
 
 ### 请求参数
 
-| 参数名 | 类型 | 必填 | 描述 |
+请求体 `application/json`：
+
+| 字段 | 类型 | 必填 | 描述 |
 |---|---|---|---|
-| `job_id` | String | 是 | drain job 标识 |
+| `drain_id` | String | 是 | 要取消的任务 uuid（`POST /api/v1/drain_jobs` 返回） |
 
 ### 成功示例
-
-无；该接口当前版本不提供成功返回。
-
-### 错误示例
 
 `application/json; charset=utf-8`：
 
 ```json
 {
-  "success": false,
-  "error_message": "Not supported",
-  "timestamp": 0
+  "success": true,
+  "status": "cancelling",
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"
 }
 ```
 
-**解释**
+`cancelling` 表示请求已受理。继续调用 §19 的查询接口，直到任务进入终态。在途的 Blob 尝试和 RPC 会先结束，取消成功停止迁移时查询状态为 `cancelled`。
 
-| 字段 | 含义 | 来源 |
+### 错误示例
+
+| 场景 | HTTP 状态码 | `error_message` |
 |---|---|---|
-| `success` | 请求是否成功；该接口当前固定返回 `false` | “不实现，统一错误格式”要求 |
-| `error_message` | 实际错误原因；该接口当前为 `Not supported` | 未实现接口约定 |
-| `timestamp` | 错误返回格式中的时间戳字段 | 统一错误格式 |
+| 请求体非合法 JSON | 400 | `Invalid JSON body` |
+| 缺 `drain_id` 或为空 | 400 | `Missing or invalid 'drain_id' in request body` |
+| `drain_id` 不存在 | 404 | `drain job not found, drain_id=<uuid>` |
+| 任务已结束（done/failed/cancelled） | 409 | `drain job already finished, drain_id=<uuid>` |
 
 ## 21 `GET /api/v1/segments/status?segment=...`
 
