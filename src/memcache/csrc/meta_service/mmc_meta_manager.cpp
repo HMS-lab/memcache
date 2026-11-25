@@ -2860,7 +2860,7 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
     /* 1) 冻结向源 rank 的异步元数据备份：LS 本地 blobMap_ 保存用于重连重建的元数据。
      *    清空待发送队列并等待在途任务，后续不再向该 rank 发送备份 ADD/REMOVE。
      *    同时避免迁移后发送 META_BACKUP_REMOVE 导致 LS 报 "backup remove key not found"。 */
-    const auto backupMgr = MMCMetaBackUpMgrFactory::GetInstance("DefaultMetaBackup");
+    const auto backupMgr = MMCMetaBackUpMgrFactory::GetInstance();
     if (backupMgr != nullptr) {
         for (const auto rank : effectiveSrc) {
             if (!backupMgr->DrainRank(rank)) {

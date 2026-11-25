@@ -114,7 +114,7 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
                      "Failed to apply defrag evict waste percent threshold of meta service " << name_);
 
-    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance("DefaultMetaBackup");
+    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance();
     auto backupConf = MmcMakeRef<MMCMetaBackUpConfDefault>(metaNetServer_);
     MMC_ASSERT_LOG_AND_RETURN(backupConf.Get() != nullptr, "backupConf.Get() is nullptr", MMC_MALLOC_FAILED);
     MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
