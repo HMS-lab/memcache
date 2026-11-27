@@ -130,12 +130,12 @@ class NativeTests(unittest.TestCase):
             block = allocator.alloc(2 * index * ALIGNMENT)
             self.assertIsNotNone(block)
             allocator.release(block[0])
-        self.assertEqual(len(allocator.slab_free_stats()["pools"]), 256)
+        self.assertEqual(len(allocator.slab_free_stats()["pools"]), 0)
         self.assertTrue(allocator.can_alloc(ALIGNMENT))
         reclaimed = allocator.alloc(ALIGNMENT)
         self.assertIsNotNone(reclaimed)
         self.assertEqual(reclaimed[2], ALIGNMENT)
-        self.assertEqual(len(allocator.slab_free_stats()["pools"]), 256)
+        self.assertEqual(len(allocator.slab_free_stats()["pools"]), 1)
         allocator.release(reclaimed[0])
 
         # Gdy wszystkie 256 klas aktywnie trzymają co najmniej jedną ramkę, limit jest twardy

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,36 +110,35 @@ private:
     // Pojedyncza klasa rozmiaru (pula). Wyrównanie do linii cache eliminuje false sharing.
     class alignas(64) SlabPool {
     public:
-        void Reset(uint64_t newSlotSize, uint64_t emptySeq);
+        void Reset(uint64_t newSlotSize);
         bool HasAvailableFrame() const { return activeFrameId != -1 || partialHead != -1; }
         int32_t GetFrame(std::vector<SlabFrame> &frames);
         void AddFrameFront(std::vector<SlabFrame> &frames, size_t frameId);
         void AddFrameBack(std::vector<SlabFrame> &frames, size_t frameId);
         void RemoveFrame(std::vector<SlabFrame> &frames, size_t frameId);
-        // Wywołujący trzyma blokadę puli, a przy zwrocie ostatniego slotu także blokadę zarządcy.
+        // Wywołujący trzyma blokadę puli (poolLock).
         bool ReleaseBlock(std::vector<SlabFrame> &frames, size_t frameId, size_t slotIndex);
 
     private:
         friend class MmcSlabAllocator;
-        std::atomic<uint64_t> slotSize{0};
+        std::atomic<uint64_t> slotSize{0}; // 0 oznacza nieaktywną (wolną do ponownego użycia) klasę
         int32_t activeFrameId = -1; // Aktywnie dopychana ramka robocza
         int32_t partialHead = -1;   // Przód listy niepełnych ramek (tu trafiają ramki prawie pełne po zwolnieniu slotu)
         int32_t partialTail = -1;   // Tył listy niepełnych ramek (tu trafiają świeżo pobrane, puste ramki)
         size_t partialCount = 0;
-        size_t ownedFrames = 0;     // Liczba ramek aktualnie przypisanych do tej klasy (chroniona przez spinlock_)
-        uint64_t lastEmptySeq = 0;  // Znacznik kolejności opustoszenia (do wyboru najstarszej pustej klasy)
+        size_t ownedFrames = 0;     // Liczba ramek aktualnie przypisanych do tej klasy (chroniona przez poolLock)
 
-        mutable Spinlock poolLock;
+        mutable Spinlock poolLock;  // Poziom 2 hierarchii: globalPoolLock_ -> poolLock -> frameMgrLock_
     };
 
     int FindExactClass(uint64_t alignedSize) const;
     bool HasFreeFrameFor(uint64_t alignedSize) const;
-    int GetOrCreateClassIndex(uint64_t alignedSize);
-    int GetOrCreateClassIndexLocked(uint64_t alignedSize);
+    int AcquirePool(uint64_t alignedSize, std::unique_lock<Spinlock> &outPoolGuard);
+    void DeactivatePoolIfEmpty(int classIdx);
     void ProbeAllocation(uint64_t alignedSize, bool &outCanAlloc, bool &outFragmented) const;
 
     MmcMemBlobPtr CommitAllocationLocked(int classIdx, size_t frameId, uint64_t requestedSize);
-    MmcMemBlobPtr AllocateFromPool(int &classIdx, uint64_t alignedSize, uint64_t requestedSize);
+    MmcMemBlobPtr AllocateFromPool(int classIdx, std::unique_lock<Spinlock> &poolGuard, uint64_t requestedSize);
     void ReleaseSlotLocked(int classIdx, size_t frameId, size_t slotIndex, uint64_t requestedSize);
     bool GetFrame(int classIdx, size_t &outFrameId);
     void ReturnEmptyFrameToManagerLocked(size_t frameId);
@@ -152,8 +152,9 @@ private:
     int32_t freeTailFrameId_ = -1;       // Osobny uchwyt na niepełną ramkę z końca pamięci (jeśli capacity % frameSize != 0)
 
     std::atomic<size_t> poolCount_{0};
-    uint64_t emptyClassSeq_{0};
     SlabPool pools_[SLAB_MAX_POOLS];
+    mutable Spinlock globalPoolLock_;    // Poziom 1: tworzenie i dezaktywacja klas w pools_
+    mutable Spinlock frameMgrLock_;      // Poziom 3: stos wolnych ramek w FrameManagerze
     std::atomic<uint64_t> internalFragSize_{0};
     std::atomic<uint64_t> tailWasteSize_{0};
 };

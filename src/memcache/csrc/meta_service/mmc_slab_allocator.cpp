@@ -87,14 +87,15 @@ MmcSlabAllocator::MmcSlabAllocator(const uint32_t rank, const MediaType mediaTyp
 
 void MmcSlabAllocator::Stop()
 {
-    // Kolejność blokad (spinlock_ -> poolLock) gwarantuje wygaszenie wszystkich trwających
-    // szybkich ścieżek pul przed powrotem ze Stop(), bez narzutu na pojedynczym Alloc().
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
+    // Kolejność blokad (globalPoolLock_ -> poolLock -> frameMgrLock_) gwarantuje wygaszenie
+    // wszystkich trwających operacji przed powrotem ze Stop().
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
     started_ = false;
     const size_t count = poolCount_.load(std::memory_order_relaxed);
     for (size_t i = 0; i < count; ++i) {
         std::lock_guard<Spinlock> poolGuard(pools_[i].poolLock);
     }
+    std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
 }
 
 int MmcSlabAllocator::FindExactClass(uint64_t alignedSize) const
@@ -114,14 +115,13 @@ bool MmcSlabAllocator::HasFreeFrameFor(uint64_t alignedSize) const
         (freeTailFrameId_ >= 0 && frames_[static_cast<size_t>(freeTailFrameId_)].size >= alignedSize);
 }
 
-void MmcSlabAllocator::SlabPool::Reset(uint64_t newSlotSize, uint64_t emptySeq)
+void MmcSlabAllocator::SlabPool::Reset(uint64_t newSlotSize)
 {
     activeFrameId = -1;
     partialHead = -1;
     partialTail = -1;
     partialCount = 0;
     ownedFrames = 0;
-    lastEmptySeq = emptySeq;
     slotSize.store(newSlotSize, std::memory_order_release);
 }
 
@@ -138,57 +138,86 @@ void MmcSlabAllocator::SlabFrame::ResetForPool(uint64_t newSlotSize, size_t newN
     slotAllocated.clear();
 }
 
-int MmcSlabAllocator::GetOrCreateClassIndexLocked(uint64_t alignedSize)
+int MmcSlabAllocator::AcquirePool(uint64_t alignedSize, std::unique_lock<Spinlock> &outPoolGuard)
 {
-    int matchedIdx = FindExactClass(alignedSize);
-    if (matchedIdx >= 0) {
-        return matchedIdx;
-    }
-
-    // Przy pełnym regionie nie publikujemy ani nie odzyskujemy klas dla nieudanych żądań.
-    // Sprawdzenie pod blokadą zarządcy synchronizuje dostęp do wolnych ramek.
-    if (!HasFreeFrameFor(alignedSize)) {
-        return -1;
-    }
-
-    size_t count = poolCount_.load(std::memory_order_relaxed);
-    if (count < SLAB_MAX_POOLS) {
-        int newIdx = static_cast<int>(count);
-        pools_[newIdx].Reset(alignedSize, ++emptyClassSeq_);
-        poolCount_.store(count + 1, std::memory_order_release);
-        return newIdx;
-    }
-
-    // Limit SLAB_MAX_POOLS osiągnięty — odzyskujemy najdawniej opróżnioną klasę (ownedFrames == 0).
-    int victimIdx = -1;
-    uint64_t bestSeq = std::numeric_limits<uint64_t>::max();
-    for (size_t i = 0; i < count; ++i) {
-        if (pools_[i].ownedFrames == 0 && pools_[i].lastEmptySeq <= bestSeq) {
-            bestSeq = pools_[i].lastEmptySeq;
-            victimIdx = static_cast<int>(i);
+    // Fast path: oportunistyczne wyszukiwanie slotSize, potem poolLock i powtórne sprawdzenie.
+    const int fastIdx = FindExactClass(alignedSize);
+    if (fastIdx >= 0) {
+        std::unique_lock<Spinlock> poolGuard(pools_[fastIdx].poolLock);
+        if (!started_) {
+            return -1;
+        }
+        if (pools_[fastIdx].slotSize.load(std::memory_order_relaxed) == alignedSize) {
+            outPoolGuard = std::move(poolGuard);
+            return fastIdx;
         }
     }
-    if (victimIdx < 0) {
+
+    // Slow path: globalPoolLock_ -> poolLock (1 -> 2), potem zwolnienie globalPoolLock_.
+    std::unique_lock<Spinlock> globalGuard(globalPoolLock_);
+    if (!started_) {
         return -1;
     }
 
-    SlabPool &victim = pools_[victimIdx];
-    std::lock_guard<Spinlock> poolGuard(victim.poolLock);
-    victim.Reset(alignedSize, ++emptyClassSeq_);
-    return victimIdx;
-}
-
-int MmcSlabAllocator::GetOrCreateClassIndex(uint64_t alignedSize)
-{
-    // Szybkie wyszukiwanie liniowe bez zapinania blokady.
-    int matchedIdx = FindExactClass(alignedSize);
-    if (matchedIdx >= 0) {
-        return matchedIdx;
+    const int existingIdx = FindExactClass(alignedSize);
+    if (existingIdx >= 0) {
+        std::unique_lock<Spinlock> poolGuard(pools_[existingIdx].poolLock);
+        globalGuard.unlock();
+        outPoolGuard = std::move(poolGuard);
+        return existingIdx;
     }
 
-    // Nową klasę publikujemy lub odzyskujemy dopiero po inicjalizacji pól pod blokadą zarządcy.
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
-    return GetOrCreateClassIndexLocked(alignedSize);
+    // Przy pełnym regionie nie publikujemy nowych klas dla nieudanych żądań.
+    {
+        std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
+        if (!HasFreeFrameFor(alignedSize)) {
+            return -1;
+        }
+    }
+
+    // Szukamy pierwszego nieaktywnego slotu (slotSize == 0) w 0..poolCount_-1.
+    const size_t count = poolCount_.load(std::memory_order_relaxed);
+    int targetIdx = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (pools_[i].slotSize.load(std::memory_order_relaxed) == 0) {
+            targetIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (targetIdx < 0) {
+        if (count >= SLAB_MAX_POOLS) {
+            return -1;
+        }
+        targetIdx = static_cast<int>(count);
+        std::unique_lock<Spinlock> poolGuard(pools_[targetIdx].poolLock);
+        pools_[targetIdx].Reset(alignedSize);
+        poolCount_.store(count + 1, std::memory_order_release);
+        globalGuard.unlock();
+        outPoolGuard = std::move(poolGuard);
+        return targetIdx;
+    }
+
+    std::unique_lock<Spinlock> poolGuard(pools_[targetIdx].poolLock);
+    if (pools_[targetIdx].slotSize.load(std::memory_order_relaxed) != 0) {
+        return -1;
+    }
+    pools_[targetIdx].Reset(alignedSize);
+    globalGuard.unlock();
+    outPoolGuard = std::move(poolGuard);
+    return targetIdx;
+}
+
+void MmcSlabAllocator::DeactivatePoolIfEmpty(int classIdx)
+{
+    if (classIdx < 0 || static_cast<size_t>(classIdx) >= SLAB_MAX_POOLS) {
+        return;
+    }
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
+    std::lock_guard<Spinlock> poolGuard(pools_[classIdx].poolLock);
+    if (pools_[classIdx].ownedFrames == 0) {
+        pools_[classIdx].slotSize.store(0, std::memory_order_release);
+    }
 }
 
 void MmcSlabAllocator::SlabPool::AddFrameFront(std::vector<SlabFrame> &frames, size_t frameId)
@@ -374,19 +403,23 @@ MmcMemBlobPtr MmcSlabAllocator::CommitAllocationLocked(int classIdx, size_t fram
 
 bool MmcSlabAllocator::GetFrame(int classIdx, size_t &outFrameId)
 {
-    uint64_t slotSize = pools_[classIdx].slotSize.load(std::memory_order_relaxed);
+    // Wywołujący trzyma pools_[classIdx].poolLock (poziom 2). Tu bierzemy tylko frameMgrLock_ (poziom 3).
+    const uint64_t slotSize = pools_[classIdx].slotSize.load(std::memory_order_relaxed);
     size_t fId = 0;
     bool found = false;
 
-    // Pobieramy wolną ramkę w najpierw próbujemy pełnowymiarową ramkę, jeśli nie ma to bierzemy tą małą
-    if (!freeFrameStack_.empty() && frameSize_ >= slotSize) {
-        fId = freeFrameStack_.back();
-        freeFrameStack_.pop_back();
-        found = true;
-    } else if (freeTailFrameId_ != -1 && frames_[static_cast<size_t>(freeTailFrameId_)].size >= slotSize) {
-        fId = static_cast<size_t>(freeTailFrameId_);
-        freeTailFrameId_ = -1;
-        found = true;
+    {
+        std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
+        // Najpierw próbujemy pełnowymiarową ramkę, jeśli nie ma to bierzemy ogonową.
+        if (!freeFrameStack_.empty() && frameSize_ >= slotSize) {
+            fId = freeFrameStack_.back();
+            freeFrameStack_.pop_back();
+            found = true;
+        } else if (freeTailFrameId_ != -1 && frames_[static_cast<size_t>(freeTailFrameId_)].size >= slotSize) {
+            fId = static_cast<size_t>(freeTailFrameId_);
+            freeTailFrameId_ = -1;
+            found = true;
+        }
     }
 
     if (!found) {
@@ -401,8 +434,6 @@ bool MmcSlabAllocator::GetFrame(int classIdx, size_t &outFrameId)
         tailWasteSize_.fetch_add(tailWaste, std::memory_order_relaxed);
     }
 
-    // Ramka jest zarezerwowana dla tej puli, ale nie trafia jeszcze na listę dostępnych.
-    // Przygotowanie buforów wykonamy bez blokady globalnej, pod blokadą właściciela.
     pools_[classIdx].ownedFrames++;
     __atomic_store_n(&frame.poolIndex, classIdx, __ATOMIC_RELEASE);
     outFrameId = fId;
@@ -411,15 +442,13 @@ bool MmcSlabAllocator::GetFrame(int classIdx, size_t &outFrameId)
 
 void MmcSlabAllocator::ReturnEmptyFrameToManagerLocked(size_t frameId)
 {
+    // Wywołujący trzyma poolLock właściciela ramki (poziom 2). Tu bierzemy tylko frameMgrLock_ (poziom 3).
     SlabFrame &frame = frames_[frameId];
     const int ownerPool = frame.poolIndex;
     if (ownerPool >= 0 && static_cast<size_t>(ownerPool) < SLAB_MAX_POOLS) {
         SlabPool &pool = pools_[static_cast<size_t>(ownerPool)];
         if (pool.ownedFrames > 0) {
             pool.ownedFrames--;
-            if (pool.ownedFrames == 0) {
-                pool.lastEmptySeq = ++emptyClassSeq_;
-            }
         }
     }
     if (frame.poolIndex >= 0 && frame.slotSize > 0) {
@@ -442,6 +471,7 @@ void MmcSlabAllocator::ReturnEmptyFrameToManagerLocked(size_t frameId)
     frame.slotAllocated.clear();
 
     // Zwrot ramki do FrameManagera
+    std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
     if (frame.size == frameSize_) {
         freeFrameStack_.push_back(frameId);
     } else {
@@ -471,9 +501,8 @@ void MmcSlabAllocator::ProbeAllocation(uint64_t alignedSize, bool &outCanAlloc, 
             return;
         }
     }
-    // Nie trzymamy blokady puli podczas oczekiwania na globalną. W wolnej ścieżce
-    // powtarzamy wyszukiwanie i kontrolę puli, bo inny wątek mógł już dostarczyć ramkę.
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
+    // Wolna ścieżka z zachowaniem kolejności globalPoolLock_ -> poolLock -> frameMgrLock_.
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
     if (!started_) {
         return;
     }
@@ -488,7 +517,7 @@ void MmcSlabAllocator::ProbeAllocation(uint64_t alignedSize, bool &outCanAlloc, 
         const size_t count = poolCount_.load(std::memory_order_relaxed);
         bool hasEmptyClass = false;
         for (size_t i = 0; i < count; ++i) {
-            if (pools_[i].ownedFrames == 0) {
+            if (pools_[i].slotSize.load(std::memory_order_relaxed) == 0) {
                 hasEmptyClass = true;
                 break;
             }
@@ -498,6 +527,7 @@ void MmcSlabAllocator::ProbeAllocation(uint64_t alignedSize, bool &outCanAlloc, 
             return;
         }
     }
+    std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
     const bool hasFreeFrame = HasFreeFrameFor(alignedSize);
     outCanAlloc = hasFreeFrame;
     outFragmented = !hasFreeFrame;
@@ -535,13 +565,14 @@ MmcMemBlobPtr MmcSlabAllocator::Alloc(uint64_t blobSize)
                                         << ", capacity=" << capacity_ << ")");
         return nullptr;
     }
-    int classIdx = GetOrCreateClassIndex(alignedSize);
+    std::unique_lock<Spinlock> poolGuard;
+    const int classIdx = AcquirePool(alignedSize, poolGuard);
     if (classIdx < 0) {
         MMC_LOG_WARN("Allocator rank: " << rank_ << " cannot acquire slab class for alignedSize: " << alignedSize
                                         << " (no free frame or class limit reached)");
         return nullptr;
     }
-    MmcMemBlobPtr blob = AllocateFromPool(classIdx, alignedSize, blobSize);
+    MmcMemBlobPtr blob = AllocateFromPool(classIdx, poolGuard, blobSize);
     if (blob == nullptr) {
         return nullptr;
     }
@@ -563,69 +594,48 @@ MmcMemBlobPtr MmcSlabAllocator::Alloc(uint64_t blobSize)
     return blob;
 }
 
-MmcMemBlobPtr MmcSlabAllocator::AllocateFromPool(int &classIdx, uint64_t alignedSize, uint64_t requestedSize)
+MmcMemBlobPtr MmcSlabAllocator::AllocateFromPool(int classIdx, std::unique_lock<Spinlock> &poolGuard,
+                                                 uint64_t requestedSize)
 {
-    if (classIdx >= 0 && static_cast<size_t>(classIdx) < poolCount_.load(std::memory_order_acquire)) {
-        SlabPool &fastPool = pools_[classIdx];
-        std::lock_guard<Spinlock> poolGuard(fastPool.poolLock);
-        if (!started_) {
-            return nullptr;
-        }
-        if (fastPool.slotSize.load(std::memory_order_relaxed) == alignedSize) {
-            const int32_t frameId = fastPool.GetFrame(frames_);
-            if (frameId >= 0) {
-                return CommitAllocationLocked(classIdx, static_cast<size_t>(frameId), requestedSize);
-            }
-        }
-    }
-
-    std::unique_lock<Spinlock> managerGuard(spinlock_);
-    if (!started_) {
-        return nullptr;
-    }
-    if (classIdx < 0 || static_cast<size_t>(classIdx) >= poolCount_.load(std::memory_order_relaxed) ||
-        pools_[classIdx].slotSize.load(std::memory_order_relaxed) != alignedSize) {
-        const int resolvedIdx = GetOrCreateClassIndexLocked(alignedSize);
-        if (resolvedIdx < 0) {
-            return nullptr;
-        }
-        classIdx = resolvedIdx;
-    }
+    // Wywołujący trzyma już poolGuard (pools_[classIdx].poolLock) ze zweryfikowanym slotSize i started_.
     SlabPool &pool = pools_[classIdx];
-    std::unique_lock<Spinlock> poolGuard(pool.poolLock);
     const int32_t activeId = pool.GetFrame(frames_);
     if (activeId >= 0) {
-        managerGuard.unlock();
         return CommitAllocationLocked(classIdx, static_cast<size_t>(activeId), requestedSize);
     }
+
     size_t frameId = 0;
     if (!GetFrame(classIdx, frameId)) {
+        const bool shouldDeactivate = (pool.ownedFrames == 0);
+        poolGuard.unlock();
+        if (shouldDeactivate) {
+            DeactivatePoolIfEmpty(classIdx);
+        }
         return nullptr;
     }
-    managerGuard.unlock();
 
-    // Przygotowanie pamięci i deskryptora nie blokuje innych pul. Zarezerwowana ramka
-    // nie znajduje się jeszcze na liście puli, więc inne alokacje nie mogą jej wybrać.
-    // Po błędzie oddajemy ją z zachowaniem kolejności: zarządca, następnie pula.
-    auto returnUnusedFrame = [&]() {
-        poolGuard.unlock();
-        managerGuard.lock();
-        poolGuard.lock();
+    auto rollbackUnusedFrame = [&]() {
         ReturnEmptyFrameToManagerLocked(frameId);
+        const bool shouldDeactivate = (pool.ownedFrames == 0);
+        poolGuard.unlock();
+        if (shouldDeactivate) {
+            DeactivatePoolIfEmpty(classIdx);
+        }
     };
+
     MmcMemBlobPtr blob;
     try {
         frames_[frameId].PrepareSlots();
         blob = CommitAllocationLocked(classIdx, frameId, requestedSize);
     } catch (const std::bad_alloc &) {
-        returnUnusedFrame();
+        rollbackUnusedFrame();
         return nullptr;
     } catch (...) {
-        returnUnusedFrame();
+        rollbackUnusedFrame();
         throw;
     }
     if (blob == nullptr) {
-        returnUnusedFrame();
+        rollbackUnusedFrame();
         return nullptr;
     }
     if (!frames_[frameId].IsFull()) {
@@ -661,9 +671,8 @@ bool MmcSlabAllocator::SlabPool::ReleaseBlock(std::vector<SlabFrame> &frames,
 void MmcSlabAllocator::ReleaseSlotLocked(int classIdx, size_t frameId, size_t slotIndex,
                                         uint64_t requestedSize)
 {
-    // Pula zmienia wyłącznie własne listy i zajętość slotu. Zarządca odbiera pustą ramkę
-    // i aktualizuje globalne rozliczenie w jednym miejscu dla obu ścieżek zwalniania.
-    // Dla ostatniego slotu wywołujący musi trzymać także blokadę globalną.
+    // Wywołujący trzyma pools_[classIdx].poolLock (poziom 2).
+    // Przy opróżnieniu ramki ReturnEmptyFrameToManagerLocked bierze frameMgrLock_ (poziom 3).
     const uint64_t releasedSize = frames_[frameId].slotSize;
     if (pools_[classIdx].ReleaseBlock(frames_, frameId, slotIndex)) {
         ReturnEmptyFrameToManagerLocked(frameId);
@@ -697,32 +706,27 @@ Result MmcSlabAllocator::Release(const MmcMemBlobPtr &blob)
     SlabFrame &frame = frames_[frameId];
     size_t slotIndex = 0;
 
-    // Jeśli ramka zachowa inne bloki, zwrot slotu wymaga tylko blokady puli.
-    // Właściciela sprawdzamy ponownie po jej zdobyciu: sama wcześniejsza obserwacja
-    // poolIndex nie daje prawa do odczytania pozostałych pól ramki.
-    const int fastPoolIdx = __atomic_load_n(&frame.poolIndex, __ATOMIC_ACQUIRE);
-    if (fastPoolIdx >= 0 && static_cast<size_t>(fastPoolIdx) < poolCount_.load(std::memory_order_acquire)) {
-        std::lock_guard<Spinlock> poolGuard(pools_[fastPoolIdx].poolLock);
-        if (__atomic_load_n(&frame.poolIndex, __ATOMIC_ACQUIRE) == fastPoolIdx && frame.allocatedCount > 1 &&
-            frame.FindAllocatedSlot(offset, blob->Size(), allocSize, slotIndex)) {
-            ReleaseSlotLocked(fastPoolIdx, frameId, slotIndex, blob->Size());
-            return MMC_OK;
-        }
+    // Zwrot slotu i ewentualny zwrot pustej ramki do FrameManagera wymaga wyłącznie poolLock -> frameMgrLock_.
+    // Właściciela ramki sprawdzamy ponownie po zdobyciu poolLock.
+    const int poolIdx = __atomic_load_n(&frame.poolIndex, __ATOMIC_ACQUIRE);
+    if (poolIdx < 0 || static_cast<size_t>(poolIdx) >= poolCount_.load(std::memory_order_acquire)) {
+        return MMC_ERROR;
     }
 
-    // Zwrot ostatniego slotu może oddać ramkę zarządcy. Poprzednia blokada puli
-    // została już zwolniona; teraz zachowujemy kolejność globalna -> pula.
-    // Ponawiamy walidację, bo pomiędzy sekcjami stan ramki mógł się zmienić.
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
-    const int poolIdx = frame.poolIndex;
-    if (poolIdx < 0 || static_cast<size_t>(poolIdx) >= poolCount_.load(std::memory_order_relaxed)) {
-        return MMC_ERROR;
+    bool shouldDeactivate = false;
+    {
+        std::unique_lock<Spinlock> poolGuard(pools_[poolIdx].poolLock);
+        if (__atomic_load_n(&frame.poolIndex, __ATOMIC_ACQUIRE) != poolIdx ||
+            !frame.FindAllocatedSlot(offset, blob->Size(), allocSize, slotIndex)) {
+            return MMC_ERROR;
+        }
+        ReleaseSlotLocked(poolIdx, frameId, slotIndex, blob->Size());
+        shouldDeactivate = (pools_[poolIdx].ownedFrames == 0);
     }
-    std::lock_guard<Spinlock> poolGuard(pools_[poolIdx].poolLock);
-    if (!frame.FindAllocatedSlot(offset, blob->Size(), allocSize, slotIndex)) {
-        return MMC_ERROR;
+
+    if (shouldDeactivate) {
+        DeactivatePoolIfEmpty(poolIdx);
     }
-    ReleaseSlotLocked(poolIdx, frameId, slotIndex, blob->Size());
     return MMC_OK;
 }
 
@@ -730,16 +734,17 @@ uint64_t MmcSlabAllocator::GetMaxContiguousFreeSize()
 {
     uint64_t maxFreeSize = 0;
 
-    // Stała tablica strażników nie wymaga alokacji pamięci. Zarządca jest
-    // blokowany przed pulami, a destruktory zwalniają blokady również po wyjątku.
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
-    if (!freeFrameStack_.empty()) {
-        return frameSize_;
-    }
+    // Stała tablica strażników nie wymaga alokacji pamięci. Zachowujemy kolejność
+    // globalPoolLock_ -> poolLock -> frameMgrLock_.
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
     std::array<std::unique_lock<Spinlock>, SLAB_MAX_POOLS> poolGuards;
     size_t count = poolCount_.load(std::memory_order_relaxed);
     for (size_t i = 0; i < count; ++i) {
         poolGuards[i] = std::unique_lock<Spinlock>(pools_[i].poolLock);
+    }
+    std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
+    if (!freeFrameStack_.empty()) {
+        return frameSize_;
     }
 
     // Zwracamy wyłącznie faktycznie używalne wolne ramki oraz wolne sloty.
@@ -752,7 +757,6 @@ uint64_t MmcSlabAllocator::GetMaxContiguousFreeSize()
             maxFreeSize = std::max(maxFreeSize, frame.slotSize);
         }
     }
-
 
     return maxFreeSize;
 }
@@ -821,8 +825,17 @@ Result MmcSlabAllocator::ValidateAndAddSlabAllocation(uint64_t offset, uint64_t 
 
     int classIdx = FindExactClass(slotSize);
     size_t count = poolCount_.load(std::memory_order_relaxed);
-    if (classIdx < 0 && count >= SLAB_MAX_POOLS) {
-        return MMC_ERROR;
+    int reusableIdx = -1;
+    if (classIdx < 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (pools_[i].slotSize.load(std::memory_order_relaxed) == 0) {
+                reusableIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (reusableIdx < 0 && count >= SLAB_MAX_POOLS) {
+            return MMC_ERROR;
+        }
     }
 
     auto freeIt = freeFrameStack_.end();
@@ -847,9 +860,14 @@ Result MmcSlabAllocator::ValidateAndAddSlabAllocation(uint64_t offset, uint64_t 
 
     // 3. Wszystkie kontrole i rezerwacje pamięci przeszły - bezpiecznie modyfikujemy stan puli i ramki
     if (classIdx < 0) {
-        classIdx = static_cast<int>(count);
-        pools_[classIdx].Reset(slotSize, ++emptyClassSeq_);
-        poolCount_.store(count + 1, std::memory_order_release);
+        if (reusableIdx >= 0) {
+            classIdx = reusableIdx;
+            pools_[classIdx].Reset(slotSize);
+        } else {
+            classIdx = static_cast<int>(count);
+            pools_[classIdx].Reset(slotSize);
+            poolCount_.store(count + 1, std::memory_order_release);
+        }
     }
 
     if (frame.poolIndex < 0) {
@@ -899,7 +917,7 @@ Result MmcSlabAllocator::ValidateAndAddSlabAllocation(uint64_t offset, uint64_t 
 
 Result MmcSlabAllocator::BuildFromBlobs(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList)
 {
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
     if (started_) {
         return MMC_ERROR;
     }
@@ -938,6 +956,9 @@ Result MmcSlabAllocator::BuildFromBlobs(std::vector<std::pair<std::string, MmcMe
                     const size_t rbSlotIdx = (rbOffset - rbFrame.offset) / rbFrame.slotSize;
                     std::lock_guard<Spinlock> poolGuard(pools_[rbPoolIdx].poolLock);
                     ReleaseSlotLocked(rbPoolIdx, rbFrameId, rbSlotIdx, rollbackIt->second.size_);
+                    if (pools_[rbPoolIdx].ownedFrames == 0) {
+                        pools_[rbPoolIdx].slotSize.store(0, std::memory_order_release);
+                    }
                 }
             }
             return MMC_MALLOC_FAILED;
@@ -963,14 +984,15 @@ SlabFreeSummary MmcSlabAllocator::GetSlabFreeStats()
     SlabFreeSummary summary;
     summary.frameSize = frameSize_;
 
-    // Stała tablica strażników nie wymaga alokacji pamięci. Zarządca jest
-    // blokowany przed pulami, a destruktory zwalniają blokady również po wyjątku.
-    std::lock_guard<Spinlock> managerGuard(spinlock_);
+    // Stała tablica strażników nie wymaga alokacji pamięci. Zachowujemy kolejność
+    // globalPoolLock_ -> poolLock -> frameMgrLock_.
+    std::lock_guard<Spinlock> globalGuard(globalPoolLock_);
     std::array<std::unique_lock<Spinlock>, SLAB_MAX_POOLS> poolGuards;
     size_t count = poolCount_.load(std::memory_order_relaxed);
     for (size_t i = 0; i < count; ++i) {
         poolGuards[i] = std::unique_lock<Spinlock>(pools_[i].poolLock);
     }
+    std::lock_guard<Spinlock> frameGuard(frameMgrLock_);
 
     summary.freeFullFrames = freeFrameStack_.size();
     summary.freeFullFrameBytes = freeFrameStack_.size() * frameSize_;
@@ -978,14 +1000,26 @@ SlabFreeSummary MmcSlabAllocator::GetSlabFreeStats()
         summary.freeTailFrameBytes = frames_[static_cast<size_t>(freeTailFrameId_)].size;
     }
 
-    summary.pools.resize(count);
+    std::array<int, SLAB_MAX_POOLS> poolToSummaryIdx;
+    poolToSummaryIdx.fill(-1);
+    summary.pools.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        summary.pools[i].slotSize = pools_[i].slotSize.load(std::memory_order_relaxed);
+        const uint64_t s = pools_[i].slotSize.load(std::memory_order_relaxed);
+        if (s > 0) {
+            poolToSummaryIdx[i] = static_cast<int>(summary.pools.size());
+            SlabPoolFreeStats ps;
+            ps.slotSize = s;
+            summary.pools.push_back(ps);
+        }
     }
 
     for (const auto &frame : frames_) {
         if (frame.poolIndex >= 0 && static_cast<size_t>(frame.poolIndex) < count) {
-            auto &ps = summary.pools[static_cast<size_t>(frame.poolIndex)];
+            const int summaryIdx = poolToSummaryIdx[static_cast<size_t>(frame.poolIndex)];
+            if (summaryIdx < 0) {
+                continue;
+            }
+            auto &ps = summary.pools[static_cast<size_t>(summaryIdx)];
             size_t freeInFrame = frame.numSlots - frame.allocatedCount;
             ps.activeFrames++;
             ps.allocatedSlots += frame.allocatedCount;
@@ -998,7 +1032,6 @@ SlabFreeSummary MmcSlabAllocator::GetSlabFreeStats()
     // Sortujemy klasy rosnąco po rozmiarze slotu dla czytelnego wypisywania
     std::sort(summary.pools.begin(), summary.pools.end(),
               [](const SlabPoolFreeStats &a, const SlabPoolFreeStats &b) { return a.slotSize < b.slotSize; });
-
 
     return summary;
 }
