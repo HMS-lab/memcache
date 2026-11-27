@@ -387,6 +387,24 @@ public:
         return MMC_OK;
     }
 
+    Result BatchPromote(const std::vector<Key> &keys) override
+    {
+        if (keys.empty()) {
+            return MMC_OK;
+        }
+        // 一次持锁处理整批，把逐 key Promote 的 O(N) 次锁申请/释放降为 O(1)；锁序与 Promote 一致（先 metaLock_ 再 lruLock_）。
+        MmcReadGuard metaGuard(metaLock_);
+        MmcWriteGuard lruGuard(lruLock_);
+        for (const Key &key : keys) {
+            auto iter = metaMap_.find(key);
+            if (iter == metaMap_.end()) {
+                continue;
+            }
+            UpdateLRULocked(key, iter->second);
+        }
+        return MMC_OK;
+    }
+
     Result Demote(const Key &key) override
     {
         return DemoteInternal(key, nullptr);
@@ -724,6 +742,12 @@ private:
     void UpdateLRU(const Key &key, ValueLruItem &lruItem)
     {
         MmcWriteGuard lockGuard(lruLock_);
+        UpdateLRULocked(key, lruItem);
+    }
+
+    // 批量提升的锁内实现：调用方需已持有 metaLock_ 读锁 + lruLock_ 写锁，逻辑与 UpdateLRU 完全一致
+    void UpdateLRULocked(const Key &key, ValueLruItem &lruItem)
+    {
         if (lruItem.mediaType_ == MEDIA_NONE) {
             MMC_LOG_DEBUG("Skipped promotion for key=" << key << ", mediaType is NONE (key in transition)");
             return;

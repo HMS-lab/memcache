@@ -242,6 +242,27 @@ public:
         return ShardOf(key).Promote(key);
     }
 
+    Result BatchPromote(const std::vector<Key> &keys) override
+    {
+        if (keys.empty()) {
+            return MMC_OK;
+        }
+        if (shards_.size() == 1) {
+            return shards_[0]->BatchPromote(keys);
+        }
+        // 按 shard 分桶，各 shard 内部一次持锁批量提升
+        std::vector<std::vector<Key>> shardKeys(shards_.size());
+        for (const Key &key : keys) {
+            shardKeys[ShardIndex(key)].push_back(key);
+        }
+        for (size_t shard = 0; shard < shards_.size(); ++shard) {
+            if (!shardKeys[shard].empty()) {
+                shards_[shard]->BatchPromote(shardKeys[shard]);
+            }
+        }
+        return MMC_OK;
+    }
+
     Result Demote(const Key &key) override
     {
         return ShardOf(key).Demote(key);

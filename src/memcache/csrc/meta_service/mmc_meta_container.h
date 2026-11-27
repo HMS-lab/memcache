@@ -56,6 +56,9 @@ public:
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
     virtual std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
     virtual Result Promote(const Key &key) = 0;
+    // 批量提升冷热：一次持锁处理一批 key，替代逐 key Promote 的 O(N) 次锁申请/释放。
+    // exist/查询等批量场景（如 batch_is_exist）先收集命中 key，再统一调用本接口。
+    virtual Result BatchPromote(const std::vector<Key> &keys) = 0;
     virtual Result Demote(const Key &key) = 0;
     // 身份校验版本：调用方持有 Get 得到的 Value 时使用。仅当容器内 key 仍映射到 expected 时才更新 LRU，
     // 避免 Get 之后 key 被并发删除并同名重建时，把旧对象的懒删除/停泊状态误加到新对象上（ABA）

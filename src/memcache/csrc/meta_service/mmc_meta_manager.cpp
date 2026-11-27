@@ -1016,11 +1016,8 @@ Result MmcMetaManager::ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &me
         return ret;
     }
 
-    ret = metaContainer_->Promote(key);
-    if (ret != MMC_OK) {
-        MMC_LOG_ERROR("ExistKey key: " << key << " Promote failed. ErrCode: " << ret);
-        return ret;
-    }
+    // 不在此处逐 key Promote：exist 冷热调整统一由调用方处理（单 key 走 ExistKey 的 Promote、
+    // 批量走 BatchExist 的 BatchPromote），避免批量查询逐 key 拿写锁。此处仅保留只读 Get + ClassifyBlobs。
 
     // 在持有锁的单次遍历内完成分类并返回上层/低层可读 blob，
     // 调用方据此判断预取资格，无需再次加锁或再次读 blobs。
@@ -1045,6 +1042,9 @@ Result MmcMetaManager::ExistKey(const std::string &key)
         return ret;
     }
 
+    // 单 key 查询保留冷热调整：exist 命中大概率紧接着 get，提前 Promote 有助于降低 get 前被淘汰的概率
+    metaContainer_->Promote(key);
+
     // 预取：如果 key 仅存在于低层介质，无上层 READABLE blob 则触发预取
     if (extConfig_.prefetchEnabled && upperBlob == nullptr && lowerBlob != nullptr) {
         MMC_LOG_DEBUG("ExistKey triggering prefetch for key " << key);
@@ -1061,15 +1061,24 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
 {
     results.assign(keys.size(), MMC_UNMATCHED_KEY);
     std::vector<std::string> prefetchCandidates;
+    std::vector<std::string> existKeys;
     for (size_t i = 0; i < keys.size(); ++i) {
         MmcMemObjMetaPtr memObj;
         MmcMemBlobPtr upperBlob;
         MmcMemBlobPtr lowerBlob;
         Result ret = ExistKeyCore(keys[i], memObj, upperBlob, lowerBlob);
         results[i] = ret;
-        if (ret == MMC_OK && extConfig_.prefetchEnabled && upperBlob == nullptr && lowerBlob != nullptr) {
-            prefetchCandidates.push_back(keys[i]);
+        if (ret == MMC_OK) {
+            existKeys.push_back(keys[i]);
+            if (extConfig_.prefetchEnabled && upperBlob == nullptr && lowerBlob != nullptr) {
+                prefetchCandidates.push_back(keys[i]);
+            }
         }
+    }
+
+    // 批量提升冷热：一次持锁处理所有命中 key，替代逐 key Promote 的 O(N) 次锁申请/释放
+    if (!existKeys.empty()) {
+        metaContainer_->BatchPromote(existKeys);
     }
 
     // 聚合预取：命中的低层介质 key 由同一后台任务按 rank 批量回温。
