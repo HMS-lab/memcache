@@ -2354,7 +2354,7 @@ Result MmcMetaManager::GetRandomStorageRank(uint32_t preferredRank, uint32_t &st
 }
 
 Result MmcMetaManager::BatchStorageStatRpc(const std::vector<std::string> &keys, std::vector<Result> &results,
-                                           std::vector<uint64_t> &sizes, uint32_t requestRank)
+                                           std::vector<uint64_t> &sizes, uint32_t requestRank, uint32_t *storageRank)
 {
     results.assign(keys.size(), MMC_UNMATCHED_KEY);
     sizes.assign(keys.size(), 0);
@@ -2371,6 +2371,9 @@ Result MmcMetaManager::BatchStorageStatRpc(const std::vector<std::string> &keys,
         MMC_LOG_WARN("No storage-enabled rank available for batch stat, request rank=" << requestRank << ", key count="
                                                                                        << keys.size());
         return ret;
+    }
+    if (storageRank != nullptr) {
+        *storageRank = statRank;
     }
 
     BatchStorageStatRequest request(keys);
@@ -2540,6 +2543,8 @@ Result MmcMetaManager::Query(const std::string &key, uint64_t operateId, uint32_
     (void)operateId;
     MmcMemObjMetaPtr objMeta;
     if (metaContainer_->Get(key, objMeta) != MMC_OK || objMeta == nullptr) {
+        // Separated mode keeps SSD-only keys out of the container; the caller (MetaMgrProxy) owns the
+        // single storage lookup so that a batch query still costs one RPC instead of one per key.
         MMC_LOG_DEBUG("Cannot find MmcMemObjMeta with key : " << key);
         return MMC_UNMATCHED_KEY;
     }

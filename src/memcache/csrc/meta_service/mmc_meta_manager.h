@@ -715,9 +715,10 @@ public:
      * @param results          [out] 每个 key 的查询结果
      * @param sizes            [out] 每个 key 的存储 value size
      * @param requestRank      [in] 请求来源 rank，用于优先选择存储节点
+     * @param storageRank      [out] 实际执行查询的存储节点，可为空
      */
     Result BatchStorageStatRpc(const std::vector<std::string> &keys, std::vector<Result> &results,
-                               std::vector<uint64_t> &sizes, uint32_t requestRank);
+                               std::vector<uint64_t> &sizes, uint32_t requestRank, uint32_t *storageRank = nullptr);
 
     /**
      * @brief 同步查询存储，按预取策略异步回温命中的 key

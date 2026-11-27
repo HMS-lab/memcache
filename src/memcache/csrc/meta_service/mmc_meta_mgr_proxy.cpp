@@ -36,6 +36,19 @@ std::string BuildSegmentId(uint32_t rank, const std::string &medium)
 namespace ock {
 namespace mmc {
 
+// Fill a query-info entry for a value that only exists in the storage tier: it has no DRAM
+// address (gva = 0) and is marked MEDIA_SSD/READABLE, served by the rank that answered the stat.
+// Used by both the single-key Query and BatchQuery storage fallbacks.
+static void FillStorageQueryInfo(MemObjQueryInfo &queryInfo, uint32_t storageRank, uint64_t storageSize)
+{
+    queryInfo.blobs_.clear();
+    queryInfo.blobs_.emplace_back(storageRank, 0, storageSize, MEDIA_SSD, READABLE);
+    queryInfo.numBlobs_ = static_cast<uint8_t>(queryInfo.blobs_.size());
+    queryInfo.size_ = storageSize;
+    queryInfo.prot_ = 0;
+    queryInfo.valid_ = true;
+}
+
 static bool HasUnapprovedSsdBlob(const MmcMemMetaDesc &objMeta, const std::string &key, const char *caller,
                                  const MmcMetaManager *metaMgr = nullptr, bool targetIsHbm = false,
                                  uint8_t readerSlot = 0)
@@ -497,6 +510,27 @@ Result MmcMetaMgrProxy::Query(const QueryRequest &req, QueryResponse &resp)
     }
     // 预取结果不影响查询，最终以 Query 返回的 Blob/GVA 和结果为准。
     Result metaRet = metaMangerPtr_->Query(req.key_, req.operateId_, req.flag_, resp.queryInfo_);
+    // Separated mode keeps SSD-only keys out of the meta container: on a miss, ask storage exactly once
+    // (layer-wise queries rely on prefetch and must not get a storage-only descriptor).
+    if (metaRet == MMC_UNMATCHED_KEY && metaMangerPtr_->IsSsdMetadataSeparated() &&
+        (req.flag_ & GET_KEY_INFO_FOR_LAYER_WISE) == 0) {
+        std::vector<Result> storageResults;
+        std::vector<uint64_t> storageSizes;
+        uint32_t storageRank = UINT32_MAX;
+        Result storageRet = metaMangerPtr_->BatchStorageStatRpc(
+            {req.key_}, storageResults, storageSizes, static_cast<uint32_t>(GetRankIdByOperateId(req.operateId_)),
+            &storageRank);
+        if (storageRet != MMC_OK) {
+            MMC_LOG_WARN("Query storage stat failed, key=" << req.key_ << ", ret=" << storageRet);
+            metaRet = storageRet;
+        } else if (!storageResults.empty() && storageResults[0] == MMC_OK) {
+            const uint64_t storageSize = storageSizes.empty() ? 0 : storageSizes[0];
+            FillStorageQueryInfo(resp.queryInfo_, storageRank, storageSize);
+            metaRet = MMC_OK;
+        } else if (!storageResults.empty() && storageResults[0] != MMC_UNMATCHED_KEY) {
+            metaRet = storageResults[0];
+        }
+    }
     if (metaRet == MMC_OK && resp.queryInfo_.valid_) {
         metricManager.IncrementQueryHitKeysCounter();
     }
@@ -515,15 +549,60 @@ Result MmcMetaMgrProxy::BatchQuery(const BatchQueryRequest &req, BatchQueryRespo
             MMC_LOG_WARN("BatchQuery prefetch failed, ret=" << prefetchRet);
         }
     }
+    resp.batchQueryInfos_.clear();
     resp.batchQueryInfos_.reserve(req.keys_.size());
+    std::vector<MemObjQueryInfo> queryInfos(req.keys_.size());
+    std::vector<size_t> missingIndexes;
+    missingIndexes.reserve(req.keys_.size());
+    const bool separated = metaMangerPtr_->IsSsdMetadataSeparated();
+    const bool layerWise = (req.flag_ & GET_KEY_INFO_FOR_LAYER_WISE) != 0;
     for (size_t index = 0; index < req.keys_.size(); ++index) {
-        MemObjQueryInfo queryInfo;
         metricManager.IncrementRequestCounter(RestMetricType::QUERY, UINT32_MAX);
-        results[index] = metaMangerPtr_->Query(req.keys_[index], req.operateId_, req.flag_, queryInfo);
-        if (results[index] == MMC_OK && queryInfo.valid_) {
+        results[index] = metaMangerPtr_->Query(req.keys_[index], req.operateId_, req.flag_, queryInfos[index]);
+        if (results[index] == MMC_UNMATCHED_KEY && separated && !layerWise) {
+            missingIndexes.push_back(index);
+        }
+    }
+
+    if (!missingIndexes.empty()) {
+        std::vector<std::string> missingKeys;
+        missingKeys.reserve(missingIndexes.size());
+        for (size_t index : missingIndexes) {
+            missingKeys.push_back(req.keys_[index]);
+        }
+        std::vector<Result> storageResults;
+        std::vector<uint64_t> storageSizes;
+        uint32_t storageRank = UINT32_MAX;
+        Result storageRet = metaMangerPtr_->BatchStorageStatRpc(
+            missingKeys, storageResults, storageSizes, static_cast<uint32_t>(GetRankIdByOperateId(req.operateId_)),
+            &storageRank);
+        if (storageRet != MMC_OK) {
+            MMC_LOG_WARN("BatchQuery storage stat failed, key count=" << missingKeys.size() << ", ret=" << storageRet);
+            for (size_t index : missingIndexes) {
+                results[index] = storageRet;
+            }
+        } else {
+            for (size_t i = 0; i < missingIndexes.size(); ++i) {
+                const size_t index = missingIndexes[i];
+                if (i >= storageResults.size() || i >= storageSizes.size()) {
+                    results[index] = MMC_ERROR;
+                    continue;
+                }
+                if (storageResults[i] != MMC_OK) {
+                    results[index] = storageResults[i];
+                    continue;
+                }
+                FillStorageQueryInfo(queryInfos[index], storageRank, storageSizes[i]);
+                results[index] = MMC_OK;
+            }
+        }
+    }
+
+    for (size_t index = 0; index < req.keys_.size(); ++index) {
+        if (results[index] == MMC_OK && queryInfos[index].valid_) {
             metricManager.IncrementQueryHitKeysCounter();
         }
-        resp.batchQueryInfos_.push_back(queryInfo);
+        resp.batchQueryInfos_.push_back(std::move(queryInfos[index]));
         IncrementResultCounter(metricManager, RestMetricType::QUERY, results[index], UINT32_MAX);
     }
     IncrementBatchResultCounter(metricManager, RestMetricType::BATCH_QUERY, results, UINT32_MAX);
