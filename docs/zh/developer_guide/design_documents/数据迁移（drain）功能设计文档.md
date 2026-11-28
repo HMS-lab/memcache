@@ -76,12 +76,12 @@ POST /api/v1/drain_jobs/cancel → MmcRestApiFacade::CancelDrainJob → 设置�
 
 | 路径 | 实现 |
 | --- | --- |
-| 水位/LRU 淘汰 | 普通 READABLE 副本选择先检查是否存在非 draining rank。如果所有候选都在 draining rank 上，则跳过该 key |
+| 水位/LRU 淘汰 | 按 LRU 顺序淘汰，包括全部可读副本都位于 draining rank 的 key。有活跃租约时跳过该 key |
 | 碎片强制淘汰 | 从碎片 rank 列表剔除 draining rank |
 | 定时碎片整理 | 跳过 draining rank |
 | LocalService 元数据备份 | manager 对源 rank 调用 `DrainRank`，清理待发备份队列并等待在途任务。该备份用于 LocalService 重连后重建元数据 |
 
-客户端删除和并发状态变化仍可能令源副本在执行时消失，Drain 将这种情况记为 `skipped`。水位淘汰可在同一 key 的非 draining 副本命中后按介质处理副本，混合 rank 的副本仍可能受到影响。SSD 用作 DRAM 的扩展缓存层。
+快照中的源副本若被水位淘汰或被客户端删除，Drain 在迁移时发现源副本已消失，会将该 Blob 记为 `skipped`。SSD 用作 DRAM 的扩展缓存层。
 
 ## 4.3 `MmcMetaManager::Drain` 执行流程
 
@@ -89,8 +89,9 @@ POST /api/v1/drain_jobs/cancel → MmcRestApiFacade::CancelDrainJob → 设置�
 2. 原子领取源 rank 并冻结其分配及元数据备份。已被冻结的源 rank 会跳过，若全部已冻结则以 `done` 结束，统计为零。冻结后检查水位，必要时触发异步淘汰。
 3. 通过 `IterateIf` 收集命中源 rank 的 key。逐 key 加锁读取副本，为每个源 HBM/DRAM Blob 生成一个迁移任务。
 4. 按 HBM、DRAM 分别从已挂载的 rank 选目标，排除源 rank 和正在 draining 的 rank。显式指定目标时再与目标列表取交集。
-5. 向独立线程池提交 worker，循环领取 Blob 任务。每次从候选中随机选目标。`MMC_NOT_ENOUGH_MEMORY`（`-3016`）至多尝试 5 次，只有一个候选时也会重试。其他错误结束当前 Blob 的尝试。
-6. 等待已提交的 worker 退出，汇总 key 级结果。正常遍历结束为 `done`，其中可以有个别 key 失败或 OOM。取消生效时为 `cancelled`，已搬迁的数据保留。
+5. 向独立线程池提交 worker，循环领取 Blob 任务。每个 worker 从候选中随机选目标，发现目标已进入 draining 就从自己的候选中移除并重选。排除已冻结的目标不消耗容量重试次数；该介质的目标全部冻结时，对应任务计为失败。`MMC_NOT_ENOUGH_MEMORY`（`-3016`）每个 Blob 每轮至多尝试 10 次（含首次），只有一个候选时也会重试。其他错误结束当前 Blob 的尝试。
+6. 每轮 worker 退出后，按介质汇总 OOM 的 Blob 字节数，以其 105%（向上取整到字节）作为本轮释放目标。在目标 rank 和当前 draining rank 上按全局 LRU 顺序淘汰冷副本，跳过范围外或有活跃租约的副本。累计释放字节达到目标或候选耗尽后，仅重试 OOM 的 Blob，源副本已被淘汰时计为跳过。该介质释放量为零，或等待其他淘汰超过 1 秒时，再尝试最后一轮迁移。
+7. 汇总 key 级结果。正常遍历结束为 `done`，其中可以有个别 key 失败或 OOM。取消生效时为 `cancelled`，已搬迁的数据保留。
 
 `max_concurrency` 缺省为 8，小于 1 按 1 处理。单个 job 的 worker 数量上限为请求并发度、待迁 Blob 数、线程池大小三者的最小值。所有 job 共享 16 个迁移线程。Meta 正常停止时先停止接收提交并请求取消未结束的任务，再等待协调任务和迁移 worker 退出后销毁线程池。
 
@@ -133,9 +134,9 @@ POST /api/v1/drain_jobs/cancel → MmcRestApiFacade::CancelDrainJob → 设置�
 
 # 7. 可维测
 
-提交日志记录源标签、源和目标 rank 数量及请求并发度。迁移开始后记录快照 key 和 Blob 数，结束时记录迁移结果。目标分配空间不足时，重试和耗尽均记录 WARN。查询统计将耗尽的 key 计入 `oom_keys`。
+提交日志记录源标签、源和目标 rank 数量及请求并发度。迁移开始后记录快照 key 和 Blob 数，结束时记录迁移结果。目标分配空间不足时，单 Blob 重试记录 WARN。每轮 INFO 记录任务 ID、轮次、迁移成功和 OOM 的 Blob 数、OOM 字节数、淘汰 key 数和实际释放的分配字节数。查询统计将耗尽的 key 计入 `oom_keys`。
 
-`total_keys` 和 `total_blobs` 在计划完成后确定，`moved_blobs`、`moved_bytes` 在执行中更新。正常完成或取消后，key 级结果将每个计划 key 计入一类。尚有计划副本因取消而未领取的 key 计入 `cancelled_keys`，已搬完的 Blob 仍计入搬迁量。其余 key 按 OOM、其他失败、跳过、成功的顺序归类。
+`total_keys` 和 `total_blobs` 在计划完成后确定，`moved_blobs`、`moved_bytes` 在执行中更新。正常完成或取消后，key 级结果将每个计划 key 计入一类。若取消使任一副本未执行首次迁移或后续 OOM 重试，该 key 计入 `cancelled_keys`，已搬完的 Blob 仍计入搬迁量。其余 key 按 OOM、其他失败、跳过、成功的顺序归类。
 
 # 8. 性能
 

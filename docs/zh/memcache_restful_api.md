@@ -1281,7 +1281,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs" \
 | `target_node_labels` | Array[String] | 否 | 目标标签列表，每项 UTF-8 编码最多 63 字节，禁止 NUL。缺省、`null` 或空数组时由 Meta 自动选择 |
 | `max_concurrency` | Integer | 否 | 每个任务的迁移并发上限，缺省或 `null` 时为 8，小于 1 按 1，最大可表示值为 `UINT32_MAX`。所有任务共享 16 个迁移线程 |
 
-同一目标标签可匹配多个 rank，多个标签取 rank 并集。部分目标标签匹配不到时使用其余有效目标。迁移按介质排除源和 draining rank。
+同一目标标签可匹配多个 rank，多个标签取 rank 并集。部分目标标签匹配不到时使用其余有效目标。迁移按介质排除源和 draining rank。任务执行中，目标 rank 若开始 draining，worker 会剔除该目标并尝试其余候选。所有候选都被冻结时，对应迁移计入失败。
 
 ### 成功示例
 
@@ -1446,8 +1446,8 @@ curl "http://127.0.0.1:8000/api/v1/drain_jobs/query"
 | `successful_keys` | 计划副本均已迁移的 key 数 | 结束时汇总 |
 | `skipped_keys` | 源副本在迁移时已消失等跳过情况 | 结束时汇总 |
 | `failed_keys` | 非空间不足引起的失败，例如无可用目标或拷贝失败 | 结束时汇总 |
-| `oom_keys` | 目标空间不足，重试耗尽后仍未迁移的 key 数 | 结束时汇总 |
-| `cancelled_keys` | 由于取消而仍有计划副本未领取的 key 数 | 结束时汇总 |
+| `oom_keys` | 目标空间不足，按 LRU 在目标与 draining rank 上释放冷副本并重试后，仍因空间不足未迁移的 key 数 | 结束时汇总 |
+| `cancelled_keys` | 因取消而仍有副本未执行首次迁移或后续 OOM 重试的 key 数 | 结束时汇总 |
 | `drains` | 所有 drain 任务的统计与状态（仅不带 `drain_id` 时返回） | `MmcMetaManager::GetDrainStats` |
 
 `done` 表示迁移流程结束，`failed_keys` 或 `oom_keys` 仍可大于 0。正常结束或取消时，每个计划 key 归入一个结果类别，已转移的副本计入 `moved_blobs` 和 `moved_bytes`。

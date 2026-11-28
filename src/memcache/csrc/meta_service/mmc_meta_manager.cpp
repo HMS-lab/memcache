@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <atomic>
 #include <iterator>
 #include <map>
@@ -59,28 +60,13 @@ constexpr uint64_t DEFRAG_EVICT_CANDIDATE_PERCENT = 20U;
 constexpr uint64_t FORCE_EVICT_MAX_RETRY_COUNT = 1U;
 
 /* drain 目标选择：每个任务随机挑目标 rank；目标空间不足时重新随机选择并重试。
-   最多尝试 5 次（含首次），单目标也可在 LRU 等并发操作释放空间后重试成功 */
-constexpr uint32_t kDrainDstMaxAttempts = 5U;
+   最多尝试 10 次（含首次），单目标也可在 LRU 等并发操作释放空间后重试成功 */
+constexpr uint32_t kDrainDstMaxAttempts = 10U;
+constexpr long double kDrainInitialWindowRatio = 0.1L;
+constexpr long double kDrainOomHeadroomRatio = 0.05L;
 
 /* drain 目标 rank 的随机源；thread_local 避免跨线程竞争 */
 thread_local std::mt19937 g_drainDstRng{std::random_device{}()};
-
-/* drain 的 key 级结果：数值越大越严重；一个 key 有多份源副本时取最严重的一档 */
-enum DrainKeyOutcome : uint8_t {
-    DRAIN_KEY_PLANNED = 0,
-    DRAIN_KEY_SUCCESS, /* 源副本已全部迁到目标且目标副本可读 */
-    DRAIN_KEY_SKIPPED, /* 计划迁移但合理放弃：迁移时 key 在源侧已找不到 */
-    DRAIN_KEY_FAILED,  /* 迁移失败（-3016 之外的原因） */
-    DRAIN_KEY_OOM,     /* 目标空间不足(-3016)、换目标重试耗尽 */
-};
-
-/* 把 key 的结果提升到"最严重"一档。同一 key 的多份副本可能由不同工作线程并发处理，
-   这里用 CAS 收敛，避免读改写竞争；一旦已是更严重的结果就不再降级 */
-inline void MarkKeyOutcome(std::vector<std::atomic<uint8_t>> &outcomes, uint32_t idx, uint8_t outcome)
-{
-    auto current = outcomes[idx].load(std::memory_order_relaxed);
-    while (current < outcome && !outcomes[idx].compare_exchange_weak(current, outcome, std::memory_order_relaxed)) {}
-}
 
 bool IsGvaReadableMedia(MediaType mediaType)
 {
@@ -2814,6 +2800,14 @@ Result MmcMetaManager::MoveBlob(const std::string &key, const MmcLocation &src, 
 }
 
 namespace {
+struct DrainEvictionGuard {
+    std::atomic<bool> &flag;
+    ~DrainEvictionGuard()
+    {
+        flag.store(false);
+    }
+};
+
 /* drain 只迁移内存层：HBM / DRAM；SSD 按设计第一阶段不迁移 */
 inline bool IsDrainMigratableMedia(MediaType mediaType)
 {
@@ -2832,21 +2826,115 @@ std::vector<uint32_t> MmcMetaManager::GetDrainingRanks() const
     return ranks;
 }
 
-Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks,
-                             uint32_t concurrency, const std::shared_ptr<MmcDrainStats> &stats)
+uint64_t MmcMetaManager::ReleaseKeyForDrain(const std::string &key, MediaType media,
+                                            const std::unordered_set<uint32_t> &ranks)
 {
-    if (stats->cancelRequested.load()) {
-        stats->status.store(MmcDrainStats::CANCELLED);
-        return MMC_OK;
+    MmcMemObjMetaPtr obj;
+    if (metaContainer_->Get(key, obj) != MMC_OK || obj == nullptr) {
+        return 0;
     }
+
+    std::unique_lock<std::mutex> guard(obj->Mutex());
+    const auto blobs = obj->GetBlobs();
+    const auto first = std::find_if(blobs.begin(), blobs.end(), [&](const MmcMemBlobPtr &blob) {
+        return blob->Type() == media && blob->State() == READABLE && ranks.count(blob->Rank()) != 0;
+    });
+    if (first == blobs.end()) {
+        return 0;
+    }
+    // 每个冷 key 只释放一个 rank 上的可读副本，其他 rank 上的副本保留。
+    const auto rank = (*first)->Rank();
+    auto filter = MmcMakeRef<MmcBlobFilter>(rank, media, READABLE);
+    if (filter == nullptr) {
+        MMC_LOG_ERROR("Drain failed to create eviction filter, key=" << key);
+        return 0;
+    }
+    uint64_t releasedBytes = 0;
+    for (const auto &blob : blobs) {
+        if (!blob->MatchFilter(filter)) {
+            continue;
+        }
+        if (blob->UseCount() > 0 && blob->LeaseTimeoutTtlMs() > 0) {
+            return 0;
+        }
+        releasedBytes += MmcBlobAllocator::AllocSizeAlignUp(std::max(blob->Size(), blob->AllocSize()));
+    }
+    MmcMetaMetricManager::GetInstance().IncrementEvictCounter(rank);
+    DoRemoveBlobs(key, obj, filter, false);
+
+    const auto remaining = obj->GetBlobs();
+    guard.unlock();
+    // 回到容器前先释放 key 锁，遵循容器锁在前的锁序。
+    if (remaining.empty()) {
+        metaContainer_->EraseIfEmpty(key, [&](const MmcMemObjMetaPtr &current) {
+            std::lock_guard<std::mutex> lock(current->Mutex());
+            return current == obj && current->NumBlobs() == 0;
+        });
+    } else if (std::none_of(remaining.begin(), remaining.end(),
+                            [media](const MmcMemBlobPtr &blob) { return blob->Type() == media; })) {
+        metaContainer_->RemoveFromLru(key, media);
+    }
+    return releasedBytes;
+}
+
+DrainEvictionResult MmcMetaManager::ForceEvictForDrain(MediaType media, const std::vector<uint32_t> &dstRanks,
+                                                       uint64_t targetBytes, const MmcDrainStats &stats)
+{
+    auto ranks = globalAllocator_->GetDrainingRanks();
+    // 冷的源副本可以直接淘汰。所有目标都已冻结时，继续释放副本也无法迁移。
+    if (std::all_of(dstRanks.begin(), dstRanks.end(), [&](uint32_t rank) { return ranks.count(rank) != 0; })) {
+        return {};
+    }
+    ranks.insert(dstRanks.begin(), dstRanks.end());
+
+    const size_t totalKeys = metaContainer_->GetKeyCount(media);
+    const size_t initialWindow = std::max<size_t>(1, static_cast<size_t>(totalKeys * kDrainInitialWindowRatio));
+    size_t window = std::min(totalKeys, initialWindow);
+    std::unordered_set<std::string> releasedKeys;
+    DrainEvictionResult released;
+    while (window > 0 && targetBytes > 0 && !stats.cancelRequested.load()) {
+        const auto coldKeys = metaContainer_->GetEvictCandidateKeys(media, window);
+        for (const auto &key : coldKeys) {
+            if (stats.cancelRequested.load()) {
+                return released;
+            }
+            // 扩大窗口后可能再次看到多副本 key，同一轮只释放它在一个 rank 上的副本。
+            if (releasedKeys.count(key) != 0) {
+                continue;
+            }
+            const auto bytes = ReleaseKeyForDrain(key, media, ranks);
+            if (bytes > 0) {
+                releasedKeys.insert(key);
+                ++released.keys;
+                released.bytes += bytes;
+                if (released.bytes >= targetBytes) {
+                    return released;
+                }
+            }
+        }
+        if (released.keys == 0) {
+            MMC_LOG_INFO("drain: no releasable candidate, drainId=" << stats.id << ", media=" << media << ", totalKeys="
+                                                                    << totalKeys << ", window=" << window
+                                                                    << ", candidates=" << coldKeys.size());
+        }
+        if (window == totalKeys) {
+            break;
+        }
+        window += std::min(window, totalKeys - window);
+    }
+    return released;
+}
+
+Result MmcMetaManager::PrepareDrainSourceRanks(const std::vector<uint32_t> &srcRanks,
+                                               const std::vector<uint32_t> &dstRanks,
+                                               std::unordered_set<uint32_t> &effectiveSrcSet)
+{
     if (srcRanks.empty()) {
         MMC_LOG_ERROR("drain: empty source ranks");
-        stats->status.store(MmcDrainStats::FAILED);
         return MMC_INVALID_PARAM;
     }
     if (globalAllocator_.Get() == nullptr || metaContainer_ == nullptr) {
         MMC_LOG_ERROR("drain: allocator or container is null");
-        stats->status.store(MmcDrainStats::FAILED);
         return MMC_ERROR;
     }
 
@@ -2854,7 +2942,6 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
     for (const auto rank : dstRanks) {
         if (srcSet.find(rank) != srcSet.end()) {
             MMC_LOG_WARN("drain: dst rank " << rank << " is also a source rank");
-            stats->status.store(MmcDrainStats::FAILED);
             return MMC_INVALID_PARAM;
         }
     }
@@ -2865,13 +2952,13 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
      * 注意：dst 命中 draining 不在这里拒绝——迁移时 Alloc 会因该 rank draining 而失败，
      * worker 换目标重试即可，逻辑自洽。 */
     const auto effectiveSrc = globalAllocator_->TryStartDraining(srcRanks);
+    effectiveSrcSet = std::unordered_set<uint32_t>(effectiveSrc.begin(), effectiveSrc.end());
     if (effectiveSrc.empty()) {
         MMC_LOG_INFO("drain: all source ranks are already draining by another drain, nothing to do");
-        stats->status.store(MmcDrainStats::DONE);
         return MMC_OK;
     }
 
-    /* 1) 冻结向源 rank 的异步元数据备份：LS 本地 blobMap_ 保存用于重连重建的元数据。
+    /* 冻结向源 rank 的异步元数据备份：LS 本地 blobMap_ 保存用于重连重建的元数据。
      *    清空待发送队列并等待在途任务，后续不再向该 rank 发送备份 ADD/REMOVE。
      *    同时避免迁移后发送 META_BACKUP_REMOVE 导致 LS 报 "backup remove key not found"。 */
     const auto backupMgr = MMCMetaBackUpMgrFactory::GetInstance();
@@ -2882,18 +2969,21 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
             }
         }
     }
-    const std::unordered_set<uint32_t> effectiveSrcSet(effectiveSrc.begin(), effectiveSrc.end());
 
-    /* 3) 水位对账：draining rank 已从"可分配池"里剔除，占用率可能瞬间越线。
+    /* 水位对账：draining rank 已从"可分配池"里剔除，占用率可能瞬间越线。
      *    主动踢一次异步淘汰（CheckAndEvict 内部先判水位，未越线直接返回；
      *    越线只 Enqueue 一个淘汰任务，与 evict_check 周期任务共用单飞行），
      *    避免迁移期间第一批目标分配就撞 -3016、只能干等 5s 后台 tick 或业务流量顺带触发。 */
     CheckAndEvict(MEDIA_NONE, 0);
+    return MMC_OK;
+}
 
-    /* 4) 快照：per-shard 遍历，只收含源 rank 可迁移副本的 key */
+std::vector<DrainBlobTask> MmcMetaManager::CollectDrainTasks(const std::unordered_set<uint32_t> &srcRanks,
+                                                             MmcDrainStats &stats)
+{
     std::map<std::string, MmcMemObjMetaPtr> matched;
     metaContainer_->IterateIf(
-        [&effectiveSrcSet](const std::string &, const MmcMemObjMetaPtr &obj) {
+        [&srcRanks](const std::string &, const MmcMemObjMetaPtr &obj) {
             if (obj == nullptr) {
                 return false;
             }
@@ -2904,7 +2994,7 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
                 blobs = obj->GetBlobs(nullptr);
             }
             for (const auto &blob : blobs) {
-                if (blob != nullptr && effectiveSrcSet.find(blob->Rank()) != effectiveSrcSet.end() &&
+                if (blob != nullptr && srcRanks.find(blob->Rank()) != srcRanks.end() &&
                     IsDrainMigratableMedia(static_cast<MediaType>(blob->Type()))) {
                     return true;
                 }
@@ -2913,16 +3003,8 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
         },
         matched);
 
-    struct DrainBlobTask {
-        std::string key;
-        MmcLocation src;
-        uint64_t size{0};
-        uint32_t keyIdx{0}; /* 归属 key 在 matched 里的下标，用于汇总 key 级统计 */
-    };
     std::vector<DrainBlobTask> blobTasks;
     uint32_t keyIdx = 0;
-    // 每个 key 的迁移任务数：为 0 说明快照命中的可迁移副本在构建任务前已消失（被删除/后台清掉）
-    std::vector<uint32_t> keyBlobCount(matched.size(), 0);
     for (const auto &entry : matched) {
         const uint32_t curKeyIdx = keyIdx++;
         if (entry.second == nullptr) {
@@ -2935,7 +3017,7 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
             blobs = entry.second->GetBlobs(nullptr);
         }
         for (const auto &blob : blobs) {
-            if (blob == nullptr || effectiveSrcSet.find(blob->Rank()) == effectiveSrcSet.end()) {
+            if (blob == nullptr || srcRanks.find(blob->Rank()) == srcRanks.end()) {
                 continue;
             }
             if (!IsDrainMigratableMedia(static_cast<MediaType>(blob->Type()))) {
@@ -2944,42 +3026,24 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
             }
             blobTasks.push_back(DrainBlobTask{
                 entry.first, MmcLocation(blob->Rank(), static_cast<MediaType>(blob->Type())), blob->Size(), curKeyIdx});
-            ++keyBlobCount[curKeyIdx];
         }
     }
-    stats->totalKeys = static_cast<uint64_t>(matched.size());
-    stats->totalBlobs = static_cast<uint64_t>(blobTasks.size());
+    stats.totalKeys = static_cast<uint64_t>(matched.size());
+    stats.totalBlobs = static_cast<uint64_t>(blobTasks.size());
+    return blobTasks;
+}
 
-    /* key 级结果：一次划分 successful/skipped/failed/oom，多副本按最严重的一档计一次。
-       工作线程会并发写同一个 key（多副本）→ 用 atomic 存最严重值，避免读改写竞争 */
-    std::vector<std::atomic<uint8_t>> keyOutcome(matched.size());
-    for (auto &outcome : keyOutcome) {
-        outcome.store(DRAIN_KEY_PLANNED, std::memory_order_relaxed);
-    }
-    for (size_t i = 0; i < keyBlobCount.size(); ++i) {
-        if (keyBlobCount[i] == 0) {
-            keyOutcome[i].store(DRAIN_KEY_SKIPPED, std::memory_order_relaxed);
-        }
-    }
-
-    MMC_LOG_INFO("drain: snapshot keys=" << stats->totalKeys.load() << ", blobs=" << stats->totalBlobs.load()
-                                         << ", srcRanks=" << effectiveSrc.size());
-    if (blobTasks.empty()) {
-        // 命中的 key 在构建任务前都已消失：全部计 skipped（不迁移任何东西，也不是失败）
-        stats->skippedKeys.store(stats->totalKeys.load());
-        stats->status.store(MmcDrainStats::DONE);
-        return MMC_OK;
-    }
-
-    /* 5) 目标候选：按介质分组；未指定 dstRanks 时用「全部已挂载该介质的 rank - 源 - draining」 */
-    std::map<uint16_t, std::vector<uint32_t>> dstByMedia;
+DrainTargetsByMedia MmcMetaManager::PrepareDrainTargetRanks(const std::unordered_set<uint32_t> &srcRanks,
+                                                            const std::vector<uint32_t> &dstRanks)
+{
+    DrainTargetsByMedia dstByMedia;
     const std::unordered_set<uint32_t> dstSet(dstRanks.begin(), dstRanks.end());
     const auto drainingRanks = globalAllocator_->GetDrainingRanks();
     for (const auto media : {MEDIA_HBM, MEDIA_DRAM}) {
         std::vector<uint32_t> candidates;
         const auto locations = globalAllocator_->GetMediaLocations(media);
         for (const auto &loc : locations) {
-            if (effectiveSrcSet.find(loc.rank_) != effectiveSrcSet.end()) {
+            if (srcRanks.find(loc.rank_) != srcRanks.end()) {
                 // 本次要排空的源 rank 不能作为目标，避免数据搬回源节点。
                 continue;
             }
@@ -2995,122 +3059,265 @@ Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::v
         }
         dstByMedia[static_cast<uint16_t>(media)] = std::move(candidates);
     }
-    if (dstByMedia[static_cast<uint16_t>(MEDIA_HBM)].empty() && dstByMedia[static_cast<uint16_t>(MEDIA_DRAM)].empty()) {
-        MMC_LOG_WARN("drain: no available destination rank");
-        stats->status.store(MmcDrainStats::FAILED);
-        return MMC_ERROR;
-    }
+    return dstByMedia;
+}
 
-    /* 6) 并发迁移：每线程取一个任务，目标 rank 随机选择（-3016 时换随机目标重试） */
-    std::atomic<uint64_t> cursor{0};
-    // concurrency 是每个 job 的并发上限；所有 job 共享固定大小的迁移池。
-    const size_t workers =
-        std::min({static_cast<size_t>(std::max(1U, concurrency)), blobTasks.size(), DRAIN_POOL_BASE});
-    auto worker = [&]() {
-        for (;;) {
-            // cancel 只在 blob 边界生效：不打断进行中的 MoveBlob，避免留下半迁移状态
-            if (stats->cancelRequested.load(std::memory_order_relaxed)) {
-                return;
-            }
-            const uint64_t index = cursor.fetch_add(1);
-            if (index >= blobTasks.size()) {
-                return;
-            }
-            const auto &blobTask = blobTasks[index];
-            const auto mediaKey = static_cast<uint16_t>(blobTask.src.mediaType_);
-            auto iter = dstByMedia.find(mediaKey);
-            if (iter == dstByMedia.end() || iter->second.empty()) {
-                MarkKeyOutcome(keyOutcome, blobTask.keyIdx, DRAIN_KEY_FAILED);
-                MMC_LOG_WARN("drain: no destination for media " << mediaKey << ", key=" << blobTask.key);
-                continue;
-            }
-            const auto &candidates = iter->second;
-            /* 目标随机选择（参考 MmcLocalityStrategy::RandomAssign）；空间不足(-3016)时最多尝试 5 次（含首次）。
-               单目标也重试：LRU 等并发操作可能在重试期间释放目标空间。 */
-            const uint32_t maxAttempts = kDrainDstMaxAttempts;
-            std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
-            Result ret = MMC_ERROR;
-            uint32_t dstRank = UINT32_MAX; // 尚未选择目标，每次尝试都在循环内随机选择。
-            uint32_t attempt = 0;
-            for (; attempt < maxAttempts; ++attempt) {
-                dstRank = candidates[dist(g_drainDstRng)];
-                const MmcLocation dst(dstRank, blobTask.src.mediaType_);
-                ret = MoveBlob(blobTask.key, blobTask.src, dst, /*updateLru=*/false);
-                if (ret != MMC_NOT_ENOUGH_MEMORY) {
-                    break;
-                }
-                // 单次 OOM 属于可重试的容量性失败：只 WARN，不能刷 ERROR（drain 大池会刷屏）
-                MMC_LOG_WARN("drain: dst rank " << dstRank << " has no space, retry " << (attempt + 1) << "/"
-                                                << maxAttempts << ", key=" << blobTask.key);
-            }
-            // 尝试次数：break 退出时 attempt 是最后一次尝试的下标（0 基），循环耗尽时 attempt == maxAttempts
-            const uint32_t attemptsUsed = (ret == MMC_NOT_ENOUGH_MEMORY) ? attempt : (attempt + 1);
-            if (ret == MMC_OK) {
-                MarkKeyOutcome(keyOutcome, blobTask.keyIdx, DRAIN_KEY_SUCCESS);
-                stats->movedBlobs++;
-                stats->movedBytes += blobTask.size;
-            } else if (ret == MMC_UNMATCHED_KEY) {
-                /* 迁移期间 key 在源侧已找不到（被删除/后台清掉）：记 skipped，不算失败 */
-                MarkKeyOutcome(keyOutcome, blobTask.keyIdx, DRAIN_KEY_SKIPPED);
-            } else if (ret == MMC_NOT_ENOUGH_MEMORY) {
-                MarkKeyOutcome(keyOutcome, blobTask.keyIdx, DRAIN_KEY_OOM);
-                MMC_LOG_WARN("drain: destination allocation retries exhausted, key="
-                             << blobTask.key << ", src=" << blobTask.src.rank_ << ", lastDst=" << dstRank
-                             << ", attempts=" << attemptsUsed);
-            } else {
-                MarkKeyOutcome(keyOutcome, blobTask.keyIdx, DRAIN_KEY_FAILED);
-                MMC_LOG_WARN("drain: move failed, key=" << blobTask.key << ", src=" << blobTask.src.rank_ << ", dst="
-                                                        << dstRank << ", ret=" << ret << ", attempts=" << attemptsUsed);
-            }
+DrainKeyOutcome MmcMetaManager::DoDrainBlobTask(const DrainBlobTask &blobTask, std::vector<uint32_t> &candidates)
+{
+    Result ret = MMC_TARGET_DRAINING;
+    uint32_t dstRank = UINT32_MAX;
+    uint32_t attempts = 0;
+    while (!candidates.empty() && attempts < kDrainDstMaxAttempts) {
+        const size_t dstIndex = std::uniform_int_distribution<size_t>(0, candidates.size() - 1)(g_drainDstRng);
+        dstRank = candidates[dstIndex];
+        ret = MMC_TARGET_DRAINING;
+        if (!globalAllocator_->IsDraining(dstRank)) {
+            ret = MoveBlob(blobTask.key, blobTask.src, MmcLocation(dstRank, blobTask.src.mediaType_),
+                           /*updateLru=*/false);
         }
-    };
+        // 预检后到分配前目标也可能被冻结，此时定向分配返回空间不足。
+        if (ret == MMC_TARGET_DRAINING || (ret == MMC_NOT_ENOUGH_MEMORY && globalAllocator_->IsDraining(dstRank))) {
+            candidates[dstIndex] = candidates.back();
+            candidates.pop_back();
+            ret = MMC_TARGET_DRAINING;
+            continue;
+        }
+        ++attempts;
+        if (ret != MMC_NOT_ENOUGH_MEMORY) {
+            break;
+        }
+        MMC_LOG_WARN("drain: dst rank " << dstRank << " has no space, attempt " << attempts << "/"
+                                        << kDrainDstMaxAttempts << ", key=" << blobTask.key);
+    }
+    if (ret == MMC_OK) {
+        return DRAIN_KEY_SUCCESS;
+    }
+    if (ret == MMC_UNMATCHED_KEY) {
+        return DRAIN_KEY_SKIPPED;
+    }
+    if (ret == MMC_NOT_ENOUGH_MEMORY) {
+        MMC_LOG_WARN("drain: destination allocation retries exhausted, key="
+                     << blobTask.key << ", src=" << blobTask.src.rank_ << ", lastDst=" << dstRank
+                     << ", attempts=" << attempts);
+        return DRAIN_KEY_OOM;
+    }
+    MMC_LOG_WARN("drain: move failed, key=" << blobTask.key << ", src=" << blobTask.src.rank_ << ", dst=" << dstRank
+                                            << ", ret=" << ret << ", attempts=" << attempts);
+    return DRAIN_KEY_FAILED;
+}
+
+void MmcMetaManager::DrainWorker(const std::vector<DrainBlobTask *> &pending, std::atomic<uint64_t> &cursor,
+                                 DrainTargetsByMedia workerDstByMedia, MmcDrainStats &stats)
+{
+    // 每个 worker 独立剔除已冻结的目标，后续 key 直接从剩余 rank 中选择。
+    for (;;) {
+        // cancel 只在 blob 边界生效：不打断进行中的 MoveBlob，避免留下半迁移状态
+        if (stats.cancelRequested.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const uint64_t index = cursor.fetch_add(1);
+        if (index >= pending.size()) {
+            return;
+        }
+        auto &blobTask = *pending[index];
+        const auto mediaKey = static_cast<uint16_t>(blobTask.src.mediaType_);
+        auto iter = workerDstByMedia.find(mediaKey);
+        if (iter == workerDstByMedia.end() || iter->second.empty()) {
+            blobTask.outcome = DRAIN_KEY_FAILED;
+            MMC_LOG_WARN("drain: no destination for media " << mediaKey << ", key=" << blobTask.key);
+            continue;
+        }
+        blobTask.outcome = DoDrainBlobTask(blobTask, iter->second);
+        if (blobTask.outcome == DRAIN_KEY_SUCCESS) {
+            stats.movedBlobs++;
+            stats.movedBytes += blobTask.size;
+        }
+    }
+}
+
+Result MmcMetaManager::RunDrainRoundInParallel(const std::vector<DrainBlobTask *> &pending,
+                                               const DrainTargetsByMedia &dstByMedia, uint32_t concurrency,
+                                               MmcDrainStats &stats)
+{
+    std::atomic<uint64_t> cursor{0};
+    const size_t workers = std::min({static_cast<size_t>(std::max(1U, concurrency)), pending.size(), DRAIN_POOL_BASE});
     std::vector<std::future<void>> futures;
-    futures.reserve(workers);
-    bool submitFailed = false;
     for (size_t i = 0; i < workers; ++i) {
-        auto future = drainThreadPool_->Enqueue(worker);
+        auto future = drainThreadPool_->Enqueue([&]() { DrainWorker(pending, cursor, dstByMedia, stats); });
         if (!future.valid()) {
-            MMC_LOG_ERROR("Drain worker submission failed, drainId=" << stats->id);
-            submitFailed = true;
             break;
         }
         futures.emplace_back(std::move(future));
     }
-    // worker 捕获本次 Drain 的局部状态，必须等所有已提交任务退出后才能返回。
     for (auto &future : futures) {
         future.get();
     }
-    if (submitFailed) {
-        stats->status.store(MmcDrainStats::FAILED);
+    if (futures.size() != workers) {
+        MMC_LOG_ERROR("Drain worker submission failed, drainId=" << stats.id);
         return MMC_ERROR;
     }
+    return MMC_OK;
+}
 
-    // 每个已领取的任务都已执行完。剩余任务对应的 key 不能计为成功。
-    for (size_t i = cursor.load(); i < blobTasks.size(); ++i) {
-        keyOutcome[blobTasks[i].keyIdx].store(DRAIN_KEY_PLANNED);
+void MmcMetaManager::SummarizeDrainKeys(const std::vector<DrainBlobTask> &blobTasks, MmcDrainStats &stats)
+{
+    // 每个 Blob 只用最终结果参与汇总。快照后消失、没有 Blob 任务的 key 计 skipped。
+    std::vector<DrainKeyOutcome> keyOutcome(stats.totalKeys.load(), DRAIN_KEY_PLANNED);
+    for (const auto &task : blobTasks) {
+        const auto outcome = task.outcome == DRAIN_KEY_PLANNED ? DRAIN_KEY_CANCELLED : task.outcome;
+        keyOutcome[task.keyIdx] = std::max(keyOutcome[task.keyIdx], outcome);
     }
 
     /* key 级汇总：successful/skipped/failed/oom/cancelled 构成 totalKeys 的一次划分
        （多副本已按"最严重一档"收敛到 keyOutcome，因此这里每个 key 只计一次） */
     for (size_t i = 0; i < keyOutcome.size(); ++i) {
-        switch (static_cast<DrainKeyOutcome>(keyOutcome[i].load(std::memory_order_relaxed))) {
+        switch (keyOutcome[i]) {
+            case DRAIN_KEY_PLANNED:
             case DRAIN_KEY_SKIPPED:
-                stats->skippedKeys++;
+                stats.skippedKeys++;
                 break;
             case DRAIN_KEY_FAILED:
-                stats->failedKeys++;
+                stats.failedKeys++;
                 break;
             case DRAIN_KEY_OOM:
-                stats->oomKeys++;
+                stats.oomKeys++;
                 break;
-            case DRAIN_KEY_PLANNED:
-                stats->cancelledKeys++;
+            case DRAIN_KEY_CANCELLED:
+                stats.cancelledKeys++;
                 break;
             case DRAIN_KEY_SUCCESS:
-                stats->successfulKeys++;
+                stats.successfulKeys++;
                 break;
         }
     }
+}
+
+void MmcMetaManager::EvictForDrainRetry(const std::vector<DrainBlobTask *> &pending,
+                                        const DrainTargetsByMedia &dstByMedia, const MmcDrainStats &stats, size_t round,
+                                        std::array<bool, MEDIA_NONE> &finalRetry)
+{
+    // 水位淘汰可能正在线程池排队。限时等待单飞标志，避免 Drain 占住线程无限等待。
+    constexpr auto waitLimit = std::chrono::seconds(1);
+    constexpr auto pollInterval = std::chrono::milliseconds(20);
+    const auto deadline = std::chrono::steady_clock::now() + waitLimit;
+    bool acquiredEviction = false;
+    while (!stats.cancelRequested.load() && std::chrono::steady_clock::now() < deadline) {
+        bool expected = false;
+        if (evictCheck_.compare_exchange_strong(expected, true)) {
+            acquiredEviction = true;
+            break;
+        }
+        std::this_thread::sleep_for(pollInterval);
+    }
+    if (!acquiredEviction) {
+        if (stats.cancelRequested.load()) {
+            return;
+        }
+        MMC_LOG_INFO("drain: force eviction busy, last retry, drainId=" << stats.id << ", round=" << round);
+        finalRetry[MEDIA_HBM] = finalRetry[MEDIA_DRAM] = true;
+        return;
+    }
+    DrainEvictionGuard flagGuard{evictCheck_};
+    for (const auto media : {MEDIA_HBM, MEDIA_DRAM}) {
+        uint64_t oomBytes = 0;
+        for (const auto *task : pending) {
+            if (task->src.mediaType_ == media) {
+                oomBytes += task->size;
+            }
+        }
+        if (oomBytes == 0 || stats.cancelRequested.load()) {
+            continue;
+        }
+        const uint64_t headroom = static_cast<uint64_t>(std::ceil(oomBytes * kDrainOomHeadroomRatio));
+        const uint64_t targetBytes = oomBytes + std::min(headroom, UINT64_MAX - oomBytes);
+        const auto released = ForceEvictForDrain(media, dstByMedia.at(media), targetBytes, stats);
+        MMC_LOG_INFO("drain: drainId=" << stats.id << ", round=" << round << ", media=" << media
+                                       << ", oomBytes=" << oomBytes << ", targetBytes=" << targetBytes
+                                       << ", releasedKeys=" << released.keys << ", releasedBytes=" << released.bytes);
+        finalRetry[media] = (released.keys == 0);
+    }
+}
+
+Result MmcMetaManager::RunDrainRounds(std::vector<DrainBlobTask> &blobTasks, const DrainTargetsByMedia &dstByMedia,
+                                      uint32_t concurrency, MmcDrainStats &stats)
+{
+    std::vector<DrainBlobTask *> pending;
+    pending.reserve(blobTasks.size());
+    for (auto &task : blobTasks) {
+        pending.push_back(&task);
+    }
+    // 首轮并发迁移快照中的所有 Blob。每轮结束后只保留 OOM 的 Blob，按介质在目标 rank 和
+    // draining rank 上做一次全局 LRU 淘汰，再重试这些 Blob。某个介质没有释放出空间时，
+    // 该介质只再试一轮；等待其他淘汰超时时，所有待重试 Blob 都只再试一轮。任务取消或队列清空即结束。
+    std::array<bool, MEDIA_NONE> finalRetry{};
+    for (size_t round = 1; !pending.empty() && !stats.cancelRequested.load(); ++round) {
+        const auto movedBefore = stats.movedBlobs.load();
+        if (RunDrainRoundInParallel(pending, dstByMedia, concurrency, stats) != MMC_OK) {
+            return MMC_ERROR;
+        }
+        const auto attempted = pending.size();
+        pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                     [](const DrainBlobTask *task) { return task->outcome != DRAIN_KEY_OOM; }),
+                      pending.end());
+        MMC_LOG_INFO("drain: drainId=" << stats.id << ", round=" << round << ", scheduledBlobs=" << attempted
+                                       << ", movedBlobs=" << stats.movedBlobs.load() - movedBefore
+                                       << ", oomBlobs=" << pending.size());
+        // 释放量为零时仍重试一次：并发淘汰可能已腾出空间，或已经删除源副本。
+        pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                     [&](const DrainBlobTask *task) { return finalRetry[task->src.mediaType_]; }),
+                      pending.end());
+        // 剩余副本仍待重试；取消阻止下一次尝试时，最终结果计为取消。
+        for (auto *task : pending) {
+            task->outcome = DRAIN_KEY_PLANNED;
+        }
+        if (pending.empty() || stats.cancelRequested.load()) {
+            break;
+        }
+        EvictForDrainRetry(pending, dstByMedia, stats, round, finalRetry);
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaManager::Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks,
+                             uint32_t concurrency, const std::shared_ptr<MmcDrainStats> &stats)
+{
+    if (stats->cancelRequested.load()) {
+        stats->status.store(MmcDrainStats::CANCELLED);
+        return MMC_OK;
+    }
+    std::unordered_set<uint32_t> effectiveSrcSet;
+    const Result ret = PrepareDrainSourceRanks(srcRanks, dstRanks, effectiveSrcSet);
+    if (ret != MMC_OK) {
+        stats->status.store(MmcDrainStats::FAILED);
+        return ret;
+    }
+    if (effectiveSrcSet.empty()) {
+        stats->status.store(MmcDrainStats::DONE);
+        return MMC_OK;
+    }
+
+    auto blobTasks = CollectDrainTasks(effectiveSrcSet, *stats);
+    MMC_LOG_INFO("drain: snapshot keys=" << stats->totalKeys.load() << ", blobs=" << stats->totalBlobs.load()
+                                         << ", srcRanks=" << effectiveSrcSet.size());
+    if (blobTasks.empty()) {
+        // 命中的 key 在构建任务前都已消失：全部计 skipped（不迁移任何东西，也不是失败）
+        stats->skippedKeys.store(stats->totalKeys.load());
+        stats->status.store(MmcDrainStats::DONE);
+        return MMC_OK;
+    }
+
+    const auto dstByMedia = PrepareDrainTargetRanks(effectiveSrcSet, dstRanks);
+    if (dstByMedia.at(MEDIA_HBM).empty() && dstByMedia.at(MEDIA_DRAM).empty()) {
+        MMC_LOG_WARN("drain: no available destination rank");
+        stats->status.store(MmcDrainStats::FAILED);
+        return MMC_ERROR;
+    }
+
+    if (RunDrainRounds(blobTasks, dstByMedia, concurrency, *stats) != MMC_OK) {
+        stats->status.store(MmcDrainStats::FAILED);
+        return MMC_ERROR;
+    }
+    SummarizeDrainKeys(blobTasks, *stats);
 
     const bool cancelled = stats->cancelRequested.load(std::memory_order_relaxed);
     if (cancelled) {
@@ -3326,19 +3533,7 @@ EvictResult MmcMetaManager::EvictCallBackFunction(const std::string &key, const 
         TP_TRACE_END(TP_MMC_META_EVICT, MMC_OK);
         return EvictRemoveSrc(key, objMeta, srcMediaType, dstMedium);
     }
-    // drain 期间源 rank 上的副本不参与淘汰：
-    // 优先挑非 draining rank 上的副本；全部落在 draining rank 上则跳过本 key。
-    const auto drainingRanks = globalAllocator_->GetDrainingRanks();
-    auto pickIt = std::find_if(evictBlobs.begin(), evictBlobs.end(), [&drainingRanks](const MmcMemBlobDesc &desc) {
-        return drainingRanks.find(desc.rank_) == drainingRanks.end();
-    });
-    if (pickIt == evictBlobs.end()) {
-        MMC_LOG_DEBUG("Evict skip key=" << key << " from " << srcMediaType << ", all replicas are on draining ranks");
-        TP_TRACE_END(TP_MMC_META_EVICT, MMC_OK);
-        return EvictResult::FAIL;
-    }
-    uint32_t evictRank = pickIt->rank_;
-    MmcMetaMetricManager::GetInstance().IncrementEvictCounter(evictRank);
+    MmcMetaMetricManager::GetInstance().IncrementEvictCounter(evictBlobs.front().rank_);
 
     uint64_t freeSize = globalAllocator_->GetFreeSpace(dstMedium);
     if (freeSize < objMeta->Size()) {
@@ -3589,7 +3784,6 @@ void MmcMetaManager::SetKvEventPublishActive(bool active)
 {
     std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
     kvEvents_.SetPublishActive(active);
-    MMC_LOG_TRACE("kv_event publish active=" << active);
 }
 
 bool MmcMetaManager::KvEventsEnabled() const

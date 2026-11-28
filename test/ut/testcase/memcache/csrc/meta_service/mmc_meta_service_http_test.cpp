@@ -1407,6 +1407,102 @@ TEST_F(MmcMetaServiceHttpTest, DrainJob_MovesKeyAndQueryReturnsStats)
     EXPECT_NE(std::find(drainingRanks.begin(), drainingRanks.end(), kHttpRankId), drainingRanks.end());
 }
 
+// 48 KiB 待迁数据遇到 OOM：按冷序释放源和目标上各 32 KiB，保留范围外及更热的 key。
+TEST_F(MmcMetaServiceHttpTest, DrainRetriesOomBlobsInLruOrder)
+{
+    constexpr uint32_t dst = 1;
+    constexpr uint32_t other = 2;
+    constexpr uint16_t highWatermark = 100;
+    ASSERT_EQ(metaManager_->UpdateConfig(0, highWatermark, kHttpEvictThresholdLow), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(metaManager_->Mount({{dst, MEDIA_DRAM}, {dst, MEDIA_HBM}},
+                                  {{0, kHttpSegmentCapacityBytes}, {0, kHttpSegmentCapacityBytes}}, blobMap, {}),
+              MMC_OK);
+    ASSERT_EQ(metaManager_->Mount({{other, MEDIA_DRAM}}, {{0, 2 * kHttpSegmentCapacityBytes}}, blobMap, {}), MMC_OK);
+
+    auto writeDram = [&](const std::string &key, uint32_t rank, uint64_t size = SIZE_32K) {
+        const auto id = GenerateOperateId(rank);
+        AllocOptions options(size, 1, MEDIA_DRAM, {rank}, ALLOC_FORCE_BY_RANK);
+        AllocResponse allocated;
+        ASSERT_EQ(metaMgrProxy_->Alloc(AllocRequest(key, options, id, rank), allocated), MMC_OK);
+        Response updated;
+        ASSERT_EQ(metaMgrProxy_->UpdateState(UpdateRequest(MMC_WRITE_OK, key, rank, MEDIA_DRAM, id), updated), MMC_OK);
+        ASSERT_EQ(updated.ret_, MMC_OK);
+    };
+    ASSERT_NO_FATAL_FAILURE(writeDram("outside-1", other));
+    ASSERT_NO_FATAL_FAILURE(writeDram("outside-2", other));
+    ASSERT_NO_FATAL_FAILURE(writeDram("cold-source", kHttpRankId));
+    ASSERT_NO_FATAL_FAILURE(writeDram("cold-target", dst));
+    ASSERT_NO_FATAL_FAILURE(writeDram("warm-target", dst));
+    ASSERT_NO_FATAL_FAILURE(writeDram("warm-source", kHttpRankId, SIZE_32K / 2));
+
+    auto client = MmcMakeRef<MetaNetClient>(metaServiceConfig_.discoveryURL, "drainTarget");
+    NetEngineOptions options;
+    options.name = "drainTarget";
+    options.threadCount = 2;
+    options.rankId = dst;
+    options.startListener = false;
+    options.tlsOption.tlsEnable = false;
+    client->RegisterRetryHandler(
+        nullptr, nullptr, [](const std::string &, const MmcMemBlobDesc &, const MmcMemBlobDesc &) { return MMC_OK; });
+    ASSERT_EQ(client->Start(options), MMC_OK);
+    ASSERT_EQ(client->Connect(metaServiceConfig_.discoveryURL), MMC_OK);
+
+    std::string id;
+    ASSERT_EQ(metaManager_->SubmitDrain({dst}, {kHttpRankId}, 2, id), MMC_OK);
+    const auto stats = metaManager_->GetDrainStats(id);
+    ASSERT_NE(stats, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (stats->status.load() == MmcDrainStats::SUBMITTED && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kHttpWaitIntervalMs));
+    }
+    ASSERT_EQ(stats->status.load(), MmcDrainStats::DONE);
+    EXPECT_EQ(stats->successfulKeys.load(), 2U); // warm-source 和夹具预置的 HBM key
+    EXPECT_EQ(stats->movedBlobs.load(), 2U);
+    EXPECT_EQ(stats->skippedKeys.load(), 1U);
+    EXPECT_EQ(stats->oomKeys.load(), 0U);
+    EXPECT_NE(metaManager_->ExistKey("cold-source"), MMC_OK);
+    EXPECT_NE(metaManager_->ExistKey("cold-target"), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey("warm-source"), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey("warm-target"), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey("outside-1"), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey("outside-2"), MMC_OK);
+}
+
+// 省略目标时使用剩余 rank。源和满目标的副本都有租约时，应结束重试并保留两个副本。
+TEST_F(MmcMetaServiceHttpTest, DrainReportsOomWhenAllColdBlobsAreLeased)
+{
+    constexpr uint32_t dst = 1;
+    constexpr uint16_t highWatermark = 100;
+    constexpr uint64_t leaseTtlMs = 60000;
+    constexpr char resident[] = "leased-target";
+    ASSERT_EQ(metaManager_->UpdateConfig(leaseTtlMs, highWatermark, kHttpEvictThresholdLow), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(metaManager_->Mount({{dst, MEDIA_HBM}}, {{0, SIZE_32K}}, blobMap, {}), MMC_OK);
+    MmcMemMetaDesc desc;
+    const auto id = GenerateOperateId(dst);
+    ASSERT_EQ(metaManager_->Alloc(resident, {SIZE_32K, 1, MEDIA_HBM, {dst}, ALLOC_FORCE_BY_RANK}, id, leaseTtlMs, desc),
+              MMC_OK);
+    ASSERT_EQ(metaManager_->UpdateState(resident, {dst, MEDIA_HBM}, MMC_WRITE_OK, id), MMC_OK);
+    MemObjQueryInfo query;
+    ASSERT_EQ(metaManager_->AddLease(resident, GenerateOperateId(dst), leaseTtlMs, query), MMC_OK);
+    ASSERT_EQ(metaManager_->AddLease(kHttpAllocKey, GenerateOperateId(kHttpRankId), leaseTtlMs, query), MMC_OK);
+
+    std::string drainId;
+    ASSERT_EQ(metaManager_->SubmitDrain({}, {kHttpRankId}, 1, drainId), MMC_OK);
+    const auto stats = metaManager_->GetDrainStats(drainId);
+    ASSERT_NE(stats, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (stats->status.load() == MmcDrainStats::SUBMITTED && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kHttpWaitIntervalMs));
+    }
+    ASSERT_EQ(stats->status.load(), MmcDrainStats::DONE);
+    EXPECT_EQ(stats->oomKeys.load(), 1U);
+    EXPECT_EQ(stats->movedBlobs.load(), 0U);
+    EXPECT_EQ(metaManager_->ExistKey(kHttpAllocKey), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey(resident), MMC_OK);
+}
+
 // A zero-capacity writer releases its frozen rank on disconnect. A new owner stays frozen until its last medium leaves.
 TEST_F(MmcMetaServiceHttpTest, DrainFreezeFollowsRankRegistration)
 {

@@ -12,11 +12,13 @@
 #ifndef MEM_FABRIC_MMC_META_MANAGER_H
 #define MEM_FABRIC_MMC_META_MANAGER_H
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <mutex>
 #include <random>
 #include <shared_mutex>
@@ -86,9 +88,9 @@ struct MmcDrainStats {
     /* ---- 结束时一次性收集（worker 全部 join 后由主线程汇总，迁移过程中恒为 0） ---- */
     std::atomic<uint64_t> successfulKeys{0}; /* 源上的副本已全部迁到目标、且目标副本可读 */
     std::atomic<uint64_t> skippedKeys{0}; /* 计划迁移但合理放弃：迁移时 key 在源侧已找不到（被删除/后台清掉） */
-    std::atomic<uint64_t> failedKeys{0}; /* 迁移失败（-3016 之外的原因，例如拷贝 RPC 失败） */
-    std::atomic<uint64_t> cancelledKeys{0};
-    std::atomic<uint64_t> oomKeys{0}; /* 目标空间不足(-3016)、换目标重试耗尽后仍失败 */
+    std::atomic<uint64_t> failedKeys{0};    /* 迁移失败（-3016 之外的原因，例如拷贝 RPC 失败） */
+    std::atomic<uint64_t> cancelledKeys{0}; /* 被取消的 key 数 */
+    std::atomic<uint64_t> oomKeys{0};       /* 目标空间不足(-3016)、换目标重试耗尽后仍失败 */
 
     void Reset()
     {
@@ -199,6 +201,83 @@ struct MmcMetaExtConfig {
     // kv_event 配置由 MetaService 从 meta 配置构建后传入，manager 不再依赖 mmc_meta_service_config_t。
     kv_event::KvEventConfig kvEventConfig{};
     bool haEnable{false};
+};
+
+struct GetByRankContext {
+    const std::vector<std::string> &keys;
+    std::vector<MmcMemMetaDesc> &objMetas;
+    uint32_t opRankId;
+    uint32_t opSeq;
+    uint16_t targetMediaType = MEDIA_NONE;
+    uint8_t slot{0};
+    std::vector<MmcMemObjMetaPtr> objs;                 // 原始下标对应的 key 粒度元数据。
+    std::map<uint32_t, std::vector<size_t>> rankGroups; // 按执行 rank 分组的回温 key 下标。
+    std::vector<size_t> pendingWaitList;                // 等待其他请求完成回温的 key 下标。
+    std::vector<size_t> deferredLockList; // 待统一申请读租约的内存和 SSD 直读命中项下标。
+
+    // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
+    const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
+    std::vector<size_t> missingIndexes; // Meta 缺失 key 的原始下标。
+
+    /**
+     * @brief 初始化批量查询上下文，并从操作标识解析 rank 和序列号
+     * @param keyList          [in] 原始请求 key
+     * @param id               [in] 操作标识
+     * @param metas            [out] 每个 key 的 Blob 元数据
+     * @param storageSizes     [in] 可选的存储 value size
+     */
+    GetByRankContext(const std::vector<std::string> &keyList, uint64_t id, std::vector<MmcMemMetaDesc> &metas,
+                     const std::vector<uint64_t> &storageSizes)
+        : keys(keyList), objMetas(metas), opRankId(GetRankIdByOperateId(id)), opSeq(GetSequenceByOperateId(id)),
+          objs(keyList.size()), sizes(storageSizes)
+    {}
+};
+
+struct RewarmGroupContext {
+    uint32_t opRankId;
+    uint32_t opSeq;
+    const std::vector<std::string> &keys;
+    const std::vector<MmcMemObjMetaPtr> &objs;
+    std::vector<MmcMemMetaDesc> &objMetas;
+};
+
+struct BatchRpcData {
+    std::vector<std::string> keys;
+    std::vector<MmcMemBlobDesc> srcBlobs;
+    std::vector<MmcMemBlobDesc> dstBlobs;
+    std::vector<size_t> groupIndices;
+};
+
+struct RewarmCtx {
+    uint32_t opRankId = 0;
+    uint32_t opSeq = 0;
+    MediaType srcMedia = MEDIA_NONE;
+    MediaType dstMedia = MEDIA_NONE;
+};
+
+/* drain 的 key 级结果：数值越大越严重；一个 key 有多份源副本时取最严重的一档 */
+enum DrainKeyOutcome : uint8_t {
+    DRAIN_KEY_PLANNED = 0,
+    DRAIN_KEY_SUCCESS,   /* 源副本已全部迁到目标且目标副本可读 */
+    DRAIN_KEY_SKIPPED,   /* 计划迁移但合理放弃：迁移时 key 在源侧已找不到 */
+    DRAIN_KEY_FAILED,    /* 迁移失败（-3016 之外的原因） */
+    DRAIN_KEY_OOM,       /* 目标空间不足(-3016)、换目标重试耗尽 */
+    DRAIN_KEY_CANCELLED, /* 被取消的 key */
+};
+
+struct DrainBlobTask {
+    std::string key;
+    MmcLocation src;
+    uint64_t size{0};
+    uint32_t keyIdx{0}; /* 归属 key 在 matched 里的下标，用于汇总 key 级统计 */
+    DrainKeyOutcome outcome{DRAIN_KEY_PLANNED};
+};
+
+using DrainTargetsByMedia = std::map<uint16_t, std::vector<uint32_t>>;
+
+struct DrainEvictionResult {
+    size_t keys{0};
+    uint64_t bytes{0};
 };
 
 class MmcMetaManager : public MmcReferable {
@@ -585,6 +664,17 @@ public:
     Result MoveBlob(const std::string &key, const MmcLocation &src, const MmcLocation &dst, bool updateLru = true);
 
     /**
+     * @brief 同步执行 drain，冻结源 rank 并迁移快照中的副本。
+     * @param dstRanks    [in] 目标 rank 列表，为空时按介质自动选择可用 rank
+     * @param srcRanks    [in] 待排空的源 rank 列表
+     * @param concurrency [in] 请求的迁移并发度，0 按 1 处理
+     * @param stats       [in,out] 本次任务的非空统计对象，读取取消标记并更新状态和计数
+     * @return 任务结束或取消返回 MMC_OK，各 key 的迁移结果见 stats。参数或资源异常返回错误码
+     */
+    Result Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks, uint32_t concurrency,
+                 const std::shared_ptr<MmcDrainStats> &stats);
+
+    /**
      * @brief 提交一次异步 drain：提交到 manager 的线程池，立即返回。
      *        统计在提交时登记，调用方通过 GetDrainStats() 轮询状态与计数。
      * @param dstRanks    [in] 目标 rank 列表，空表示自动选择
@@ -831,6 +921,112 @@ private:
     bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks);
 
     /**
+     * @brief 校验源、目标 rank，领取源 rank，冻结备份并检查池水位。
+     * @param srcRanks        [in] 请求排空的源 rank
+     * @param dstRanks        [in] 请求指定的目标 rank
+     * @param effectiveSrcSet [out] 本任务新领取的源 rank，全部已冻结时为空
+     * @return 校验通过返回 MMC_OK，参数非法或依赖不可用时返回错误码
+     */
+    Result PrepareDrainSourceRanks(const std::vector<uint32_t> &srcRanks, const std::vector<uint32_t> &dstRanks,
+                                   std::unordered_set<uint32_t> &effectiveSrcSet);
+
+    /**
+     * @brief 收集源 rank 上的 HBM、DRAM 副本，为每个副本生成一个迁移任务。
+     * @param srcRanks [in] 本次 drain 已领取的源 rank 集合
+     * @param stats    [out] 写入快照命中的 key 数和待迁移的 Blob 数
+     * @return 待迁移的 Blob 任务，每个任务保留所属 key 的快照下标
+     */
+    std::vector<DrainBlobTask> CollectDrainTasks(const std::unordered_set<uint32_t> &srcRanks, MmcDrainStats &stats);
+
+    /**
+     * @brief 按介质收集可接收迁移副本的目标 rank，排除源 rank 和已冻结的 rank。
+     * @param srcRanks [in] 本次 drain 已领取的源 rank 集合
+     * @param dstRanks [in] 指定的目标 rank 列表，为空时从所有已挂载 rank 中选择
+     * @return HBM 和 DRAM 各自的候选 rank 列表，各列表可以为空
+     */
+    DrainTargetsByMedia PrepareDrainTargetRanks(const std::unordered_set<uint32_t> &srcRanks,
+                                                const std::vector<uint32_t> &dstRanks);
+
+    /**
+     * @brief 执行一个已领取的 Blob 迁移任务，遇到空间不足时重试，剔除已冻结的目标。
+     * @param blobTask   [in] 待迁移副本的 key 和源位置
+     * @param candidates [in,out] 当前 worker 的同介质候选 rank，移除新冻结的目标
+     * @return 该副本在本轮的迁移结果
+     */
+    DrainKeyOutcome DoDrainBlobTask(const DrainBlobTask &blobTask, std::vector<uint32_t> &candidates);
+
+    /**
+     * @brief 在一个 worker 中逐个领取并迁移 Blob，在任务边界检查取消请求。
+     * @param pending          [in,out] 本轮任务列表，迁移结果写回对应任务
+     * @param cursor           [in,out] 本轮所有 worker 共享的领取位置
+     * @param workerDstByMedia [in] 当前 worker 独立使用的候选 rank 副本
+     * @param stats            [in,out] 读取取消标志，更新已迁移的副本数和字节数
+     */
+    void DrainWorker(const std::vector<DrainBlobTask *> &pending, std::atomic<uint64_t> &cursor,
+                     DrainTargetsByMedia workerDstByMedia, MmcDrainStats &stats);
+
+    /**
+     * @brief 在线程池执行一轮 Blob 迁移，等待所有已提交的 worker 结束。
+     * @param pending     [in,out] 本轮任务，已领取任务的迁移结果写回对应的 Blob 任务
+     * @param dstByMedia  [in] 按介质分组的初始目标 rank，各 worker 独立剔除新冻结的目标
+     * @param concurrency [in] 请求的并发度，0 按 1 处理，实际并发受任务数和线程池大小限制
+     * @param stats       [in,out] 读取取消标记，累加成功迁移的 Blob 数和字节数
+     * @return 本轮 worker 全部提交并收回时返回 MMC_OK，提交失败返回 MMC_ERROR
+     */
+    Result RunDrainRoundInParallel(const std::vector<DrainBlobTask *> &pending, const DrainTargetsByMedia &dstByMedia,
+                                   uint32_t concurrency, MmcDrainStats &stats);
+
+    /**
+     * @brief 等待淘汰单飞标志，为待重试的 OOM 副本按介质释放空间。
+     * @param pending    [in] 待重试的副本
+     * @param dstByMedia [in] 各介质的目标 rank
+     * @param stats      [in] 任务标识和取消标志
+     * @param round      [in] 当前轮次，用于进度日志
+     * @param finalRetry [in,out] 标记释放量为零或等待超时的介质只再重试一轮
+     */
+    void EvictForDrainRetry(const std::vector<DrainBlobTask *> &pending, const DrainTargetsByMedia &dstByMedia,
+                            const MmcDrainStats &stats, size_t round, std::array<bool, MEDIA_NONE> &finalRetry);
+
+    /**
+     * @brief 逐轮执行 Blob 迁移任务，遇到 OOM 时按全局 LRU 淘汰冷副本，再重试本轮因 OOM 失败的任务。
+     *        从 m+n 个 rank 缩减到 m 个目标 rank 时，优先保留源和目标上的热数据。
+     * @param blobTasks   [in,out] 快照中的迁移任务及其逐轮更新的结果
+     * @param dstByMedia  [in] 各介质初始候选目标
+     * @param concurrency [in] 每轮请求的 worker 并发度
+     * @param stats       [in,out] 读取取消标志并累计迁移进度
+     * @return 各轮完成或任务取消返回 MMC_OK，worker 提交失败返回 MMC_ERROR
+     */
+    Result RunDrainRounds(std::vector<DrainBlobTask> &blobTasks, const DrainTargetsByMedia &dstByMedia,
+                          uint32_t concurrency, MmcDrainStats &stats);
+
+    /**
+     * @brief 将同一个 key 的各副本结果按严重度归并，每个快照 key 只计入一类。
+     * @param blobTasks [in] 快照中的全部 Blob 任务及其最终结果
+     * @param stats     [in,out] 读取快照 key 数，汇总成功、跳过、失败、OOM 和取消的 key 数
+     */
+    static void SummarizeDrainKeys(const std::vector<DrainBlobTask> &blobTasks, MmcDrainStats &stats);
+
+    /**
+     * @brief 按指定介质的全局 LRU 顺序，从迁移目标和 draining rank 上释放冷副本，直至达到字节目标或候选耗尽。
+     * @param media    [in] 待释放空间的介质
+     * @param dstRanks [in] 该介质上的迁移目标 rank 列表
+     * @param targetBytes [in] 本轮期望释放的字节数，包含 OOM 待重试数据及余量
+     * @param stats    [in] 本次 drain 的任务标识和取消标记
+     * @return 本轮实际释放副本的 key 数和释放的字节数
+     */
+    DrainEvictionResult ForceEvictForDrain(MediaType media, const std::vector<uint32_t> &dstRanks, uint64_t targetBytes,
+                                           const MmcDrainStats &stats);
+
+    /**
+     * @brief 选取一个匹配的 rank，释放该 key 在指定介质上该 rank 的可读副本，遇到活跃租约时跳过。
+     * @param key   [in] 待淘汰的 key
+     * @param media [in] 副本所在介质
+     * @param ranks [in] 允许释放副本的 rank 集合
+     * @return 实际释放的分配字节数，未释放时返回 0
+     */
+    uint64_t ReleaseKeyForDrain(const std::string &key, MediaType media, const std::unordered_set<uint32_t> &ranks);
+
+    /**
      * @brief 单个介质上的碎片整理式淘汰（异步任务内执行）：对同步检测传入的
      *        碎片化 loc 列表，由容器在锁内全量构建 blob 索引并与空闲段归并出
      *        全量段图，窗口贪心选出地址连续最长的冷 key 序列（LRU 尾部 20%）
@@ -903,59 +1099,6 @@ private:
                                  MediaType srcMediaType, MediaType dstMedium);
 
     Result BlobDeleteRpc(const std::string &key, const MmcMemBlobDesc &blob);
-
-private:
-    struct GetByRankContext {
-        const std::vector<std::string> &keys;
-        std::vector<MmcMemMetaDesc> &objMetas;
-        uint32_t opRankId;
-        uint32_t opSeq;
-        uint16_t targetMediaType = MEDIA_NONE;
-        uint8_t slot{0};
-        std::vector<MmcMemObjMetaPtr> objs;                 // 原始下标对应的 key 粒度元数据。
-        std::map<uint32_t, std::vector<size_t>> rankGroups; // 按执行 rank 分组的回温 key 下标。
-        std::vector<size_t> pendingWaitList;                // 等待其他请求完成回温的 key 下标。
-        std::vector<size_t> deferredLockList; // 待统一申请读租约的内存和 SSD 直读命中项下标。
-
-        // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
-        const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
-        std::vector<size_t> missingIndexes; // Meta 缺失 key 的原始下标。
-
-        /**
-         * @brief 初始化批量查询上下文，并从操作标识解析 rank 和序列号
-         * @param keyList          [in] 原始请求 key
-         * @param id               [in] 操作标识
-         * @param metas            [out] 每个 key 的 Blob 元数据
-         * @param storageSizes     [in] 可选的存储 value size
-         */
-        GetByRankContext(const std::vector<std::string> &keyList, uint64_t id, std::vector<MmcMemMetaDesc> &metas,
-                         const std::vector<uint64_t> &storageSizes)
-            : keys(keyList), objMetas(metas), opRankId(GetRankIdByOperateId(id)), opSeq(GetSequenceByOperateId(id)),
-              objs(keyList.size()), sizes(storageSizes)
-        {}
-    };
-
-    struct RewarmGroupContext {
-        uint32_t opRankId;
-        uint32_t opSeq;
-        const std::vector<std::string> &keys;
-        const std::vector<MmcMemObjMetaPtr> &objs;
-        std::vector<MmcMemMetaDesc> &objMetas;
-    };
-
-    struct BatchRpcData {
-        std::vector<std::string> keys;
-        std::vector<MmcMemBlobDesc> srcBlobs;
-        std::vector<MmcMemBlobDesc> dstBlobs;
-        std::vector<size_t> groupIndices;
-    };
-
-    struct RewarmCtx {
-        uint32_t opRankId = 0;
-        uint32_t opSeq = 0;
-        MediaType srcMedia = MEDIA_NONE;
-        MediaType dstMedia = MEDIA_NONE;
-    };
 
     /**
      * @brief 为 SSD-only key 准备目标 DRAM Blob，并加入对应 rank 的回温分组
@@ -1104,8 +1247,6 @@ private:
     // 用 shared_ptr 是因为 MmcDrainStats 含 atomic 成员，不可拷贝/移动，vector 里放指针；
     // push_back 与 query 读取并发，统一由 drainStatsMutex_ 保护
     mutable std::mutex drainStatsMutex_;
-    Result Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks, uint32_t concurrency,
-                 const std::shared_ptr<MmcDrainStats> &stats);
     bool acceptingDrainJobs_{false};
     std::vector<std::shared_ptr<MmcDrainStats>> drainStats_;
 };

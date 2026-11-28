@@ -44,7 +44,7 @@ protected:
         const std::vector<std::string> keys{key};
         const std::vector<uint64_t> sizes;
         std::vector<MmcMemMetaDesc> metas{meta};
-        MmcMetaManager::GetByRankContext context(keys, operateId, metas, sizes);
+        GetByRankContext context(keys, operateId, metas, sizes);
         context.objs.front() = object;
         context.deferredLockList.push_back(0);
         context.targetMediaType = target;
@@ -79,6 +79,10 @@ protected:
                                              const std::vector<uint32_t> &fragmentedRanks, uint64_t wantAllocSize)
     {
         return mgr->ForceEvictForFragmentation(media, fragmentedRanks, wantAllocSize);
+    }
+    static DrainEvictionResult EvictDramForDrain(MmcMetaManagerPtr &mgr, uint64_t targetBytes)
+    {
+        return mgr->ForceEvictForDrain(MEDIA_DRAM, {0U}, targetBytes, MmcDrainStats{});
     }
     // 桥接读取碎片整理单飞行标志（TestMmcMetaManager 是 friend），用于测试等待异步整理完成
     static bool DefragIdle(MmcRef<MmcMetaManager> &mgr)
@@ -130,7 +134,7 @@ protected:
         const std::vector<std::string> keys{key};
         const std::vector<MmcMemObjMetaPtr> objects{object};
         std::vector<MmcMemMetaDesc> metas(keys.size());
-        const MmcMetaManager::RewarmGroupContext context{UINT32_MAX, 0, keys, objects, metas};
+        const RewarmGroupContext context{UINT32_MAX, 0, keys, objects, metas};
         mgr->RewarmRankGroup(rank, {0}, context, false);
     }
 };
@@ -1228,6 +1232,38 @@ TEST_F(TestMmcMetaManager, EvictCallback_NoSsd_GoesToRemove)
     EXPECT_EQ(metaMng->ExistKey(keys[keyId]), MMC_OK);
 
     metaMng->Stop();
+}
+
+// 唯一副本在 draining rank 时，水位淘汰保护活跃读租约，读完后可淘汰该副本。
+TEST_F(TestMmcMetaManager, WatermarkEvictsSoleReplicaOnDrainingRankAfterLeaseEnds)
+{
+    constexpr uint32_t rank = 0;
+    constexpr uint64_t writeId = 1;
+    constexpr uint64_t readId = 2;
+    constexpr uint64_t leaseTtlMs = 60000;
+    const MmcLocation loc{rank, MEDIA_DRAM};
+    const std::string key = "cold-draining";
+    for (auto lruType : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        auto manager = MmcMakeRef<MmcMetaManager>(leaseTtlMs, 90U, 80U, MmcMetaExtConfig{}, 0, 0,
+                                                  MMC_DEFAULT_META_LRU_SHARD_COUNT, lruType);
+        ASSERT_EQ(manager->Start(), MMC_OK);
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+        ASSERT_EQ(manager->Mount(loc, {0, 4 * SIZE_32K}, blobMap), MMC_OK);
+        MmcMemMetaDesc desc;
+        ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {rank}, ALLOC_FORCE_BY_RANK}, writeId, 0, desc),
+                  MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, writeId), MMC_OK);
+        ASSERT_EQ(GlobalAllocator(manager)->TryStartDraining({rank}), std::vector<uint32_t>{rank});
+
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_START, readId), MMC_OK);
+        EvictLeastRecentlyUsedDramOnce(manager);
+        EXPECT_EQ(manager->ExistKey(key), MMC_OK);
+
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_FINISH, readId), MMC_OK);
+        EvictLeastRecentlyUsedDramOnce(manager);
+        EXPECT_EQ(manager->ExistKey(key), MMC_UNMATCHED_KEY);
+        manager->Stop();
+    }
 }
 
 // Abandoned writes remain reclaimable after their leases expire.
@@ -2812,6 +2848,67 @@ TEST_F(TestMmcMetaManager, Query_WithLayerWiseFlag_SkipsNonReadableBlobs)
     EXPECT_EQ(queryInfo.size_, 0U);
 
     metaMng->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DrainReclaimsExpiredReadLeaseWithoutReadFinish)
+{
+    constexpr uint64_t leaseTtlMs = 500;
+    const MmcLocation loc{0, MEDIA_DRAM};
+    const std::string key = "abandoned-reader";
+    auto manager = MmcMakeRef<MmcMetaManager>(leaseTtlMs, 100U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(manager->Mount(loc, {0, 2 * SIZE_32K}, blobMap), MMC_OK);
+    MmcMemMetaDesc desc;
+    ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, ALLOC_FORCE_BY_RANK}, 1, leaseTtlMs, desc), MMC_OK);
+    ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, 1), MMC_OK);
+    ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_START, 2), MMC_OK);
+    ASSERT_EQ(EvictDramForDrain(manager, SIZE_32K).keys, 0U);
+
+    // 模拟读者退出：不发送 READ_FINISH，到期后读者仍登记在副本上。
+    std::this_thread::sleep_for(std::chrono::milliseconds(leaseTtlMs));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(manager)->Get(key, object), MMC_OK);
+    {
+        std::lock_guard<std::mutex> guard(object->Mutex());
+        const auto blobs = object->GetBlobs();
+        ASSERT_EQ(blobs.size(), 1U);
+        ASSERT_EQ(blobs.front()->UseCount(), 1U);
+        ASSERT_EQ(blobs.front()->LeaseTimeoutTtlMs(), 0U);
+    }
+    const auto released = EvictDramForDrain(manager, SIZE_32K);
+    EXPECT_EQ(released.keys, 1U);
+    EXPECT_EQ(released.bytes, SIZE_32K);
+    EXPECT_EQ(manager->ExistKey(key), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(GlobalAllocator(manager)->GetLocFreeSummary(loc).first, 2 * SIZE_32K);
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DrainEvictionStopsAtByteTargetAcrossCandidateWindows)
+{
+    const MmcLocation loc{0, MEDIA_DRAM};
+    auto manager = MmcMakeRef<MmcMetaManager>(2000, 100U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(manager->Mount(loc, {0, 64 * SIZE_32K}, blobMap, false), MMC_OK);
+    for (int i = 0; i < 40; ++i) {
+        const auto key = "drain-bytes-" + std::to_string(i);
+        MmcMemMetaDesc meta;
+        ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, 0}, 1, 0, meta), MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, 1), MMC_OK);
+    }
+
+    // 缺一个字节只释放最冷的一个副本。更大的缺口在同一轮跨窗口补足。
+    const auto small = EvictDramForDrain(manager, 1);
+    EXPECT_EQ(small.keys, 1U);
+    EXPECT_EQ(small.bytes, SIZE_32K);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-0"), MMC_UNMATCHED_KEY);
+    const auto large = EvictDramForDrain(manager, 7 * SIZE_32K + 1);
+    EXPECT_EQ(large.keys, 8U);
+    EXPECT_EQ(large.bytes, 8 * SIZE_32K);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-8"), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-9"), MMC_OK);
+    manager->Stop();
 }
 
 // 内存碎片强制淘汰：直接从 LRU 尾部强制释放 5% 的 key，无需相邻空闲条件
