@@ -413,6 +413,8 @@ result = store.put_from(key, buffer_ptr, size, direct=memcache_hybrid.H2G, repli
 
 #### batch_put_from
 
+`batch_put_from`、`batch_get_into`、`put_from_layers`、`get_into_layers` 和 `batch_copy` 的地址与长度参数支持一维 NumPy 数组。批量分层接口 `batch_put_from_layers`、`batch_get_into_layers` 和 `batch_copy_layers` 的缓冲区地址与长度使用形状相同的二维数组，每行对应一个键或 GVA。`batch_copy_layers` 的 GVA 地址使用一维数组。NumPy 重载要求所有地址和长度数组为 C 连续布局的 `int64` 数组，长度元素须为正数。各键层数不同时可继续使用嵌套列表。
+
 ```python
 result = store.batch_put_from(keys, buffer_ptrs, sizes, direct=memcache_hybrid.H2G, replicateConfig=defaultConfig)
 ```
