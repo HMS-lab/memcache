@@ -748,24 +748,76 @@ Result DoBatchPut(MetaNetClient &client, const std::vector<std::string> &keys, u
     return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
 }
 
+Result FinishRead(MetaNetClient &client, const std::string &key, const std::vector<MmcMemBlobDesc> &blobs,
+                  uint64_t operateId)
+{
+    if (blobs.empty()) {
+        return MMC_OK;
+    }
+    BatchUpdateRequest updateReq{};
+    for (const auto &blob : blobs) {
+        updateReq.keys_.push_back(key);
+        updateReq.ranks_.push_back(blob.rank_);
+        updateReq.mediaTypes_.push_back(blob.mediaType_);
+        updateReq.actionResults_.push_back(MMC_READ_FINISH);
+        updateReq.operateIds_.push_back(operateId);
+    }
+    BatchUpdateResponse updateResp;
+    return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+}
+
+Result FinishBatchRead(MetaNetClient &client, const std::vector<std::string> &keys, const BatchAllocResponse &response,
+                       uint64_t operateId)
+{
+    if (response.blobs_.size() != keys.size()) {
+        return MMC_ERROR;
+    }
+    BatchUpdateRequest updateReq{};
+    for (size_t index = 0; index < keys.size(); ++index) {
+        for (const auto &blob : response.blobs_[index]) {
+            updateReq.keys_.push_back(keys[index]);
+            updateReq.ranks_.push_back(blob.rank_);
+            updateReq.mediaTypes_.push_back(blob.mediaType_);
+            updateReq.actionResults_.push_back(MMC_READ_FINISH);
+            updateReq.operateIds_.push_back(operateId);
+        }
+    }
+    if (updateReq.keys_.empty()) {
+        return MMC_OK;
+    }
+    BatchUpdateResponse updateResp;
+    return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+}
+
 Result DoGet(MetaNetClient &client, const std::string &key, uint32_t rank)
 {
-    GetRequest req(key, rank, GenerateOperateId(rank), true);
+    const uint64_t operateId = GenerateOperateId(rank);
+    GetRequest req(key, rank, operateId, true);
     AllocResponse resp;
-    return client.SyncCall(req, resp, kRpcTimeoutMs);
+    const Result getRet = client.SyncCall(req, resp, kRpcTimeoutMs);
+    if (getRet != MMC_OK) {
+        return getRet;
+    }
+    return FinishRead(client, key, resp.blobs_, operateId);
 }
 
 Result DoBatchGet(MetaNetClient &client, const std::vector<std::string> &keys, uint32_t rank)
 {
-    BatchGetRequest req(keys, rank, GenerateOperateId(rank));
+    const uint64_t operateId = GenerateOperateId(rank);
+    BatchGetRequest req(keys, rank, operateId);
     BatchAllocResponse resp;
-    return client.SyncCall(req, resp, kRpcTimeoutMs);
+    const Result getRet = client.SyncCall(req, resp, kRpcTimeoutMs);
+    if (getRet != MMC_OK) {
+        return getRet;
+    }
+    return FinishBatchRead(client, keys, resp, operateId);
 }
 
 Result DoBatchGetResults(MetaNetClient &client, const std::vector<std::string> &keys, uint32_t rank,
                          std::vector<Result> &results)
 {
-    BatchGetRequest req(keys, rank, GenerateOperateId(rank));
+    const uint64_t operateId = GenerateOperateId(rank);
+    BatchGetRequest req(keys, rank, operateId);
     BatchAllocResponse resp;
     const Result ret = client.SyncCall(req, resp, kRpcTimeoutMs);
     if (ret != MMC_OK) {
@@ -773,6 +825,10 @@ Result DoBatchGetResults(MetaNetClient &client, const std::vector<std::string> &
     }
     if (resp.results_.size() != keys.size()) {
         return MMC_ERROR;
+    }
+    const Result finishRet = FinishBatchRead(client, keys, resp, operateId);
+    if (finishRet != MMC_OK) {
+        return finishRet;
     }
     results = std::move(resp.results_);
     return MMC_OK;
