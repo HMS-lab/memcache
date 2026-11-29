@@ -14,19 +14,22 @@ python -m pip install -e .
 
 ## Common arguments
 
-| Argument                    | Meaning                                                    | Default       |
-| --------------------------- | ---------------------------------------------------------- | ------------- |
-| `--pools COUNT:SIZE,...`    | Allocator groups: `COUNT` pools, each with capacity `SIZE` | `1:20GiB`     |
-| `--lease-ttl-ms MS`         | Lease duration in milliseconds                             | `10000`       |
-| `--min-water-level PERCENT` | Low eviction watermark                                     | `80`          |
-| `--max-water-level PERCENT` | High eviction watermark                                    | `90`          |
-| `--eviction-policy POLICY`  | Eviction policy: `lru` or `sharded_lru`                    | `sharded_lru` |
-| `--lru-shards N`            | Shard count for `sharded_lru`                              | `16`          |
-| `--memory-sample-every N`   | Sample RSS every `N` reads. `0` means initial/final only   | `1`           |
-| `--memory-plot PATH`        | Path for the optional memory and cached-key plots          | `None`        |
-| `--detailed-stats`          | Collect additional metrics (pool, keys, sizes, timings)    | `False`       |
-| `--profile`                 | Collect C++ heap allocations with Heaptrack                | `False`       |
-| `--progress-bar`            | Display a progress bar                                     | `False`       |
+| Argument                      | Meaning                                                       | Default       |
+| ----------------------------- | ------------------------------------------------------------- | ------------- |
+| `--pools COUNT:SIZE,...`      | Allocator groups: `COUNT` pools of capacity `SIZE` each       | `1:20GiB`     |
+| `--lease-ttl-ms MS`           | Lease duration in milliseconds                                | `10000`       |
+| `--min-water-level PERCENT`   | Low eviction watermark                                        | `80`          |
+| `--max-water-level PERCENT`   | High eviction watermark                                       | `90`          |
+| `--eviction-policy POLICY`    | Eviction policy: `lru` or `sharded_lru`                       | `sharded_lru` |
+| `--lru-shards N`              | Shard count for `sharded_lru`                                 | `16`          |
+| `--detailed-stats`            | Collect additional metrics (pool, keys, sizes, timings)       | `False`       |
+| `--memory-plot PATH`          | Path for the optional memory and cached-key plots             | `None`        |
+| `--profile`                   | Collect C++ heap allocations with Heaptrack                   | `False`       |
+| `--latency-sample-interval N` | Group native latency reports by `N` completed reads           | `0`           |
+| `--memory-sample-interval N`  | Sample RSS every `N` completed reads and report each interval | `0`           |
+| `--progress-bar`              | Display a progress bar                                        | `False`       |
+
+An interval of `0` gives the final summary only.
 
 Heaptrack requires a separate installation. Captures are saved in `build/profiles/`.
 
