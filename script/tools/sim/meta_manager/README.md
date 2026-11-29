@@ -14,8 +14,8 @@ python -m pip install -e .
 
 ## Common arguments
 
-| Argument | Meaning | Default |
-| --- | --- | --- |
+| Argument                    | Meaning                                                    | Default       |
+| --------------------------- | ---------------------------------------------------------- | ------------- |
 | `--pools COUNT:SIZE,...`    | Allocator groups: `COUNT` pools, each with capacity `SIZE` | `1:20GiB`     |
 | `--lease-ttl-ms MS`         | Lease duration in milliseconds                             | `10000`       |
 | `--min-water-level PERCENT` | Low eviction watermark                                     | `80`          |
@@ -60,5 +60,6 @@ Heaptrack requires a separate installation. Captures are saved in `build/profile
 
 ```bash
 bash examples/random_example.sh
+bash examples/sequential_example.sh
 bash examples/trace_example.sh
 ```
