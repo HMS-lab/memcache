@@ -394,6 +394,24 @@ public:
         return MMC_OK;
     }
 
+    Result BatchPromote(const std::vector<Key> &keys) override
+    {
+        if (keys.empty()) {
+            return MMC_OK;
+        }
+        // The O(N) sub-lock application/release from Key Promote was reduced to O (1); the lock sequence was the same as Promote (first metaLock_and then lruLock_).
+        MmcReadGuard metaGuard(metaLock_);
+        MmcWriteGuard lruGuard(lruLock_);
+        for (const Key &key : keys) {
+            auto iter = metaMap_.find(key);
+            if (iter == metaMap_.end()) {
+                continue;
+            }
+            UpdateLRULocked(key, iter->second);
+        }
+        return MMC_OK;
+    }
+
     Result Demote(const Key &key) override
     {
         return DemoteInternal(key, nullptr);
@@ -742,6 +760,12 @@ private:
     void UpdateLRU(const Key &key, ValueLruItem &lruItem)
     {
         MmcWriteGuard lockGuard(lruLock_);
+        UpdateLRULocked(key, lruItem);
+    }
+
+    // Batch-up lock achieved: Caller needs to have a metaLock_read lock + lruLock_writing lock, logic fully consistent with UpdateLRU
+    void UpdateLRULocked(const Key &key, ValueLruItem &lruItem)
+    {
         if (lruItem.mediaType_ == MEDIA_NONE) {
             MMC_LOG_DEBUG("Skipped promotion for key=" << key << ", mediaType is NONE (key in transition)");
             return;

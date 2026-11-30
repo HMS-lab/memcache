@@ -1,6 +1,6 @@
 # 环境变量说明
 
-本文档列出 MemCache 使用的所有环境变量及其用途。
+This document lists the core environment variables for MemCache and their uses.
 
 ## 运行时环境变量
 
@@ -11,9 +11,16 @@
 | `MMC_META_CONFIG_PATH` | 无（必填） | MetaService 配置文件路径，指向 `mmc-meta.conf`。未设置时 MetaService 无法启动。 |
 | `MMC_LOCAL_CONFIG_PATH` | 无（必填） | LocalService 配置文件路径，指向 `mmc-local.conf`。LocalService 初始化时读取。 |
 | `MMC_LOCAL_SERVICE_BACKEND_ID` | 无 | kv_event 后端标识（如 Pod IP）。配置项 `ock.mmc.local_service.backend_id` 为空时回退到此值。 |
+| `MMC_LOCAL_SERVICE_NODE_LABEL` | None | The locally configured node_label is used for empty hours. Up to 63 bytes, the start of LocalService too long, failed. |
 | `MMC_LOCAL_SERVICE_ROLE` | `writer` | Node role: `writer` (P side, participates in write distribution) / `memory` (D side, provides memory only). Used when `ock.mmc.local_service.role` is not explicitly configured; meaningful only with `alloc_strategy = local_first`. |
 | `MMC_ENABLE_PER_RANK_METRICS` | 未设置=关闭 | 开启 per-rank Prometheus 指标，取值 `1`/`true`/`ON`/`on`。仅 MetaService 进程生效。 |
 | `MMC_DEVICE_ID` | 设备总数-1 | Python 示例使用的设备 ID，由 `run_all_examples.sh` 自动选择空闲设备并设置。 |
+
+## SSD Cache (UBSIO) environment variable
+
+| 环境变量名 | 默认值 | 说明 |
+|-----------|-------|------|
+| `UBSIO_CONFIG_PATH` | None | The path to the UBSIO configuration file. When the SSD cache is enabled, it usually needs to be set to the same value as MMC_LOCAL_CONFIG_PATH to ensure that the UBSIO module can read the mmc-local.conf file containing the ubsio.* configuration. |
 
 ## HA / K8s 环境变量
 
@@ -40,7 +47,7 @@
 
 以下环境变量在编译构建时读取，用于控制构建行为：
 
-| 环境变量名 | 默认值 | 说明 |
+| Environmental variable name | Default value | Description |
 |-----------|-------|------|
 | `MMC_BUILD_JOBS` | `32` | 并行编译线程数，影响 `make -j` / `ninja -j` 的并行度。 |
 | `PYTHON_HOME` | `/usr/local/python3.11` 或 `/usr/local` | Python 安装路径，用于 pybind11 编译和 wheel 打包。未设置时自动探测。 |

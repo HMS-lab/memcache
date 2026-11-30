@@ -94,6 +94,7 @@ public:
     explicit AccTcpLinkComplex(smem_acc_link_t handle, bool retain);
     ~AccTcpLinkComplex() override;
     uint32_t Id() const;
+    bool GetRemoteIpPort(std::string &ipPort) const;
     void UpCtx(uint64_t value);
     uint64_t UpCtx() const;
     int32_t NonBlockSend(int16_t type, int16_t result, uint32_t sequence, const AccDataBufferPtr &data,

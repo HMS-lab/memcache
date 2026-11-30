@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **Remote server**: An Ascend NPU server with the NPU driver installed.
-- **Local machine**: VS Code with the Remote-SSH extension.
+- **Local Machine**: VS Code + Remote-SSH extension.
 - **Network**: The local machine can SSH to the remote server, and the remote server can access GitCode and Docker images.
 
 ---
@@ -23,7 +23,7 @@ cd memcache
 
 You do not need to start VS Code Server manually on the remote host; VS Code handles this automatically.
 
-**Option A — Connect from the command line** (run in a local terminal)
+**Method A: Command line shortcut connection**(local terminal execution)
 
 ```bash
 code --remote ssh-remote+<your-server-address> /path/to/memcache
@@ -35,13 +35,12 @@ For example:
 code --remote ssh-remote+192.168.1.100 /home/user/memcache
 ```
 
-**Option B — Use the VS Code UI**
+**Method B: VS Code UI**
 
 1. Press `F1` and select `Remote-SSH: Connect to Host...`.
 2. Enter `ssh user@host` or select a host from `~/.ssh/config`.
 3. Enter the server password.
 4. After connecting, select `File > Open Folder...` and choose the `memcache` directory.
-5. Enter the server password when prompted.
 
 > [!NOTE]
 > VS Code automatically installs `vscode-server` on the remote host. The first connection may take several dozen seconds.
@@ -58,14 +57,14 @@ code --remote ssh-remote+192.168.1.100 /home/user/memcache
 > [!NOTE]
 >
 > - The first run pulls `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1-a3` (about 15–20 GB) and may take a while.
-> - The official image is `quay.io/ascend/vllm-ascend:v0.22.1rc1-a3`; the configuration uses a mirror in China to speed up downloads.
-> - For an A2 environment, use `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1`.
+> - The official mirror source is `quay.io/ascend/vllm-ascend:v0.22.1rc1-a3`, and the configuration uses the domestic mirror to speed up downloads.
+> - The A2 environment should be changed to `quay.nju.edu.cn/ascend/vllm-ascend:v0.20.2rc1`.
 
 `postCreateCommand` automatically performs the following steps (`.devcontainer/post_create.sh`):
 
 - Installs Python development dependencies (pre-commit, pytest, pybind11, and others).
 - Initializes the `3rdparty/` submodules.
-- Checks toolchain versions (gcc, cmake, ninja, and python).
+- Version of the certification tool chain (GCC, CMake, ninja, Python).
 - Runs a CMake smoke configuration test.
 - Installs pre-commit hooks.
 
@@ -188,11 +187,11 @@ bash example/benchmark/bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 
 
 ## Frequently asked questions
 
-**Q: Image pulls are too slow or time out.**
+**Q: very slow / Timeout**
 
 `.devcontainer/Dockerfile` is configured to use the `quay.nju.edu.cn` mirror. If you still need a proxy, configure a registry mirror in `/etc/docker/daemon.json` on the remote host.
 
-**Q: `pybind11` cannot be found during the build.**
+**Q: `pybind11` not found at build**
 
 `postCreateCommand` installs it automatically. If you skipped that step, install it manually:
 
@@ -200,16 +199,16 @@ bash example/benchmark/bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 
 pip install pybind11
 ```
 
-**Q: Can I run this without an NPU?**
+**Q: No NPU, can you run?**
 
 No. MemCache depends on the Ascend NPU drivers (`davinci`, `devmm_svm`), and the build will fail without an NPU environment.
 
-**Q: I only want to use Python examples, not C++ examples.**
+**Q: Just use Python without C++ examples**
 
 ```bash
 bash script/run_all_examples.sh --python
 ```
 
-**Q: How do I change the MetaService or LocalService configuration?**
+**Q: MetaService or LocalService configuration needs to be modified**
 
 Edit `config/mmc-meta.conf` and `config/mmc-local.conf`, or use `--meta-config` / `--local-config` to specify custom paths.

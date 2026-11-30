@@ -13,10 +13,10 @@
 #define MF_HYBRID_MMC_SMEM_BM_HELPER_H
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <vector>
 #include "config/mmc_functions.h"
+#include "mmc_logger.h"
 #include "mmc_def.h"
 #include "mmc_types.h"
 #include "smem_bm_def.h"
@@ -65,6 +65,8 @@ public:
             if (!layer.empty()) {
                 const auto layerOpType = TransSingleDataOpType(layer);
                 if (layerOpType == SMEMB_DATA_OP_BUTT) {
+                    MMC_LOG_ERROR("ParseSmemBmProtocol invalid protocol layer, layer: " << layer
+                                                                                        << ", protocol: " << protocol);
                     return MMC_INVALID_PARAM;
                 }
                 dataOpType = static_cast<smem_bm_data_op_type>(dataOpType | layerOpType);
@@ -78,6 +80,7 @@ public:
         }
 
         if (!hasEnabledLayer) {
+            MMC_LOG_ERROR("ParseSmemBmProtocol no enabled protocol layer, protocol: " << protocol);
             return MMC_INVALID_PARAM;
         }
         if (layers.size() > 1U) {
@@ -114,12 +117,14 @@ public:
 
         constexpr uint32_t providerProxyFlagMask = SMEM_BM_FLAG_CREATE_FOR_PROXY | SMEM_BM_FLAG_MULTI_NPU_PROVIDER;
         if ((flags & providerProxyFlagMask) == providerProxyFlagMask) {
+            MMC_LOG_ERROR("Provider and proxy flags are mutually exclusive, flags: 0x" << std::hex << flags);
             return MMC_INVALID_PARAM;
         }
 
         uint32_t derivedFlags = 0;
         if (!IsHostShmCombo(opType)) {
             if ((flags & providerProxyFlagMask) != 0U) {
+                MMC_LOG_ERROR("Role flags set for non host_shm combo protocol, flags: 0x" << std::hex << flags);
                 return MMC_INVALID_PARAM;
             }
             return MMC_OK;
@@ -130,10 +135,14 @@ public:
         } else if (IsProxyConfig(opType, localDRAMSize, localHBMSize)) {
             derivedFlags = SMEM_BM_FLAG_CREATE_FOR_PROXY;
         } else {
+            MMC_LOG_ERROR("Invalid host_shm combo memory config for provider/proxy role, dramSize: "
+                          << localDRAMSize << ", hbmSize: " << localHBMSize);
             return MMC_INVALID_PARAM;
         }
 
         if ((flags & providerProxyFlagMask) != 0U && (flags & providerProxyFlagMask) != derivedFlags) {
+            MMC_LOG_ERROR("Role flags conflict with derived role, flags: 0x" << std::hex << flags << ", derived: 0x"
+                                                                             << derivedFlags);
             return MMC_INVALID_PARAM;
         }
         flags |= derivedFlags;

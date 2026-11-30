@@ -10,17 +10,144 @@
  * See the Mulan PSL v2 for more details.
 */
 
+#include <pybind11/numpy.h>
+
 #include "mmc.h"
 #include "mmc_def.h"
 #include "mmc_ptracer.h"
 #include "mmc_meta_service_process.h"
 #include "common/mmc_functions.h"
+#include "common/mmc_types.h"
 #include "smem_bm_def.h"
 #include "mmc_helper.h"
 #include "pymmc.h"
 
 namespace py = pybind11;
 using namespace ock::mmc;
+
+namespace {
+using I64Array = py::array_t<int64_t, py::array::c_style>;
+
+template<typename T>
+std::vector<T> ToVec(const I64Array &arr)
+{
+    static_assert(sizeof(T) == sizeof(int64_t), "ToVec requires element size equal to int64_t");
+    std::vector<T> out;
+    if (arr.size() > 0) {
+        const T *data = reinterpret_cast<const T *>(arr.data());
+        out.assign(data, data + arr.size());
+    }
+    return out;
+}
+
+template<typename T>
+std::vector<std::vector<T>> ToMatrix(const I64Array &matrix)
+{
+    static_assert(sizeof(T) == sizeof(int64_t), "ToMatrix requires element size equal to int64_t");
+    const size_t rows = static_cast<size_t>(matrix.shape(0));
+    const size_t cols = static_cast<size_t>(matrix.shape(1));
+    const int64_t *data = matrix.data();
+    std::vector<std::vector<T>> out;
+    out.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        std::vector<T> row;
+        if (cols > 0) {
+            const T *rowData = reinterpret_cast<const T *>(data + i * cols);
+            row.assign(rowData, rowData + cols);
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+bool CheckFlatShape(const char *method, const I64Array &buffers, const I64Array &sizes, size_t expectedCount)
+{
+    if (buffers.ndim() != 1 || sizes.ndim() != 1) {
+        MMC_LOG_ERROR(method << ": expected 1-D NumPy arrays, buffer_ptrs ndim=" << buffers.ndim()
+                             << ", sizes ndim=" << sizes.ndim());
+        return false;
+    }
+    if (static_cast<size_t>(buffers.size()) != expectedCount || static_cast<size_t>(sizes.size()) != expectedCount) {
+        MMC_LOG_ERROR(method << ": expected " << expectedCount << " entries in each NumPy array, buffer_ptrs count="
+                             << buffers.size() << ", sizes count=" << sizes.size());
+        return false;
+    }
+    return true;
+}
+
+bool CheckLayersShape(const char *method, const I64Array &bufMat, const I64Array &sizeMat, size_t rows)
+{
+    if (bufMat.ndim() != 2 || sizeMat.ndim() != 2) {
+        MMC_LOG_ERROR(method << ": expected 2-D NumPy arrays, buffer_ptrs ndim=" << bufMat.ndim()
+                             << ", sizes ndim=" << sizeMat.ndim());
+        return false;
+    }
+    if (static_cast<size_t>(bufMat.shape(0)) != rows || static_cast<size_t>(sizeMat.shape(0)) != rows ||
+        bufMat.shape(1) != sizeMat.shape(1)) {
+        MMC_LOG_ERROR(method << ": expected " << rows
+                             << " rows per array and matching layer counts, buffer_ptrs shape=(" << bufMat.shape(0)
+                             << ", " << bufMat.shape(1) << "), sizes shape=(" << sizeMat.shape(0) << ", "
+                             << sizeMat.shape(1) << ")");
+        return false;
+    }
+    return true;
+}
+
+bool CheckSizes(const char *method, const I64Array &sizes)
+{
+    const int64_t *data = sizes.data();
+    for (py::ssize_t i = 0; i < sizes.size(); ++i) {
+        if (data[i] <= 0) {
+            MMC_LOG_ERROR(method << ": expected positive size at flat index " << i << ", got " << data[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool FlattenLayers(const I64Array &gvaArr, const I64Array &bufMat, const I64Array &sizeMat, std::vector<void *> &gvaVec,
+                   std::vector<void *> &bufVec, std::vector<size_t> &sizeVec)
+{
+    constexpr auto method = "batch_copy_layers";
+    if (gvaArr.ndim() != 1) {
+        MMC_LOG_ERROR(method << ": expected 1-D NumPy gva_ptrs, ndim=" << gvaArr.ndim());
+        return false;
+    }
+    const size_t rows = static_cast<size_t>(gvaArr.shape(0));
+    if (!CheckLayersShape(method, bufMat, sizeMat, rows)) {
+        return false;
+    }
+    const size_t cols = static_cast<size_t>(bufMat.shape(1));
+    const size_t total = rows * cols;
+    gvaVec.reserve(total);
+    bufVec.reserve(total);
+    sizeVec.reserve(total);
+    const int64_t *gvaData = gvaArr.data();
+    const int64_t *bufData = bufMat.data();
+    const int64_t *sizeData = sizeMat.data();
+    for (size_t i = 0; i < rows; ++i) {
+        uintptr_t gva = static_cast<uintptr_t>(gvaData[i]);
+        for (size_t j = 0; j < cols; ++j) {
+            const int64_t sizeVal = sizeData[i * cols + j];
+            if (sizeVal <= 0) {
+                MMC_LOG_ERROR(method << ": expected positive size at row " << i << ", layer " << j << ", got "
+                                     << sizeVal);
+                return false;
+            }
+            const size_t size = static_cast<size_t>(sizeVal);
+            if (size > std::numeric_limits<uintptr_t>::max() - gva) {
+                MMC_LOG_ERROR(method << ": GVA offset overflow at row " << i << ", layer " << j << ", size=" << size);
+                return false;
+            }
+            sizeVec.push_back(size);
+            bufVec.push_back(reinterpret_cast<void *>(static_cast<uintptr_t>(bufData[i * cols + j])));
+            gvaVec.push_back(reinterpret_cast<void *>(gva));
+            gva += size;
+        }
+    }
+    return true;
+}
+} // namespace
 
 void DefineMmcStructModule(py::module_ &m)
 {
@@ -81,6 +208,19 @@ void DefineMmcStructModule(py::module_ &m)
                 },
                 R"pbdoc(
              Backend identity for kv_event, e.g. pod IP.
+         )pbdoc")
+            .def_property(
+                "node_label", [](const local_config &cfg) { return std::string(cfg.node_label); },
+                [](local_config &cfg, const std::string &value) {
+                    if (!IsValidNodeLabel(value)) {
+                        throw py::value_error(NODE_LABEL_REQUIREMENT);
+                    }
+                    SafeCopy(value, cfg.node_label, sizeof(cfg.node_label));
+                },
+                R"pbdoc(
+             Node label used by drain jobs, e.g. "node-42-168". One label may cover several ranks
+             (multiple LocalService instances on one machine). Accepts up to 63 UTF-8 bytes without NUL.
+             An empty value falls back to MMC_LOCAL_SERVICE_NODE_LABEL.
          )pbdoc")
             .def_property(
                 "role", [](const local_config &cfg) { return std::string(cfg.role); },
@@ -467,6 +607,11 @@ void DefineMmcStructModule(py::module_ &m)
                 )pbdoc")
             .def_readwrite("lru_type", &mmc_meta_service_config_t::lruType,
                            "Meta LRU type: 0=lru, 1=sharded_lru (default).")
+            .def_readwrite("net_pool_base", &mmc_meta_service_config_t::netPoolBase,
+                           R"pbdoc(
+                    MetaService network async thread pool size. Valid range [4, 256], default 16.
+                    Takes effect only at MetaService start-up; changing it requires a restart.
+                )pbdoc")
             .def_readwrite("lease_ttl_ms", &mmc_meta_service_config_t::leaseTtlMs,
                            R"pbdoc(
                     Default read lease TTL in milliseconds.
@@ -817,6 +962,23 @@ PYBIND11_MODULE(_pymmc, m)
             "Get object data directly into a pre-allocated buffer")
         .def(
             "batch_get_into",
+            [](MmcacheStore &self, const std::vector<std::string> &keys, const I64Array &buffer_ptrs,
+               const I64Array &sizes, const int32_t &direct) {
+                if (!CheckFlatShape("batch_get_into", buffer_ptrs, sizes, keys.size()) ||
+                    !CheckSizes("batch_get_into", sizes)) {
+                    return std::vector<int>(keys.size(), MMC_INVALID_PARAM);
+                }
+                std::vector<void *> buffers = ToVec<void *>(buffer_ptrs);
+                std::vector<size_t> sizeVec = ToVec<size_t>(sizes);
+                py::gil_scoped_release release;
+                return self.BatchGetInto(keys, buffers, sizeVec, direct);
+            },
+            py::arg("keys"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2H),
+            "Get object data directly into pre-allocated buffers for multiple "
+            "keys")
+        .def(
+            "batch_get_into",
             [](MmcacheStore &self, const std::vector<std::string> &keys, const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes, const int32_t &direct) {
                 std::vector<void *> buffers;
@@ -833,6 +995,24 @@ PYBIND11_MODULE(_pymmc, m)
             "keys")
         .def(
             "get_into_layers",
+            [](MmcacheStore &self, const std::string &key, const I64Array &buffer_ptrs, const I64Array &sizes,
+               const int32_t &direct) {
+                if (!CheckFlatShape("get_into_layers", buffer_ptrs, sizes, static_cast<size_t>(buffer_ptrs.size())) ||
+                    !CheckSizes("get_into_layers", sizes)) {
+                    return static_cast<int>(MMC_INVALID_PARAM);
+                }
+                TP_TRACE_BEGIN(TP_MMC_PYBIND_GET_LAYERS);
+                std::vector<void *> buffers = ToVec<void *>(buffer_ptrs);
+                std::vector<size_t> sizeVec = ToVec<size_t>(sizes);
+                py::gil_scoped_release release;
+                auto ret = self.GetIntoLayers(key, buffers, sizeVec, direct);
+                TP_TRACE_END(TP_MMC_PYBIND_GET_LAYERS, 0);
+                return ret;
+            },
+            py::arg("key"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2H))
+        .def(
+            "get_into_layers",
             [](MmcacheStore &self, const std::string &key, const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes, const int32_t &direct) {
                 TP_TRACE_BEGIN(TP_MMC_PYBIND_GET_LAYERS);
@@ -847,6 +1027,24 @@ PYBIND11_MODULE(_pymmc, m)
                 return ret;
             },
             py::arg("key"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2H))
+        .def(
+            "batch_get_into_layers",
+            [](MmcacheStore &self, const std::vector<std::string> &keys, const I64Array &buffer_ptrs,
+               const I64Array &sizes, const int32_t &direct) {
+                if (!CheckLayersShape("batch_get_into_layers", buffer_ptrs, sizes, keys.size()) ||
+                    !CheckSizes("batch_get_into_layers", sizes)) {
+                    return std::vector<int>(keys.size(), MMC_INVALID_PARAM);
+                }
+                std::vector<std::vector<void *>> buffers = ToMatrix<void *>(buffer_ptrs);
+                std::vector<std::vector<size_t>> sizeVec = ToMatrix<size_t>(sizes);
+                TP_TRACE_BEGIN(TP_MMC_PYBIND_BATCH_GET_LAYERS);
+                py::gil_scoped_release release;
+                auto ret = self.BatchGetIntoLayers(keys, buffers, sizeVec, direct);
+                TP_TRACE_END(TP_MMC_PYBIND_BATCH_GET_LAYERS, 0);
+                return ret;
+            },
+            py::arg("keys"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
             py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2H))
         .def(
             "batch_get_into_layers",
@@ -891,6 +1089,23 @@ PYBIND11_MODULE(_pymmc, m)
             "Put object data directly from a pre-allocated buffer")
         .def(
             "batch_put_from",
+            [](MmcacheStore &self, const std::vector<std::string> &keys, const I64Array &buffer_ptrs,
+               const I64Array &sizes, const int32_t &direct, const ReplicateConfig &replicateConfig) {
+                if (!CheckFlatShape("batch_put_from", buffer_ptrs, sizes, keys.size()) ||
+                    !CheckSizes("batch_put_from", sizes)) {
+                    return std::vector<int>(keys.size(), MMC_INVALID_PARAM);
+                }
+                std::vector<void *> buffers = ToVec<void *>(buffer_ptrs);
+                std::vector<size_t> sizeVec = ToVec<size_t>(sizes);
+                py::gil_scoped_release release;
+                return self.BatchPutFrom(keys, buffers, sizeVec, direct, replicateConfig);
+            },
+            py::arg("keys"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_H2G), py::arg("replicateConfig") = defaultConfig,
+            "Put object data directly from pre-allocated buffers for multiple "
+            "keys")
+        .def(
+            "batch_put_from",
             [](MmcacheStore &self, const std::vector<std::string> &keys, const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes, const int32_t &direct, const ReplicateConfig &replicateConfig) {
                 std::vector<void *> buffers;
@@ -907,6 +1122,24 @@ PYBIND11_MODULE(_pymmc, m)
             "keys")
         .def(
             "put_from_layers",
+            [](MmcacheStore &self, const std::string &key, const I64Array &buffer_ptrs, const I64Array &sizes,
+               const int32_t &direct, const ReplicateConfig &replicateConfig) {
+                if (!CheckFlatShape("put_from_layers", buffer_ptrs, sizes, static_cast<size_t>(buffer_ptrs.size())) ||
+                    !CheckSizes("put_from_layers", sizes)) {
+                    return static_cast<int>(MMC_INVALID_PARAM);
+                }
+                TP_TRACE_BEGIN(TP_MMC_PYBIND_PUT_LAYERS);
+                std::vector<void *> buffers = ToVec<void *>(buffer_ptrs);
+                std::vector<size_t> sizeVec = ToVec<size_t>(sizes);
+                py::gil_scoped_release release;
+                auto ret = self.PutFromLayers(key, buffers, sizeVec, direct, replicateConfig);
+                TP_TRACE_END(TP_MMC_PYBIND_PUT_LAYERS, 0);
+                return ret;
+            },
+            py::arg("key"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_H2G), py::arg("replicateConfig") = defaultConfig)
+        .def(
+            "put_from_layers",
             [](MmcacheStore &self, const std::string &key, const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes, const int32_t &direct, const ReplicateConfig &replicateConfig) {
                 TP_TRACE_BEGIN(TP_MMC_PYBIND_PUT_LAYERS);
@@ -921,6 +1154,24 @@ PYBIND11_MODULE(_pymmc, m)
                 return ret;
             },
             py::arg("key"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_H2G), py::arg("replicateConfig") = defaultConfig)
+        .def(
+            "batch_put_from_layers",
+            [](MmcacheStore &self, const std::vector<std::string> &keys, const I64Array &buffer_ptrs,
+               const I64Array &sizes, const int32_t &direct, const ReplicateConfig &replicateConfig) {
+                if (!CheckLayersShape("batch_put_from_layers", buffer_ptrs, sizes, keys.size()) ||
+                    !CheckSizes("batch_put_from_layers", sizes)) {
+                    return std::vector<int>(keys.size(), MMC_INVALID_PARAM);
+                }
+                std::vector<std::vector<void *>> buffers = ToMatrix<void *>(buffer_ptrs);
+                std::vector<std::vector<size_t>> sizeVec = ToMatrix<size_t>(sizes);
+                TP_TRACE_BEGIN(TP_MMC_PYBIND_BATCH_PUT_LAYERS);
+                py::gil_scoped_release release;
+                auto ret = self.BatchPutFromLayers(keys, buffers, sizeVec, direct, replicateConfig);
+                TP_TRACE_END(TP_MMC_PYBIND_BATCH_PUT_LAYERS, 0);
+                return ret;
+            },
+            py::arg("keys"), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
             py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_H2G), py::arg("replicateConfig") = defaultConfig)
         .def(
             "batch_put_from_layers",
@@ -954,6 +1205,26 @@ PYBIND11_MODULE(_pymmc, m)
             py::arg("keys"), py::arg("sizes"), py::arg("media") = 1, py::arg("leaseTtlMs") = 0) // MEDIA_DRAM
         .def(
             "batch_copy",
+            [](MmcacheStore &self, const I64Array &gva_ptrs, const I64Array &buffer_ptrs, const I64Array &sizes,
+               const int32_t &direct, const uint32_t &flag) {
+                if (gva_ptrs.ndim() != 1) {
+                    MMC_LOG_ERROR("batch_copy: expected 1-D NumPy gva_ptrs, ndim=" << gva_ptrs.ndim());
+                    return -1;
+                }
+                if (!CheckFlatShape("batch_copy", buffer_ptrs, sizes, static_cast<size_t>(gva_ptrs.size())) ||
+                    !CheckSizes("batch_copy", sizes)) {
+                    return -1;
+                }
+                std::vector<void *> gvaVec = ToVec<void *>(gva_ptrs);
+                std::vector<void *> bufVec = ToVec<void *>(buffer_ptrs);
+                std::vector<size_t> sizeVec = ToVec<size_t>(sizes);
+                py::gil_scoped_release release;
+                return self.BatchCopy(gvaVec, bufVec, sizeVec, direct, flag);
+            },
+            py::arg("gva_ptrs").noconvert(), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2L), py::arg("flag") = 0U)
+        .def(
+            "batch_copy",
             [](MmcacheStore &self, const std::vector<uintptr_t> &gva_ptrs, const std::vector<uintptr_t> &buffer_ptrs,
                std::vector<size_t> &sizes, const int32_t &direct, const uint32_t &flag) {
                 if (gva_ptrs.size() != buffer_ptrs.size() || gva_ptrs.size() != sizes.size()) {
@@ -970,6 +1241,21 @@ PYBIND11_MODULE(_pymmc, m)
                 return self.BatchCopy(gvaVec, bufVec, sizes, direct, flag);
             },
             py::arg("gva_ptrs"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2L), py::arg("flag") = 0U)
+        .def(
+            "batch_copy_layers",
+            [](MmcacheStore &self, const I64Array &gva_ptrs, const I64Array &buffer_ptrs, const I64Array &sizes,
+               const int32_t &direct, const uint32_t &flag) {
+                std::vector<void *> gvaVec;
+                std::vector<void *> bufVec;
+                std::vector<size_t> sizeVec;
+                if (!FlattenLayers(gva_ptrs, buffer_ptrs, sizes, gvaVec, bufVec, sizeVec)) {
+                    return -1;
+                }
+                py::gil_scoped_release release;
+                return self.BatchCopy(gvaVec, bufVec, sizeVec, direct, flag);
+            },
+            py::arg("gva_ptrs").noconvert(), py::arg("buffer_ptrs").noconvert(), py::arg("sizes").noconvert(),
             py::arg("direct") = static_cast<int32_t>(SMEMB_COPY_G2L), py::arg("flag") = 0U)
         .def(
             "batch_copy_layers",

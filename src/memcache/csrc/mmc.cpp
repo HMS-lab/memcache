@@ -161,6 +161,7 @@ local_config create_default_local_config()
     SafeCopy("tcp://127.0.0.1:5000", cfg.meta_service_url, sizeof(cfg.meta_service_url));
     SafeCopy("tcp://127.0.0.1:6000", cfg.config_store_url, sizeof(cfg.config_store_url));
     SafeCopy("", cfg.backend_id, sizeof(cfg.backend_id));
+    SafeCopy("", cfg.node_label, sizeof(cfg.node_label));
     // Leave empty by default: the configuration layer (ock.mmc.local_service.role) supplies the actual writer default.
     // Otherwise a Python writer default would silently override memory from a configuration file/environment variable.
     SafeCopy("", cfg.role, sizeof(cfg.role));
@@ -193,6 +194,8 @@ std::string local_config_to_string(const local_config &config)
     oss << "  meta_service_url: " << config.meta_service_url << "\n";
     oss << "  config_store_url: " << config.config_store_url << "\n";
     oss << "  backend_id: " << config.backend_id << "\n";
+    const std::string nodeLabel(config.node_label, strnlen(config.node_label, sizeof(config.node_label)));
+    oss << "  node_label: " << nodeLabel << "\n";
     oss << "  role: " << config.role << "\n";
     oss << "  log_level: " << config.log_level << "\n";
     oss << "  world_size: " << config.world_size << "\n";

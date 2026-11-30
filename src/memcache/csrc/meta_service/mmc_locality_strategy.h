@@ -156,9 +156,12 @@ public:
         if (blob != nullptr) {
             blobs.push_back(blob);
         } else {
-            MMC_LOG_ERROR("Cannot force assign allocate blob, allocator rank: "
-                          << location.rank_ << " media type: " << location.mediaType_ << " cannot alloc space");
-            return MMC_ERROR;
+            // Two causes of nulla (the rank remaining space is insufficient / allocator stopped unmounted window) versus caller
+            // Semantic Consistency: This rank is not available. Different from "Rank does not exist/ is wrong" structurally MMC_ERROR,
+            // Whether it is worth a single attempt to distinguish between the sides of the clint (trigger phase-out/section recoverable)
+            MMC_LOG_WARN("Cannot force assign allocate blob, allocator rank: "
+                         << location.rank_ << " media type: " << location.mediaType_ << " cannot alloc space");
+            return MMC_NOT_ENOUGH_MEMORY;
         }
 
         return MMC_OK;
@@ -215,8 +218,9 @@ public:
             }
         }
         if (allocatedCount < allocReq.numBlobs_) {
-            MMC_LOG_ERROR("RandomAssign failed to allocate all blobs. Requested: " << allocReq.numBlobs_);
-            return MMC_ERROR;
+            MMC_LOG_WARN("RandomAssign failed to allocate all blobs. Requested: " << allocReq.numBlobs_
+                                                                                  << ", allocated: " << allocatedCount);
+            return MMC_NOT_ENOUGH_MEMORY; // Sufficient number of candidates and insufficient space: capacity failure, retryable
         }
         return MMC_OK;
     }

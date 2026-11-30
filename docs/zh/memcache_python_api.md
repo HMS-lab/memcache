@@ -41,7 +41,7 @@ pip install memcache_hybrid
 
 ### Interface overview
 
-The Python interface encapsulates the client function of MemCache. Before use, you need to configure and start an independent meta service process.
+The Python interface encapsulates MemCache ' s client functionality and requires pre-use configuration and initiation of an independent MetaService process.
 
 ### MetaConfig class
 
@@ -57,7 +57,7 @@ Create and manage metadata service startup configurations.
 | --------- | ------ | ------- | ------ |
 | meta_service_url | str | "tcp://127.0.0.1:5000" | Metadata service startup address |
 | alloc_strategy | str | "random" | Global allocation strategy: `random` (random) / `arrange` (sequential) / `local_first` (local node first, then cross-node fallback). Managed centrally by MetaService; writers no longer carry individual strategies. |
-| config_store_url | str | "tcp://127.0.0.1:6000" | Config store address |
+| metrics_url | str | "http://127.0.0.1:8000" | Metrics HTTP service address |
 | metrics_url | str | `"http://127.0.0.1:8000"` | Metrics HTTP service address |
 | ha_enable | bool | false | Whether to enable high availability deployment |
 | log_level | str | "info" | Log level: debug, info, warn, error |
@@ -207,8 +207,9 @@ Create and manage client configurations.
 
 | Parameter name | Type | Default value | Description |
 | --------- | ------ | ------- | ------ |
-| meta_service_url | str | "tcp://127.0.0.1:5000" | The URL address of Meta service, in the format of "tcp://192.168.1.1:5000" |
+| meta_service_url | str | "tcp://127.0.0.1:5000" | The URL address of MetaService, in format as "tcp://192.168.1.1:5,000" |
 | backend_id | str | "" | kv_event backend identifier (for example, Pod IP); falls back to `MMC_LOCAL_SERVICE_BACKEND_ID` when empty. |
+| node_label | str | "" | The Drain node label, coded by UTF-8 with a maximum of 63 bytes. Exhaust `ValueError` when it is too long or contains NUL. Empty value back to `MMC_LOCAL_SERVICE_NODE_LABEL`. |
 | role | str | "" | Node role: `writer` (P side, default) / `memory` (D side, provides memory only). An empty value preserves configuration precedence: configuration > environment variable > writer. |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store URL address |
 | log_level | str | "info" | Log level: debug, info, warn, error |
@@ -219,8 +220,8 @@ Create and manage client configurations.
 | hbm_size | str | "0" | HBM space usage |
 | max_dram_size | str | "1TB" | Maximum dram_size among all local processes |
 | max_hbm_size | str | "0" | Maximum value of hbm_size among all local processes |
-| client_retry_milliseconds | int | 0 | Total retry time (milliseconds) when the client requests meta service |
-| client_timeout_seconds | int | 60 | Client request timeout (seconds) |
+| client_retry_milliseconds | int | 0 | Total retry time (ms) when client requests MetaService |
+| client_timeout_seconds | int | 60 | Client requests timeout (seconds) |
 | read_thread_pool_size | int | 4 | Read thread pool size |
 | write_thread_pool_size | int | 4 | Write thread pool size |
 | aggregate_io | bool | true | Whether to enable read/write aggregation |
@@ -374,7 +375,7 @@ Store multiple objects in a single batch operation to increase processing effici
 
 **return value**
 
-`int`: status code (0: success; non-zero: failure error code)
+`int`: Status code (0: success; non-zero: failure error code)
 
 **Example**
 
@@ -411,6 +412,8 @@ Write data from a pre-allocated buffer, suitable for scenarios that require effi
 - Others: failed
 
 #### batch_put_from
+
+`batch_put_from`, `batch_get_into`, `put_from_layers`, `get_into_layers` and `batch_copy` have addresses and length parameters that support one-dimensional NumPy arrays. Batch layer interfaces `batch_put_from_layers`, `batch_get_into_layers` and `batch_copy_layers` have buffer zone addresses of two-dimensional arrays with the same length and one key or GVA for each row. The GVA address for `batch_copy_layers` uses one-dimensional arrays. The NumPy reloads all addresses and length arrays of `int64` arrays of C consecutive layouts, and length elements must be positive.
 
 ```python
 result = store.batch_put_from(keys, buffer_ptrs, sizes, direct=memcache_hybrid.H2G, replicateConfig=defaultConfig)
@@ -779,8 +782,8 @@ Get the data information of the specified key.
 
 **parameter**
 
-- `key`: key of data
-- `flag`: Query flag, the default value of the Python interface is `GET_KEY_INFO_FOR_LAYER_WISE` (LayerWise mode query, recovery from SSD when there is no DRAM).
+- `key`: Keys for data.
+- `flag`: Query sign, the Python interface default value is `GET_KEY_INFO_FOR_LAYER_WISE` (LayerWise mode query, from SSD when no DRAM is available).
 
 **return value**
 
@@ -804,8 +807,8 @@ Obtain data information of multiple keys in batches to improve processing effici
 
 **parameter**
 
-- `keys`: Data key list
-- `flag`: Query flag, the default value of the Python interface is `GET_KEY_INFO_FOR_LAYER_WISE` (LayerWise mode query, recovery from SSD when there is no DRAM).
+- `keys`: List of data keys.
+- `flag`: Query sign, the Python interface default value is `GET_KEY_INFO_FOR_LAYER_WISE` (LayerWise mode query, from SSD when no DRAM is available).
 
 **return value**
 
@@ -875,7 +878,7 @@ assert result == 0
 
 #### GVA related interfaces and constants
 
-#### get_key_info / batch_get_key_info additional instructions
+##### get_key_info / batch_get_key_info Supplementary Note
 
 - The actual signatures of these two interfaces are `store.get_key_info(key, flag=0)` and `store.batch_get_key_info(keys, flag=0)` respectively.
 - `KeyInfo` In addition to `size()`, `loc_list()`, and `type_list()`, `gva_list()` is also provided to return the GVA list corresponding to each blob.
@@ -886,7 +889,7 @@ key_infos = store.batch_get_key_info(keys)
 gvas = key_info.gva_list()
 ```
 
-#### batch_add_lease
+##### batch_add_lease
 
 ```python
 results = store.batch_add_lease(keys, leaseTtlMs=0)
@@ -931,7 +934,7 @@ store.batch_copy(
 store.batch_remove_lease([keys[idx] for idx in valid_indices])
 ```
 
-#### batch_remove_lease
+##### batch_remove_lease
 
 ```python
 ret = store.batch_remove_lease(keys)
@@ -954,7 +957,7 @@ Remove the read leases of multiple keys in batches and clear the corresponding G
 
 After the caller completes the GVA-based read, it should call this interface to explicitly release the read lease established by `batch_add_lease`.
 
-#### batch_alloc
+##### batch_alloc
 
 ```python
 gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
@@ -978,7 +981,7 @@ Apply for global memory for multiple keys in batches and return the starting GVA
 - When allocation fails or the parameters are invalid, the corresponding element is `0`.
 - The caller must filter out both sentinel values before converting to a NumPy integer array, copying data, or sending write-completion notifications.
 
-#### batch_copy
+##### batch_copy
 
 ```python
 result = store.batch_copy(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L, flag=0)
@@ -1008,7 +1011,7 @@ Performs data copies between GVA addresses and local buffers in batches.
 - `0`: Success
 - Others: failed
 
-#### batch_copy_layers
+##### batch_copy_layers
 
 ```python
 result = store.batch_copy_layers(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L, flag=0)
@@ -1021,7 +1024,7 @@ Performs batch copies of hierarchical data between GVA addresses and local buffe
 > [!NOTE] Description
 > Consistent with `batch_copy`, the writing direction only copies data and does not flip the blob state; `batch_write_finish` needs to be called after writing.
 
-**parameter**:
+**Parameters**
 
 - `gva_ptrs`: List of starting GVAs for each object.
 - `buffer_ptrs`: Two-dimensional buffer pointer list, the outer layer corresponds to the object, and the inner layer corresponds to the buffers of each layer of the object.
@@ -1036,7 +1039,7 @@ The outer lengths of `gva_ptrs`, `buffer_ptrs` and `sizes` must be equal, and th
 - `0`: Success
 - Others: failed
 
-#### batch_write_finish
+##### batch_write_finish
 
 ```python
 results = store.batch_write_finish(keys, res)
@@ -1044,22 +1047,22 @@ results = store.batch_write_finish(keys, res)
 
 **Function**
 
-Explicitly notify the meta service that writing for the given key is complete.
+The writing of the visible notification MetaService given key has been completed.
 
 > [!NOTE] Description
 >
-> - The caller must call this interface after the `batch_copy` / `batch_copy_layers` write direction is completed, so that the meta service will flip the corresponding blob from `ALLOCATED` to `READABLE`. After that, other processes can read the data through the `batch_get_key_info` / `batch_copy` read direction.
+> - The caller must call this interface when the `batch_copy`/ `batch_copy_layers` writing direction is completed, so that MetaService will flip the corresponding blob from `ALLOCATED` to `READABLE`, and then other processes will be able to read data in the `batch_get_key_info`/ `batch_copy` reading direction.
 > - For a key that is already at `READABLE`, calling it again is idempotent and returns success directly.
 > - Returns `MMC_UNMATCHED_KEY` for unallocated keys.
 
 **parameter**
 
 - `keys`: The completed key list has been written.
-- `res`: The writing result of each key is the same length as `keys`. `0` means success (corresponding to `MMC_WRITE_OK`, the blob is translated to `READABLE`), non-`0` means failure (corresponding to `MMC_WRITE_FAIL`, the meta service will remove the blob).
+- `res`: with `keys` This is a long story for every key written result.`0` Expression of success (reciprocal) `MMC_WRITE_OK`,blob flipped `READABLE`No, I'm not. `0` Expression of failure (reciprocal) `MMC_WRITE_FAIL`，MetaService The blob is to be removed.
 
 **return value**
 
-- `List[int]`: The same length as `keys`. Each element is the actual update result of the meta service for the key.
+- `List[int]`: The actual update results for this key for each element of MetaService, which is equal to `keys`.
 - `0` indicates success.
 
 > [!NOTE] Typical GVA cross-process reading process:
@@ -1067,7 +1070,7 @@ Explicitly notify the meta service that writing for the given key is complete.
 > - Writing process: `batch_alloc` -> `batch_copy` / `batch_copy_layers` (writing data) -> `batch_write_finish` explicitly notifies the writing completion, and the blob is converted to READABLE.
 > - Read process: `batch_get_key_info(...)` acquires GVA -> `batch_add_lease(...)` adds read lease and prepares GVA read status -> `batch_copy` / `batch_copy_layers` (read) -> `batch_remove_lease(...)` explicitly releases read lease.
 
-#### register_buffer
+##### register_buffer
 
 ```python
 result = store.register_buffer(buffer_ptr, size)
@@ -1082,12 +1085,12 @@ Register a memory buffer for accelerated operation of Device RDMA.
 - `buffer_ptr`: buffer pointer
 - `size`: buffer size
 
-**return value**:
+**Return value**
 
 - `0`: Success
 - Others: failed
 
-#### unregister_buffer
+##### unregister_buffer
 
 ```python
 result = store.unregister_buffer(buffer_ptr, size)
@@ -1295,5 +1298,5 @@ Client replication configuration structure, used to set data replication strateg
 - Supports both synchronous and asynchronous operation modes.
 - Batch operations can significantly improve processing efficiency and are recommended for large-scale data operations.
 - TLS configuration needs to ensure that the certificate path and permissions are correct.
-- The client needs to maintain network connectivity with the meta service.
+- Clients need to maintain network connectivity with MetaService.
 - Setting init_bm to False during initialization will start pure client mode and does not support data reading and writing operations.

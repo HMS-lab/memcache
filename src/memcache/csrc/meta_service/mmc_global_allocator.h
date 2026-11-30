@@ -73,6 +73,21 @@ public:
             allocReq.mediaType_ = static_cast<uint16_t>(GetTopLayerMediumType());
         }
         std::unordered_set<uint32_t> excludeRanks;
+        AppendDrainingRanks(excludeRanks);
+        // ForceAssign does not receive extludeRans (see mMmcLocalityStrategy::ForceAssign) and can only be pre-rejected;
+        // The rest of the flag (ARRANGE/RANDOM/ LOCAL_FIRST) candidate filters were completed by extludeRanks inside InnerAlloc.
+        // You can't refuse here as a whole, otherwise a single candidate for the same node of LOCAL_FIRST will be killed by mistake.
+        if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
+            for (const auto rank : allocReq.preferredRank_) {
+                if (excludeRanks.find(rank) != excludeRanks.end()) {
+                    // returns -3016 (short capacity) instead of MMC_ERROR:drain's workker retrying only -3016 for target,
+                    // "Target rank is automatically converted to another rank when it's marked as driving" during the migration.
+                    // Also block the window where the data is copied to rank, which is no longer moved by anyone.
+                    MMC_LOG_WARN("Alloc rejected: rank " << rank << " is draining, req: " << allocReq);
+                    return MMC_NOT_ENOUGH_MEMORY;
+                }
+            }
+        }
         globalAllocLock_.LockRead();
         // ALLOC_LOCAL_FIRST: HandleAlloc has expanded preferredRank_ to all ranks on the same node.
         if (isLocalFirst) {
@@ -92,6 +107,8 @@ public:
             Free(blobs);
             globalAllocLock_.LockRead();
             excludeRanks.clear();
+            // Back to all ranks randomly avoids driving runk, otherwise the data will be written back to the source node during the drain
+            AppendDrainingRanks(excludeRanks);
             AllocOptions randomReq = allocReq;
             randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
             randomReq.preferredRank_.clear();
@@ -112,7 +129,12 @@ public:
             globalAllocLock_.UnlockRead();
             if (ret != MMC_OK) {
                 Free(blobs);
-                MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+                if (ret == MMC_NOT_ENOUGH_MEMORY) {
+                    // Capacity failed (retryable): the caller retrys/replaces the target and cannot play ERRO here
+                    MMC_LOG_WARN("Simple alloc out of space, ret: " << ret << ", allocReq: " << allocReq);
+                } else {
+                    MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+                }
             }
             return ret;
         }
@@ -365,6 +387,33 @@ public:
             totalSize[i] = totalSize_[i].load(std::memory_order_relaxed);
             usedSize[i] = usedSize_[i].load(std::memory_order_relaxed);
         }
+
+        // Draining rank does not participate in distribution (Alloc skips), but its capacity is in the counter that is still in use above.
+        // If you use it directly to calculate the water level, it'll be in the middle and later stages.
+        // Eviction does not start when the live ranks are full but the global watermark stays low. Writes keep failing with -3016.
+        // So here's the water level of the "distributable pool" where you're taking the water and the actual occupancy from the total.
+        // Use allocatedSize_ (including the actual number of applications for alignment/padding) instead of resetSize_ (the size of the logical content).
+        const auto drainingRanks = GetDrainingRanks();
+        if (drainingRanks.empty()) {
+            return;
+        }
+        globalAllocLock_.LockRead();
+        for (const auto &entry : allocators_) {
+            const auto &location = entry.first;
+            const auto &allocator = entry.second;
+            if (allocator == nullptr || drainingRanks.find(location.rank_) == drainingRanks.end()) {
+                continue;
+            }
+            const int media = static_cast<int>(location.mediaType_);
+            if (media < 0 || media >= MEDIA_NONE) {
+                continue;
+            }
+            const auto usage = allocator->GetUsageInfo(); // {capacity_, allocatedSize_}
+            // The counter is similar. It's saturated, so it doesn't have to be negative.
+            totalSize[media] = totalSize[media] > usage.first ? totalSize[media] - usage.first : 0;
+            usedSize[media] = usedSize[media] > usage.second ? usedSize[media] - usage.second : 0;
+        }
+        globalAllocLock_.UnlockRead();
     }
 
     uint64_t GetFreeSpace(MediaType type)
@@ -637,7 +686,71 @@ public:
         return maxAlignedSize_.load(std::memory_order_relaxed);
     }
 
+    /**
+     * @brief set a shipment of runks as draining: drain these runks no longer participate in distribution (Alloc skips)
+     * @param ranks [in] rank list, repeat/do not exist safe
+     */
+    void StartDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        drainingRanks_.insert(ranks.begin(), ranks.end());
+    }
+
+    /**
+     * @brief atoms collects a shipment of runks to be drain: return to what is really received this time (not previously in the draining collection).
+     *        The same rank is only taken from the same caller to avoid moving the same copies.
+     *        semantic equivalent to "rinding rank + mark them as drawing", but check with mark
+     *        Finish within the same lock and there are no windows that read the old collection on both calls.
+     */
+    std::vector<uint32_t> TryStartDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        std::vector<uint32_t> claimed;
+        claimed.reserve(ranks.size());
+        for (const auto rank : ranks) {
+            if (drainingRanks_.insert(rank).second) { // second=false means it's been taken away by another
+                claimed.push_back(rank);
+            }
+        }
+        return claimed;
+    }
+
+    /**
+     * @brief clears the driving tag for the specified rank
+     */
+    void StopDraining(const std::vector<uint32_t> &ranks)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        for (const auto rank : ranks) {
+            drainingRanks_.erase(rank);
+        }
+    }
+
+    /**
+     * @brief whether or not it is in the drawing state
+     */
+    bool IsDraining(uint32_t rank) const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        return drainingRanks_.find(rank) != drainingRanks_.end();
+    }
+
+    /**
+     * @brief Current drawing rank snapshot (used when drinking source selected)
+     */
+    std::unordered_set<uint32_t> GetDrainingRanks() const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        return drainingRanks_;
+    }
+
 private:
+    void AppendDrainingRanks(std::unordered_set<uint32_t> &excludeRanks) const
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        excludeRanks.insert(drainingRanks_.begin(), drainingRanks_.end());
+    }
+
     static void SubSat(std::atomic<uint64_t> &value, uint64_t delta)
     {
         uint64_t current = value.load(std::memory_order_relaxed);
@@ -690,6 +803,9 @@ private:
     std::atomic<bool> enableMaxValueMode_{false};
     MmcAllocators allocators_;
     ReadWriteLock globalAllocLock_;
+    // Rank collections not allowed to be distributed during the dry; separate a small lock from the global AllocLock_ to avoid the distribution of heat path locks
+    mutable std::mutex drainingMutex_;
+    std::unordered_set<uint32_t> drainingRanks_;
     // Approximate per-media usage, updated on the allocation/free hot path so
     // watermark checks no longer need to lock and walk every rank allocator.
     std::atomic<uint64_t> usedSize_[MEDIA_NONE]{};

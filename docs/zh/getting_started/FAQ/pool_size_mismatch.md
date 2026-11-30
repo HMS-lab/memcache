@@ -2,17 +2,17 @@
 
 ## Symptoms
 
-Different pool sizes across nodes cause LocalService processes to fail during startup and mmap. Initialization logs include:
+Size is not consistent with the different nodes, multiple local processes failed to start, mamap failed, and the initialization logs were printed as follows:
 
-```ini
+```output
 AddVaInfo failed: address overlap
 ```
 
 ## Root Causes
 
-1. LocalService processes use different `ock.mmc.local_service.max.dram.size` or `ock.mmc.local_service.max.hbm.size` values. For example, process A sets `ock.mmc.local_service.max.dram.size` to 1 GB while B sets it to 2 GB.
+1. The configuration parameters for each local process `ock.mmc.local_service.max.dram.size` and `ock.mmc.local_service.max.hbm.size` are not consistent, e.g. for A process `ock.mmc.local_service.max.dram.size` set to 1GB and B process `ock.mmc.local_service.max.dram.size` set to 2GB.
 
-2. Maximum DRAM/HBM sizes are unset or zero, while `ock.mmc.local_service.dram.size` or `ock.mmc.local_service.hbm.size` differs across processes. For example, A sets its HBM size to 1 GB while B sets it to 2 GB or leaves it unset.
+2, `ock.mmc.local_service.max.dram.size` and `ock.mmc.local_service.max.hbm.size` are not set or set to zero; different local processes `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` configurations are different, such as A Process `ock.mmc.local_service.hbm.size` set to 1GB, B Process `ock.mmc.local_service.hbm.size` set to 2GB or not set.
 
 ## Solutions
 

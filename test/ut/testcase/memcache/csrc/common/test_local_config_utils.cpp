@@ -131,6 +131,7 @@ TEST_F(TestLocalConfigUtils, LocalConfigToStringReturnsExpectedFormat)
                                  "  meta_service_url: tcp://10.0.0.1:5000\n"
                                  "  config_store_url: tcp://10.0.0.2:6000\n"
                                  "  backend_id: 10.0.0.99\n"
+                                 "  node_label: \n"
                                  "  role: writer\n"
                                  "  log_level: debug\n"
                                  "  world_size: 8\n"

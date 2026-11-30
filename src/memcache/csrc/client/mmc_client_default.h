@@ -14,7 +14,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <memory>
 #include <thread>
 
 #include "mmc_common_includes.h"
@@ -201,7 +200,7 @@ private:
     Result RegisterBatchAllocBlobs(const std::string &key, const std::vector<MmcMemBlobDesc> &blobs, uint64_t operateId,
                                    uintptr_t &gva);
     void WaitFeatures(std::vector<std::tuple<uint32_t, uint32_t, std::future<int32_t>>> &futures,
-                      std::vector<int> &batchResult);
+                      std::vector<int> &batchResult, const std::vector<size_t> &sortedNdsIndices = {});
     Result SyncUpdateState(const BatchUpdateRequest &updateRequest, const std::string &opName,
                            BatchUpdateResponse &updateResponse);
     void AsyncUpdateState(BatchUpdateRequest &updateRequest, const std::string &opName);
@@ -223,18 +222,9 @@ private:
     Result ExecuteConcurrently(const std::vector<void *> &gvas, const std::vector<void *> &buffers,
                                const std::vector<size_t> &sizes, bool isPut, MediaType mediaType, size_t chunkSize);
 
-    // UBS IO相关数据结构，保留供后续 SSD→DRAM 回暖使用
-    struct UbsIoBatchGetData {
-        const std::vector<std::string> &keys;
-        const std::vector<MmcBufferArray> &bufArrs;
-        std::vector<int> &batchResult;
-        std::vector<std::string> &ubsIoKeys;
-        std::vector<void *> &bufs;
-        std::vector<std::string> &fallbackKeys;
-        std::vector<mmc_buffer> &fallbackBuffers;
-    };
-
-    void ProcessUbsIoBatchGetWithHBM(UbsIoBatchGetData &data);
+    void ProcessNdsDirectRead(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
+                              std::vector<int> &batchResult, const std::vector<size_t> &ndsIndices,
+                              const std::vector<uint8_t> &slots = {});
 
 private:
     static std::mutex gClientHandlerMtx;
@@ -274,9 +264,12 @@ uint32_t MmcClientDefault::RankId(const affinity_policy &policy)
 
 // Retry is allowed for -2017 (propagated by MemFabric: GVA registration missing or unmounted).
 bool IsHybmCopyRetryable(Result ret);
+// -3016 (no space/target rank unmounting window when assigned) retry: re-test rounds emptyed prefered to switch nodes,
+// And the pool is full of CheckAndEvict, which triggers the phase-out by water level, and retrys with greater probability of distribution success.
+bool IsAllocOomRetryable(Result ret);
+// The total number of rounds is subject to the MAX_PUT_RETRY_TIMES ceiling.
 std::vector<size_t> CollectPutRetryKeys(const std::vector<int> &batchResult);
-// Return true only if all RPCs in this round succeeded and retryable keys remain (copy errors are not in DoBatchPut's
-// return value).
+// This round of RPCs is successful only (copy/ partition error not returned DoBatchPut) and returns true when there is still a key to try again.
 bool ShouldContinuePutRetry(Result roundRet, const std::vector<size_t> &retryIndices);
 using MmcClientDefaultPtr = MmcRef<MmcClientDefault>;
 } // namespace mmc

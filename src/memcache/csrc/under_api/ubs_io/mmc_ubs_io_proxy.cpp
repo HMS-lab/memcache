@@ -10,10 +10,10 @@
  * See the Mulan PSL v2 for more details.
 */
 #include <algorithm>
-#include <numeric>
 #include <vector>
 #include <cstdint>
 #include <string>
+#include "mmc_last_error.h"
 #include "mmc_logger.h"
 #include "mmc_ptracer.h"
 #include "dl_ubsio_api.h"
@@ -117,16 +117,17 @@ Result MmcUbsIoProxy::InitUbsIo(int32_t deviceId, const std::string &confPath)
         return result;
     }
 
-    UbsioUnderFsType underFsType = UBSIO_UNDERFS_NONE;
-    result = DlUbsioApi::UbsioGetUnderFsType(underFsType);
+    UbsioInitInfo info{};
+    result = DlUbsioApi::UbsioGetInitInfo(info);
     if (result != MMC_OK) {
-        MMC_LOG_WARN("Failed to query UBSIO UnderFS type, use NONE, ret=" << result);
-        underFsType = UBSIO_UNDERFS_NONE;
+        MMC_LOG_WARN("Failed to query UBSIO initialization info, ret=" << result);
+        info = {};
     }
 
-    ssdMetadataSeparated_ = underFsType == UBSIO_UNDERFS_SHARED;
+    slot_ = info.ndsEnable != 0 ? info.slot : 0;
+    ssdMetadataSeparated_ = info.underFsType == UBSIO_UNDERFS_SHARED;
     started_ = true;
-    MMC_LOG_TRACE("InitUbsIo success, deviceId=" << deviceId << ", underFsType=" << underFsType);
+    MMC_LOG_TRACE("InitUbsIo success, deviceId=" << deviceId << ", underFsType=" << info.underFsType);
     return MMC_OK;
 }
 
@@ -136,6 +137,7 @@ void MmcUbsIoProxy::DestroyUbsIo()
         DlUbsioApi::CleanupLibrary();
         started_ = false;
         ssdMetadataSeparated_ = false;
+        slot_ = 0;
         MMC_LOG_TRACE("DestroyUbsIo completed");
     }
 }
@@ -325,7 +327,8 @@ Result MmcUbsIoProxy::BatchGet(const std::vector<std::string> &keys, void **bufs
 
 Result MmcUbsIoProxy::BatchGetWithHBM(const std::vector<std::string> &keys,
                                       std::vector<std::vector<void *>> &npuBufAddrs,
-                                      std::vector<std::vector<size_t>> &npuBufLengths, std::vector<int> &results)
+                                      std::vector<std::vector<size_t>> &npuBufLengths, std::vector<int> &results,
+                                      const std::vector<uint8_t> &slots)
 {
     MMC_ASSERT_LOG_AND_RETURN(started_, "started_ = " << started_, MMC_NOT_INITIALIZED);
     MMC_ASSERT_LOG_AND_RETURN(!keys.empty(), "keys are empty", MMC_INVALID_PARAM);
@@ -333,44 +336,43 @@ Result MmcUbsIoProxy::BatchGetWithHBM(const std::vector<std::string> &keys,
                               "keys.size() = " << keys.size() << ", npuBufAddrs.size() = " << npuBufAddrs.size()
                                                << ", npuBufLengths.size() = " << npuBufLengths.size(),
                               MMC_INVALID_PARAM);
-    uint32_t lengthsRows = keys.size();
-    uint32_t lengthsCols = npuBufAddrs[0].size();
-    for (uint32_t i = 1; i < lengthsRows; i++) {
-        MMC_ASSERT_LOG_AND_RETURN(lengthsCols == npuBufAddrs[i].size(),
-                                  "lengthsCols = " << lengthsCols << ", npuBufAddrs[" << i
-                                                   << "].size() = " << npuBufAddrs[i].size(),
-                                  MMC_INVALID_PARAM);
-    }
-    const uint32_t keysCount = static_cast<uint32_t>(keys.size());
-    std::vector<const char *> keyPtrs;
-    keyPtrs.reserve(keysCount);
-    for (const auto &key : keys) {
-        keyPtrs.emplace_back(key.c_str());
-    }
-    void ***bufs = new (std::nothrow) void **[lengthsRows];
-    if (bufs == nullptr) {
-        MMC_LOG_ERROR("alloc buf failed");
-        return MMC_ERROR;
-    }
-    size_t **lengths = new (std::nothrow) size_t *[lengthsRows];
-    if (lengths == nullptr) {
-        MMC_LOG_ERROR("alloc length failed");
-        delete[] bufs;
-        return MMC_ERROR;
-    }
-    for (uint32_t i = 0; i < lengthsRows; i++) {
-        bufs[i] = npuBufAddrs[i].data();
-        lengths[i] = npuBufLengths[i].data();
+    MMC_ASSERT_LOG_AND_RETURN(keys.size() == results.size(),
+                              "keys.size() = " << keys.size() << ", results.size() = " << results.size(),
+                              MMC_INVALID_PARAM);
+
+    MMC_VALIDATE_RETURN(FileSlot() != 0, "LocalFS NDS route unavailable", MMC_SSD_NOT_AVAILABLE);
+    MMC_VALIDATE_RETURN(slots.size() == keys.size() && keys.size() <= UINT32_MAX, "Invalid LocalFS NDS batch size",
+                        MMC_INVALID_PARAM);
+
+    std::vector<const char *> keyPtrs(keys.size());
+    std::vector<void *const *> bufferRows(keys.size());
+    std::vector<const size_t *> lengthRows(keys.size());
+    std::vector<uint32_t> iovCounts(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto count = npuBufAddrs[i].size();
+        if (slots[i] == 0 || slots[i] > MAX_LOCAL_FILE_SLOT || count == 0 || count != npuBufLengths[i].size() ||
+            count > UINT32_MAX) {
+            return MMC_INVALID_PARAM;
+        }
+        keyPtrs[i] = keys[i].c_str();
+        bufferRows[i] = npuBufAddrs[i].data();
+        lengthRows[i] = npuBufLengths[i].data();
+        iovCounts[i] = static_cast<uint32_t>(count);
     }
 
-    uint32_t flags = 0;
-    TP_TRACE_BEGIN(TP_MMC_UBS_IO_BATCH_GET);
-    int32_t ret = DlUbsioApi::UbsioBatchGetWithHBM(keyPtrs.data(), keysCount, bufs, lengths, lengthsRows, lengthsCols,
-                                                   results.data(), flags);
-    TP_TRACE_END(TP_MMC_UBS_IO_BATCH_GET, ret);
-    delete[] bufs;
-    delete[] lengths;
-    return ret;
+    const auto ret =
+        DlUbsioApi::UbsioBatchGetWithHBM(keyPtrs.data(), static_cast<uint32_t>(keys.size()), slots.data(),
+                                         bufferRows.data(), lengthRows.data(), iovCounts.data(), results.data());
+    if (ret != 0) {
+        return NormalizeUbsioCallResult(ret);
+    }
+    for (auto &result : results) {
+        if (result >= 0) {
+            result = result == static_cast<int>(UbsioCacheError::INVALID_PARAM) ? MMC_INVALID_PARAM
+                                                                                : NormalizeUbsioItemResult(result);
+        }
+    }
+    return MMC_OK;
 }
 
 Result MmcUbsIoProxy::BatchGetFree(void **bufs, int keysCount)
@@ -475,6 +477,18 @@ Result MmcUbsIoProxy::BatchStat(const std::vector<std::string> &keys, std::vecto
         results[index] = NormalizeUbsioItemResult(stats[index].result);
     }
     return MMC_OK;
+}
+
+Result MmcUbsIoProxy::RegisterMem(void *addr, size_t length)
+{
+    MMC_ASSERT_LOG_AND_RETURN(started_, "started_ = " << started_, MMC_NOT_INITIALIZED);
+    return DlUbsioApi::UbsioRegisterMem(addr, length);
+}
+
+Result MmcUbsIoProxy::UnregisterMem(void *addr, size_t length)
+{
+    MMC_ASSERT_LOG_AND_RETURN(started_, "started_ = " << started_, MMC_NOT_INITIALIZED);
+    return DlUbsioApi::UbsioUnregisterMem(addr, length);
 }
 } // namespace mmc
 } // namespace ock

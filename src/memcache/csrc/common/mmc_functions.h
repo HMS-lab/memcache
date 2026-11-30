@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <random>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -157,6 +158,14 @@ inline int ValidatePathNotSymlink(const char *path)
     return MMC_OK;
 }
 
+// The registration buffer reserves one byte for the terminating NUL.
+inline bool IsValidNodeLabel(const std::string &label)
+{
+    return label.size() < PROTOCOL_SIZE && label.find('\0') == std::string::npos;
+}
+
+inline constexpr char NODE_LABEL_REQUIREMENT[] = "node label must be at most 63 bytes and contain no NUL";
+
 inline void SafeCopy(const std::string &src, char *dst, const size_t dstSize)
 {
     if (dst == nullptr || dstSize == 0) {
@@ -243,6 +252,33 @@ inline std::string FormatUsageHuman(uint64_t usedBytes, uint64_t totalBytes)
     percent << std::fixed << std::setprecision(kPercentDecimalPlaces)
             << kPercentScale * static_cast<double>(usedBytes) / static_cast<double>(totalBytes);
     return text + " (" + percent.str() + "%)";
+}
+
+/**
+ * @brief Generates a uuid string in 8-4-4-4-12 format.
+ * uuid for @return 36 characters, e. g. " 3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73 "
+ */
+inline std::string GenerateUUID()
+{
+    constexpr int kUuidGroupCount = 5;
+    constexpr int kUuidHeadLen = 8;
+    constexpr int kUuidMidLen = 4;
+    constexpr int kUuidTailLen = 12;
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+
+    thread_local std::mt19937_64 rng{std::random_device{}()};
+    std::string uuid;
+    uuid.reserve(36);
+    for (int group = 0; group < kUuidGroupCount; ++group) {
+        const int len = (group == 0) ? kUuidHeadLen : (group == kUuidGroupCount - 1 ? kUuidTailLen : kUuidMidLen);
+        if (group != 0) {
+            uuid.push_back('-');
+        }
+        for (int i = 0; i < len; ++i) {
+            uuid.push_back(kHexDigits[rng() & 0xF]);
+        }
+    }
+    return uuid;
 }
 
 // bit ops

@@ -2,9 +2,43 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 GLM-4.7 系列是智谱的高智能模型，面向 **Agentic Coding** 场景强化了编码能力、长程任务规划与工具协同，并在多个公开基准的当期榜单中取得开源模型中的出色表现。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+Both A2 nodes run examples of P/D hybrid reasoning, using**Integrated deployment**LocalService loads and contributes to DRAM with the vLLM process, all examples are connected to the same MetaService, using `device_rdma` for cross-node KV Cache transfer; requests are received directly from the vLLM instance without requesting a forwarding agent.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph N1["Node 1 (A2)"]
+        V1["vLLM hybrid instance <br/> built-in LocalService (device_rdma) <br/>dram.size = 80GB"]:::vllm
+    end
+    subgraph N2["Node 2 (A2)"]
+        V2["vLLM hybrid instance <br/> built-in LocalService (device_rdma) <br/>dram.size = 80GB"]:::vllm
+    end
+    M["MetaService process <br/> deployed at any node"]:::meta
+    V1 -- "meta_service_url" --> M
+    V2 -- "meta_service_url" --> M
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["Integration deployment (per card process) <br/> vLLM process embedded LocalService contribution memory <br/>Q3QX = contribution per process (per card)"]:::vllm
+        LG2["MetaService"]:::meta
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | Two nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
 
 ## 环境说明
 
@@ -16,7 +50,7 @@ GLM-4.7 系列是智谱的高智能模型，面向 **Agentic Coding** 场景强�
 
 ## 部署
 
-本文部署以 [GLM-4.7_vLLM-ascend](https://ai.gitcode.com/Ascend-SACT/GLM-4.7_vLLM-ascend/tree/main) 中提供的环境和脚本为基线
+This deployment uses the environment and scripts from [GLM-4.7_vLLM-ascend](https://ai.gitcode.com/Ascend-SACT/GLM-4.7_vLLM-ascend/tree/main).
 
 【CANN软件】CANN 8.5
 
@@ -32,7 +66,7 @@ vllm                              0.14.1+empty               /vllm-workspace/vll
 vllm_ascend                       0.14.0rc2.dev68+gf55ded242 /vllm-workspace/vllm-ascend
 ```
 
-### 1. 安装MF
+### 1. Install MemFabric
 
 在线安装：
 
@@ -43,15 +77,13 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 如果因网络原因无法在线安装，可以在 [PyPI · The Python Package Index](https://pypi.org/) 下载安装包离线安装。
 
-安装其他非正式发布版可以直接源码编译安装，参考官方文档即可
-
-[memcache/doc/install_run.md](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md)
+Installation of other non-official release versions for direct source compilation, reference [Official Compiled Document](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md).
 
 ### 2. 修改配置文件
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下
+On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -59,7 +91,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService集�
 
 #### MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf
+Select any node to start the node as MetaService, and modify the configuration to the IP of lock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url, saving it as mmc-meta.conf.
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -77,7 +109,7 @@ ock.mmc.log_level = info
 
 #### LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，根据实际情况修改IP和内存容量
+Prepare mmc-local.conf configuration files at each node to adapt IP and memory capacity to the actual situation.
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -89,9 +121,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## 使用卡侧RDMA网络传输协议 是A2集群典型配置
 ock.mmc.local_service.protocol = device_rdma
 
@@ -99,14 +128,14 @@ ock.mmc.local_service.protocol = device_rdma
 ock.mmc.local_service.dram.size = 80GB
 ```
 
-更多配置可以参考官方文档 <https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md>
+More configurations for reference[Official documents](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md).
 
 ### 3. 准备vLLM服务启动脚本
 
-node0
+**node0**
 
 ```shell
-local_ip="61.47.16.106"
+local_ip="<NODE0_IP>"
 nic_name="enp189s0f0"
 
 export HCCL_IF_IP=$local_ip
@@ -143,7 +172,7 @@ vllm serve /data/GLM-4.7-w8a8/ \
     --tensor-parallel-size 8 \
     --data_parallel_size 2 \
     --data-parallel-size-local 1 \
-    --data-parallel-address 61.47.16.106 \
+    --data-parallel-address <NODE0_IP> \
     --data-parallel-rpc-port 13345  \
     --seed 1024 \
     --served-model-name GLM-4.7-w8a8 \
@@ -169,11 +198,11 @@ vllm serve /data/GLM-4.7-w8a8/ \
 
 ```
 
-node1
+**node1**
 
 ```shell
-local_ip="61.47.16.107"
-nic_name="enp189s0f0"
+local_ip="<NODE1_IP>" # Change to actual online card IP
+nic_name="enp189s0f0" # Change to actual webcard name
 
 export HCCL_IF_IP=$local_ip
 
@@ -211,7 +240,7 @@ vllm serve /data/GLM-4.7-w8a8/ \
     --data_parallel_size 2 \
     --data-parallel-size-local 1 \
     --data-parallel-start-rank 1 \
-    --data-parallel-address 61.47.16.106 \
+    --data-parallel-address <NODE1_IP> \
     --data-parallel-rpc-port 13345  \
     --seed 1024 \
     --served-model-name GLM-4.7-w8a8 \
@@ -239,12 +268,12 @@ vllm serve /data/GLM-4.7-w8a8/ \
 
 **需要根据环境做相应修改的包括：**
 
-- local_ip：本机IP地址
-- nic_name：本地网卡名称
-- data-parallel-address：都写DP并行的主节点IP
-- 权重路径
+- local_ip: Local IP address.
+- nic_name: Local card name.
+- data-parallel-address: both write the IP of the DP parallel main node.
+- Weight path.
 
-**相比基线脚本，启用MF时仅涉及以下两点变化**
+**Compared to the baseline script, the MF is enabled only with the following two changes:**
 
 1. 添加了环境变量导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
 
@@ -267,20 +296,20 @@ vllm serve /data/GLM-4.7-w8a8/ \
 
 ### 4. 拉起服务
 
-首先需要拉起MetaService元数据管理服务
+First, there is the need to pull up the MetaService metadata management service.
 
 ```shell
 export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 
-然后使用脚本拉起推理服务，等待启动完成即可
+Scripts are then used to pull up the reasoning service and wait until the start is complete.
 
 ## 测试
 
-推荐使用vLLM官方多轮会话测试工具 [vllm/benchmarks/multi_turn/README.md at main · vllm-project/vllm](https://github.com/vllm-project/vllm/blob/main/benchmarks/multi_turn/README.md)
+Recommended VLLM official multi-wheel session test tool [vllm/benchmarks/multi_turn/README.md at main · vllm-project/vllm](https://github.com/vllm-project/vllm/blob/main/benchmarks/multi_turn/README.md).
 
-在generate_multi_turn.json中可以配置对话数量、轮数、每轮输入输出等关键参数，这里以下面第一组数据为例
+Key parameters, such as the number of dialogues, the number of rounds, the output per round, can be configured in generate_multi_turn.json, for example, using the following first set of data:
 
 ```json
 {
@@ -311,19 +340,21 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 }
 ```
 
-使用如下命令启动测试
+Start the test with the following command:
 
 ```shell
 python benchmark_serving_multi_turn.py \
     --model /data/GLM-4.7-w8a8/ \
     --served-model-name GLM-4.7-w8a8 \
     --input-file generate_multi_turn.json \
-    --num-clients 8 \                        # 并发数
+    --num-clients 8 \
     --max-active-conversations 16 \
     --no-early-stop \
     --request-timeout-sec 600 \
     -u http://<ip>:<port>                    # 推理服务启动的ip port
 ```
+
+Where `--num-clients` is the number of simultaneous rounds.
 
 **A2双机实测结果**
 
@@ -336,24 +367,22 @@ python benchmark_serving_multi_turn.py \
 | disable | 40   | 4096     | 1024     | 8    | 20       | 27.85%    | /          | 15090.55       | 107.69         | 5130.660   |
 | enable  | 40   | 4096     | 1024     | 8    | 20       | 23.1%     | 60.85%     | 4253.99        | 48.70          | 2210.721   |
 
-平均TTFT下降幅度可达60%~70%
+The average TTFT decline can be as high as 60 ~70%.
 
 ## 指标观察
 
-收集vLLM日志中的如下指标数据，可以绘制出运行指标变化趋势
+The collection of data for the following indicators in the vLLM log allows for the mapping of trends in operational indicators.
 
 ```text
 GPU KV cache usage: XX%, Prefix cache hit rate: XX%, External prefix cache hit rate: XX%
 ```
 
-![metrics-trend.png](https://raw.gitcode.com/user-images/assets/7672915/b3ec1e88-c776-453e-9fec-8909a7321f54/metrics-trend.png 'metrics-trend.png')
+![A three-stage shift in GPU KV Cache usage and HBM hit rate, DRAM hit rate with sequence growth](https://raw.gitcode.com/user-images/assets/7672915/b3ec1e88-c776-453e-9fec-8909a7321f54/metrics-trend.png 'metrics-trend.png')
 
-分析：
+**Analysis**
 
-第一阶段，随序列长度逐渐提升，GPU KV Cache使用率和HBM命中率同步提升
-
-第二阶段，GPU KV Cache使用率达到90%以上，Device侧缓存的prefix cache被释放，此时表现为 HBM命中率开始下滑（如果开启了内存池此时DRAM命中率开始提升）
-
-第三阶段，GPU KV Cache使用率维持在90%以上，HBM命中率接近0，DRAM命中率持续提升
+- In the first phase, the usage rate of GPU KV Cache and the hit rate of HBM were increased in step with the length of the sequence.
+- In the second phase, the use of GPU KV Cache reached more than 90 per cent, and Prefix Cache, a cache on the side of Device, was released, at a time when the HBM hit rate began to decline (dRAM hit rate started to rise when the memory pool was opened).
+- Phase III, GPU KV Cache remained at more than 90 per cent, HBM was close to zero and DRAM continued to increase.
 
 外部命中率越高，性能收益越明显。

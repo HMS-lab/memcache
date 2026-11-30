@@ -169,6 +169,96 @@ public:
         return metaMangerPtr_->CleanSsdBlobs(rank);
     }
 
+    // rank registry: registered rank description for LocalService (node_label / backend_id / medium / story)
+    Result RegisterRank(uint32_t rank, const std::string &nodeLabel, const std::string &backendId,
+                        const std::vector<uint16_t> &mediaTypes, bool storageEnabled, const std::string &role = "")
+    {
+        return metaMangerPtr_->RegisterRank(rank, nodeLabel, backendId, mediaTypes, storageEnabled, role);
+    }
+
+    Result UnregisterRank(uint32_t rank)
+    {
+        return metaMangerPtr_->UnregisterRank(rank);
+    }
+
+    Result ResolveRanksByNodeLabel(const std::string &value, std::vector<uint32_t> &ranks) const
+    {
+        return metaMangerPtr_->ResolveRanksByNodeLabel(value, ranks);
+    }
+
+    Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const
+    {
+        return metaMangerPtr_->GetRegisteredRanks(ranks);
+    }
+
+    // Node Kisses and Distribution (local_first): Two-way tables and distribution tables are in manager
+
+    std::vector<uint32_t> GetDrainingRanks() const
+    {
+        if (metaMangerPtr_ == nullptr) {
+            return {};
+        }
+        return metaMangerPtr_->GetDrainingRanks();
+    }
+
+    Result SubmitDrain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks,
+                       uint32_t concurrency, std::string &drainId)
+    {
+        if (metaMangerPtr_ == nullptr) {
+            return MMC_ERROR;
+        }
+        return metaMangerPtr_->SubmitDrain(dstRanks, srcRanks, concurrency, drainId);
+    }
+
+    std::vector<std::shared_ptr<MmcDrainStats>> GetDrainStats() const
+    {
+        if (metaMangerPtr_ == nullptr) {
+            return {};
+        }
+        return metaMangerPtr_->GetDrainStats();
+    }
+
+    std::shared_ptr<MmcDrainStats> GetDrainStats(const std::string &drainId) const
+    {
+        if (metaMangerPtr_ == nullptr) {
+            return nullptr;
+        }
+        return metaMangerPtr_->GetDrainStats(drainId);
+    }
+
+    Result CancelDrain(const std::string &drainId)
+    {
+        if (metaMangerPtr_ == nullptr) {
+            return MMC_ERROR;
+        }
+        return metaMangerPtr_->CancelDrain(drainId);
+    }
+
+    void ExpandLocalFirstRanks(AllocOptions &options, uint32_t callerRank)
+    {
+        if (metaMangerPtr_ != nullptr) {
+            metaMangerPtr_->ExpandLocalFirstRanks(options, callerRank);
+        }
+    }
+
+    // kv_event:runtime in manager, service forwards only leader/standby switches
+    void SetKvEventPublishActive(bool active)
+    {
+        if (metaMangerPtr_ != nullptr) {
+            metaMangerPtr_->SetKvEventPublishActive(active);
+        }
+    }
+
+    bool KvEventsEnabled() const
+    {
+        return metaMangerPtr_ != nullptr && metaMangerPtr_->KvEventsEnabled();
+    }
+
+    kv_event::KvEventStats GetKvEventStats() const
+    {
+        return metaMangerPtr_ == nullptr ? kv_event::KvEventStats{} : metaMangerPtr_->GetKvEventStats();
+    }
+
     Result ExistKey(const IsExistRequest &req, IsExistResponse &resp);
 
     Result BatchExistKey(const BatchIsExistRequest &req, BatchIsExistResponse &resp);

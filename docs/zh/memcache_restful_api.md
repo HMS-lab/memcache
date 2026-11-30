@@ -292,10 +292,16 @@ memcache_evict_operations_total 0
 # HELP memcache_evict_running Whether eviction (GC) is currently running (1=yes, 0=no)
 # TYPE memcache_evict_running gauge
 memcache_evict_running 0
+# HELP memcache_flush_blobs_total Total number of blobs flushed to SSD asynchronously
+# TYPE memcache_flush_blobs_total counter
+memcache_flush_blobs_total 0
+# HELP memcache_flush_bytes_total Total bytes flushed to SSD asynchronously
+# TYPE memcache_flush_bytes_total counter
+memcache_flush_bytes_total 0
 # HELP memcache_get_hits_dram_total Total number of Get hits served from DRAM
 # TYPE memcache_get_hits_dram_total counter
 memcache_get_hits_dram_total 0
-# HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (rewarm)
+# HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (direct read or rewarm)
 # TYPE memcache_get_hits_ssd_total counter
 memcache_get_hits_ssd_total 0
 # HELP memcache_rewarm_total Total number of SSD->DRAM rewarm operations
@@ -425,11 +431,11 @@ The following table explains each item in order of output.
 | `memcache_<op>_failures_total` | counter | — | `MmcMetaMetricSnapshot::<op>FailureCount` | `<op>` Number of failures (real errors, including `MMC_DUPLICATED_OBJECT`); support per-rank |
 | `memcache_<op>_not_found_total` | counter | — | `MmcMetaMetricSnapshot::<op>NotFoundCount` | `<op>` Number of misses (`MMC_UNMATCHED_KEY`), not included in failure; only `get`/`batch_get`/`remove`/`batch_remove`/`update_state`/`batch_update_state`/`query`/`batch_query`/`exist_key`/`batch_exist_key` output; supports per-rank |
 | `memcache_evict_operations_total` | counter | — | `MmcMetaMetricSnapshot::evictCount` | Total number of eviction operations; supports per-rank |
-| `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | Whether the elimination (GC) is being performed (1=yes, 0=no) |
+| `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | Whether eviction is running (1 = yes, 0 = no) |
 | `memcache_flush_blobs_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | Asynchronous flush The total number of blobs written to SSD; supports per-rank |
 | `memcache_flush_bytes_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | Asynchronous flush The total number of bytes written to SSD; supports per-rank |
 | `memcache_get_hits_dram_total` | counter | — | `MmcMetaMetricSnapshot::getHitDramCount` | Get The number of keys returned by directly hitting the readable block (HBM/DRAM) without triggering warm-up; supports per-rank |
-| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Get The number of keys returned by the temperature recovery target block after hitting the SSD and the recovery is successful; recovery failures are not counted (counted into `rewarm_failed_total`); support per-rank |
+| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Number of SSD Get hits that obtained a direct-read lease or successfully moved the key back to memory. Available per rank. |
 | `memcache_rewarm_total` | counter | — | `MmcMetaMetricSnapshot::rewarmCount` | Total number of SSD→DRAM rewarming operations; support per-rank |
 | `memcache_rewarm_failed_total` | counter | — | `MmcMetaMetricSnapshot::rewarmFailCount` | Number of failed warm-up operations; supports per-rank |
 | `memcache_rewarm_bytes_total` | counter | — | `MmcMetaMetricSnapshot::rewarmBytesCount` | Cumulative number of recovery bytes; supports per-rank |
@@ -518,7 +524,7 @@ keys=2 evict=0 rewarm=0 rewarm_fail=0 rewarm_bytes_total=0 rewarm_bytes_current=
 | format | `key=value` string separated by spaces, field order is fixed | Statistical summary interface contract |
 | Successful example fields | Successful example should contain all fields of the current contract | Statistical summary interface contract |
 | Fixed field order | in this order: `keys`,`evict`,`rewarm`,`rewarm_fail`,`rewarm_bytes_total`,`rewarm_bytes_current`,`flush_blobs`,`flush_bytes`,`get_hit_dram`,`get_hit_ssd`,`query_hit_keys`,`hbm_used`,`dram_used`,`ssd_used`,`alloc_req`,`alloc_success`,`alloc_fail`,`batch_alloc_req`,`batch_alloc_success`,`batch_alloc_fail`,`get_req`,`get_success`,`get_fail`,`get_not_found`,`batch_get_req`,`batch_get_success`,`batch_get_fail`,`batch_get_not_found`,`remove_req`,`remove_success`,`remove_fail`,`remove_not_found`,`batch_remove_req`,`batch_remove_success`,`batch_remove_fail`,`batch_remove_not_found`,`remove_all_req`,`remove_all_success`,`remove_all_fail`,`update_state_req`,`update_state_success`,`update_state_fail`,`update_state_not_found`,`batch_update_state_req`,`batch_update_state_success`,`batch_update_state_fail`,`batch_update_state_not_found`,`query_req`,`query_success`,`query_fail`,`query_not_found`,`batch_query_req`,`batch_query_success`,`batch_query_fail`,`batch_query_not_found`,`get_all_keys_req`,`get_all_keys_success`,`get_all_keys_fail`,`exist_key_req`,`exist_key_success`,`exist_key_fail`,`exist_key_not_found`,`batch_exist_key_req`,`batch_exist_key_success`,`batch_exist_key_fail`,`batch_exist_key_not_found`,`mount_req`,`mount_success`,`mount_fail`,`unmount_req`,`unmount_success`,`unmount_fail` | Statistical summary interface contract |
-| capacity field | `hbm_used` / `dram_used` / `ssd_used` use `used/total (xx.xx%)`. Capacities use human-readable base-1024 units (`B`/`KiB`/`MiB`/`GiB`/`TiB`/`PiB`/`EiB`), with one decimal place for values below 10 and whole numbers otherwise. Utilization has two decimal places. When `total` is 0 (no SSD configured), the output is `0B/0B` without a percentage. For exact byte counts, use `memcache_total_capacity_bytes` / `memcache_allocated_bytes` from `/metrics`. | Statistics summary interface contract |
+| Capacity fields | `hbm_used`, `dram_used`, and `ssd_used` use `used/total (xx.xx%)`. The capacity units are `B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`, and `EiB` (base 1024). Values below 10 show one decimal place and other values are rounded to integers. Utilization shows two decimal places. If capacity is zero (for example, SSD is unconfigured), the value is `0B/0B` without a percentage. For exact bytes use `memcache_total_capacity_bytes` and `memcache_allocated_bytes` from `/metrics`. | Stats summary response format |
 | per-rank field | When `MmcMetaMetricManager::IsPerRankEnabled()` is turned on, the per-rank field is appended in the form of `<base>_by_rank_<rank>=<val>` after the above fixed field (each rank One item), covering evictions/warming/flush/hits: `evict_by_rank`, `get_hit_dram_by_rank`, `get_hit_ssd_by_rank`, `rewarm_by_rank`, `rewarm_fail_by_rank`, `rewarm_bytes_by_rank`, `rewarm_bytes_current_by_rank`, `flush_blobs_by_rank`, `flush_bytes_by_rank`| per-rank statistical contract |
 | Result semantics | `*_success` indicates `MMC_OK`; `*_fail` indicates a real error (including `MMC_DUPLICATED_OBJECT`); `*_not_found` indicates `MMC_UNMATCHED_KEY` and is excluded from failures. Batch fields count API calls, while batch sub-operations also contribute to the corresponding non-batch fields. For a batch call, real errors take precedence; increment Batch `*_not_found` only when there is no real error and a sub-operation returns `MMC_UNMATCHED_KEY`. | Statistical summary interface contract |
 | placeholder value strategy | Fields that currently cannot provide real values ​​are still retained in the success body, and `0`, `0B/0B` or null value placeholders can be used | Downgrade rule |
@@ -538,7 +544,7 @@ The following table explains field by field in output order.
 | `flush_blobs` | uint | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | Asynchronous flush Total number of blobs written to SSD |
 | `flush_bytes` | uint (bytes) | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | Asynchronous flush Total number of bytes written to SSD |
 | `get_hit_dram` | uint | `MmcMetaMetricSnapshot::getHitDramCount` | Get The number of keys returned by directly hitting the readable block (HBM/DRAM) without triggering recovery |
-| `get_hit_ssd` | uint | `MmcMetaMetricSnapshot::getHitSsdCount` | Get The number of keys returned by the rewarming target block after the SSD is hit and the rewarming is successful; the rewarming failure is not counted (counted into `rewarm_fail`) |
+| `get_hit_ssd` | uint | `MmcMetaMetricSnapshot::getHitSsdCount` | Number of SSD Get hits that obtained a direct-read lease or successfully moved the key back to memory |
 | `query_hit_keys` | uint | `MmcMetaMetricSnapshot::queryHitKeysCount` | Number of keys for which Query/BatchQuery successfully returns a valid query result |
 | `hbm_used` | `used/total (xx.xx%)` (human-readable, e.g. `360KiB/5.0GiB (0.01%)`) | `RestUsageSnapshot`(hbm) | HBM used/total capacity and utilization |
 | `dram_used` | `used/total (xx.xx%)` (human-readable, e.g. `26GiB/4.1TiB (0.62%)`) | `RestUsageSnapshot`(dram) | DRAM used/total capacity and utilization |
@@ -1255,21 +1261,53 @@ curl "http://127.0.0.1:8000/query_segment?segment=rank-0-hbm"
 
 ### Purpose
 
-The target contract is to return a single-line text summary in a fixed field order; the current source code has not yet been implemented according to this contract.
+Drain all HBM and DRAM replicas registered under the source `node_label` to target nodes. This asynchronous endpoint returns `status=submitted` immediately. MetaService runs the migration in the background. Poll `GET /api/v1/drain_jobs/query` for progress and results.
 
 ### curl
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs"
+curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs" \
+  -H "Content-Type: application/json" \
+  -d '{"node_label": "node-a", "target_node_labels": ["node-b"]}'
 ```
 
 ### Request parameters
 
-none
+Request body (`application/json`)
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `node_label` | String | Yes | Nonempty source label. Must exactly match the registered label, use at most 63 UTF-8 bytes, and contain no NUL. |
+| `target_node_labels` | Array[String] | No | Target labels, each at most 63 UTF-8 bytes with no NUL. MetaService selects the targets automatically if the field is omitted, `null`, or empty. |
+| `max_concurrency` | Integer | No | Maximum concurrent migrations for this job. Defaults to 8 when omitted or `null`. Values below 1 are treated as 1. Maximum value is `UINT32_MAX`. All jobs share 16 migration threads. |
+
+A label can match multiple ranks. MetaService takes the union of matches and uses the valid targets if some labels have no matches. For each memory tier, it excludes source ranks and ranks already draining. Workers drop any target that starts draining during the job and try other candidates. If every candidate becomes unavailable, the migration counts as a failure.
 
 ### Successful Examples
 
-None; the current version of this interface does not provide successful return.
+`application/json; charset=utf-8`：
+
+```json
+{
+  "success": true,
+  "status": "submitted",
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+  "src_ranks": [1],
+  "dst_ranks": [2]
+}
+```
+
+Successful submission returns a job ID. Poll the endpoint in section 19 for status and migration progress. Terminal states are `done`, `failed`, and `cancelled`.
+
+**Explanation**
+
+| Field | Meaning | Source |
+|---|---|---|
+| `success` | Whether submission succeeded | Standard response format |
+| `status` | `submitted` on success | Endpoint |
+| `drain_id` | Job UUID used to query progress and statistics in section 19 | `MmcDrainStats::id` |
+| `src_ranks` | Ranks to drain | Matched from `node_label` |
+| `dst_ranks` | Target ranks. Empty when MetaService selects them automatically. | Matched from `target_node_labels` |
 
 ### Error example
 
@@ -1278,7 +1316,7 @@ None; the current version of this interface does not provide successful return.
 ```json
 {
   "success": false,
-  "error_message": "Not supported",
+  "error_message": "Missing or invalid 'node_label' in request body",
   "timestamp": 0
 }
 ```
@@ -1287,41 +1325,110 @@ None; the current version of this interface does not provide successful return.
 
 | Field | Meaning | Source |
 |---|---|---|
-| `success` | Whether the request is successful; the interface currently returns `false` | "Not implemented, unified error format" requirement |
-| `error_message` | Actual error reason; the interface is currently `Not supported` | The interface convention is not implemented |
-| `timestamp` | Timestamp field in error return format | Unified error format |
+| `success` | Always `false` | Standard error format |
+| `error_message` | Reason for failure | Endpoint |
+| `timestamp` | Time the error response was generated | Standard error format |
 
-## 19 `GET /api/v1/drain_jobs/query?job_id=...`
+| Scenario | HTTP Status Code | `error_message` |
+|---|---|---|
+| Request body is not valid JSON | 400 | `Invalid JSON body` |
+| `node_label` is missing or empty | 400 | `Missing or invalid 'node_label' in request body` |
+| `target_node_labels` is not a string array | 400 | `'target_node_labels' must be an array of strings` |
+| `max_concurrency` is not an integer or exceeds `UINT32_MAX` | 400 | `'max_concurrency' must be an integer no greater than UINT32_MAX` |
+| A source or target label exceeds 63 bytes or contains NUL | 400 | `node label must be at most 63 bytes and contain no NUL` |
+| No rank matches the source label | 400 | `no rank matches node_label[<label>]` |
+| No rank matches any specified target label | 400 | `no rank matches target_node_labels` |
+| MetaService is unavailable or encounters a runtime error | 200 | For example, `meta service unavailable` |
+
+If source and target ranks overlap, submission can return HTTP 200 and the background job can subsequently become `failed`. Use the query endpoint for migration results.
+
+## 19 `GET /api/v1/drain_jobs/query`
 
 ### Purpose
 
-The target contract is to return a single-line text summary in a fixed field order; the current source code has not yet been implemented according to this contract.
+Query the ranks currently draining and the status and statistics of asynchronous Drain jobs.
+
+MetaService stores job records in memory and clears them on restart. Query a job by `drain_id`. Frozen ranks remain draining after completion or cancellation until the entire rank is unregistered.
 
 ### curl
 
 ```bash
-curl "http://127.0.0.1:8000/api/v1/drain_jobs/query?job_id=job_1"
+# Query the job using the drain_id returned at submission (recommended).
+curl "http://127.0.0.1:8000/api/v1/drain_jobs/query?drain_id=3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"
+# Omit drain_id to return all jobs.
+curl "http://127.0.0.1:8000/api/v1/drain_jobs/query"
 ```
 
 ### Request parameters
 
 | Parameter name | Type | Required | Description |
 |---|---|---|---|
-| `job_id` | String | Yes | drain job identification |
+| `drain_id` | String | No | Job UUID returned by `POST /api/v1/drain_jobs`. When provided, the endpoint returns that job only, or HTTP 404 if it cannot find it. |
 
 ### Successful Examples
 
-None; the current version of this interface does not provide successful return.
+For a single `drain_id`, each statistic is a top-level field.
 
-### Error example
+```json
+{
+  "success": true,
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+  "status": "done",
+  "total_keys": 8,
+  "successful_keys": 8,
+  "skipped_keys": 0,
+  "failed_keys": 0,
+  "oom_keys": 0,
+  "cancelled_keys": 0,
+  "total_blobs": 8,
+  "moved_blobs": 8,
+  "moved_bytes": 8388608
+}
+```
 
-`application/json; charset=utf-8`:
+An unknown `drain_id` returns **404 Not Found**.
 
 ```json
 {
   "success": false,
-  "error_message": "Not supported",
-  "timestamp": 0
+  "error_message": "drain job not found, drain_id=3f2a9c1d-...",
+  "timestamp": 1794368042
+}
+```
+
+Omit `drain_id` to list all jobs.
+
+```json
+{
+  "success": true,
+  "draining_ranks": [1],
+  "count": 1,
+  "drains": [
+    {
+      "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
+      "status": "done",
+      "total_keys": 8,
+      "successful_keys": 8,
+      "skipped_keys": 0,
+      "failed_keys": 0,
+      "oom_keys": 0,
+      "cancelled_keys": 0,
+      "total_blobs": 8,
+      "moved_blobs": 8,
+      "moved_bytes": 8388608
+    }
+  ]
+}
+```
+
+Example with no recorded jobs and no draining ranks
+
+```json
+{
+  "success": true,
+  "draining_ranks": [],
+  "count": 0,
+  "drains": []
 }
 ```
 
@@ -1329,51 +1436,66 @@ None; the current version of this interface does not provide successful return.
 
 | Field | Meaning | Source |
 |---|---|---|
-| `success` | Whether the request is successful; the interface currently returns `false` | "Not implemented, unified error format" requirement |
-| `error_message` | Actual error reason; the interface is currently `Not supported` | The interface convention is not implemented |
-| `timestamp` | Timestamp field in error return format | Unified error format |
+| `success` | Whether the request succeeded | Standard response format |
+| `draining_ranks` | Current draining ranks in ascending order | `MmcGlobalAllocator::GetDrainingRanks` |
+| `count` | Number of draining ranks | Length of `draining_ranks` |
+| `drain_id` | Job UUID. A top-level field when querying a single job. | `MmcDrainStats::id` |
+| `status` | `submitted` means queued or running. `done` means the migration process finished. `failed` means the job failed. `cancelled` means the job stopped after cancellation. | `MmcDrainStats::status` |
+| `total_keys` / `total_blobs` | Keys and blobs scheduled for migration, counting source HBM and DRAM replicas only | Snapshot and migration plan |
+| `moved_blobs` / `moved_bytes` | Blobs and bytes already moved, available while the job runs | Migration progress |
+| `successful_keys` | Keys whose planned replicas all migrated | Final totals |
+| `skipped_keys` | Keys skipped because source replicas disappeared or for similar reasons | Final totals |
+| `failed_keys` | Keys that failed for reasons other than insufficient space, such as no eligible target or a copy error | Final totals |
+| `oom_keys` | Keys that remained unmigrated for lack of space after evicting cold replicas in LRU order on target and draining ranks and retrying | Final totals |
+| `cancelled_keys` | Keys with replicas whose first attempt or subsequent out-of-memory retry did not run because the job was cancelled | Final totals |
+| `drains` | Status and statistics for all jobs. Returned only when `drain_id` is omitted. | `MmcMetaManager::GetDrainStats` |
 
-## 20 `POST /api/v1/drain_jobs/cancel?job_id=...`
+A job can reach `done` with nonzero `failed_keys` or `oom_keys`. When a job completes or is cancelled, each scheduled key falls into one outcome category. Successfully transferred replicas contribute to `moved_blobs` and `moved_bytes`.
+
+## 20 `POST /api/v1/drain_jobs/cancel`
 
 ### Purpose
 
-The current version does not implement this interface; it returns a unified error format, and the actual `error_message` is `Not supported`.
+Set the cancellation flag on a running Drain job and return immediately. Workers check the flag before taking the next blob. Replicas already migrated stay in place. Frozen source ranks remain draining until the entire rank is unregistered.
 
 ### curl
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs/cancel?job_id=job_1"
+curl -X POST "http://127.0.0.1:8000/api/v1/drain_jobs/cancel" \
+  -H "Content-Type: application/json" \
+  -d '{"drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"}'
 ```
 
 ### Request parameters
 
-| Parameter name | Type | Required | Description |
+Request body (`application/json`)
+
+| Field | Type | Required | Description |
 |---|---|---|---|
-| `job_id` | String | Yes | drain job identification |
+| `drain_id` | String | Yes | UUID returned by `POST /api/v1/drain_jobs` for the job to cancel |
 
 ### Successful Examples
-
-None; the current version of this interface does not provide successful return.
-
-### Error example
 
 `application/json; charset=utf-8`:
 
 ```json
 {
-  "success": false,
-  "error_message": "Not supported",
-  "timestamp": 0
+  "success": true,
+  "status": "cancelling",
+  "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73"
 }
 ```
 
-**Explanation**
+`cancelling` indicates acceptance of the request. Poll the query endpoint in section 19 until the job reaches a terminal state. In-flight blob attempts and RPCs finish first. If cancellation stops the migration, the query returns `cancelled`.
 
-| Field | Meaning | Source |
+### Example of error
+
+| Scenario | HTTP Status Code | `error_message` |
 |---|---|---|
-| `success` | Whether the request is successful; the interface currently returns `false` | "Not implemented, unified error format" requirement |
-| `error_message` | Actual error reason; the interface is currently `Not supported` | The interface convention is not implemented |
-| `timestamp` | Timestamp field in error return format | Unified error format |
+| Request body is not valid JSON | 400 | `Invalid JSON body` |
+| `drain_id` is missing or empty | 400 | `Missing or invalid 'drain_id' in request body` |
+| Unknown `drain_id` | 404 | `drain job not found, drain_id=<uuid>` |
+| Job has already reached `done`, `failed`, or `cancelled` | 409 | `drain job already finished, drain_id=<uuid>` |
 
 ## 21 `GET /api/v1/segments/status?segment=...`
 
@@ -1920,7 +2042,7 @@ curl "http://127.0.0.1:8000/api/v1/mf/cluster_status?unstable=true"
 
 ### Request parameters
 
-| Parameter | Type | Required | Description |
+| Parameters         | Type     | Selected | Description                                                                                      |
 |------------|--------|----|---------------------------------------------------------------------------------------------|
 | `unstable` | string | No | Only the exact value `true` adds `unstableLinks` details and, if truncated, `unstableTruncated` to `groupManager`. Other values are equivalent to omitting the parameter. |
 
@@ -1992,7 +2114,7 @@ Server-level fields:
 | `server.worldSize` | Agreed cluster size, fixed when the first rank connects. Before it is fixed, the value is `4294967295` (`UINT32_MAX`); serialization as `-1` is deferred. |
 | `server.listen` | Config store server listening address (`ip:port`) |
 | `server.backendAliveRanks` | Live ranks at the backend layer, in ascending order |
-| `server.aliveRanks` | Live ranks at the connection layer, in ascending order. A mismatch with `backendAliveRanks` indicates a partially failed state where the connection exists but the backend is dead. |
+| `server.aliveRanks`        | Rank set (up-sequence); non-conformity with `backendAliveRanks` is "connected but backend dead" half-dead                    |
 | `server.reconnectedRanks` | Ranks that have reconnected since startup |
 | `server.lastHeartbeat[]` | Heartbeat freshness per rank: `{"rank": uint, "sinceLastMs": int64}`. The interval is in milliseconds since the last heartbeat; entries are sorted by rank in ascending order. |
 | `groupManager` | `null` when this process has no group manager |
@@ -2027,7 +2149,7 @@ Each entry contains:
 
 **Output size limit**: `unstableLinks` contains at most **256** entries (`kUnstableLinksMaxEntries`, defined in
 MemFabric `smem_tcp_config_store_server.h`). Excess entries are truncated after sorting by `(retry descending, elapsedMs descending)`
-(links most likely to be stuck come first). The response adds `"unstableTruncated": <number of omitted entries>` only when truncation occurs.
+(most likely to be in front of the line of death) and add `"unstableTruncated": <omitted count>` to the response (only when cut-off actually occurs).
 This limit is part of the public behavior contract; changes require a documentation update.
 
 Example fields added to `groupManager` with `?unstable=true`:

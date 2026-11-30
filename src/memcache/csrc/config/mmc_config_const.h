@@ -42,6 +42,8 @@ constexpr auto OCK_MMC_META_LRU_TYPE = std::make_pair("ock.mmc.meta_service.lru_
 constexpr auto OCK_MMC_META_NET_POOL_BASE =
     std::make_pair("ock.mmc.meta_service.net_pool_base", MMC_DEFAULT_META_NET_POOL_BASE);
 constexpr auto OKC_MMC_LOCAL_SERVICE_BACKEND_ID = std::make_pair("ock.mmc.local_service.backend_id", "");
+// Node tag for the dry: one label corresponds to 1~N rank (symphony examples) and rank id is still empty if not configured
+constexpr auto OKC_MMC_LOCAL_SERVICE_NODE_LABEL = std::make_pair("ock.mmc.local_service.node_label", "");
 // GC eviction yield: periodically sleep during eviction loop to release the write lock,
 // allowing blocked Put/Get/Exist requests to acquire the lock and execute.
 // yieldInterval=0 disables yield (backward compatible). Recommended: interval=100, duration=100us.

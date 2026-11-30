@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace ock {
 namespace mmc {
@@ -70,6 +71,37 @@ Result CheckLeaseDeadlines(const std::vector<uint64_t> &localLeaseDeadlineMsVec)
     }
     return MMC_OK;
 }
+
+struct NdsReadArgs {
+    std::vector<std::string> keys;
+    std::vector<std::vector<void *>> buffers;
+    std::vector<std::vector<size_t>> lengths;
+    std::vector<uint8_t> ownerSlots;
+};
+
+NdsReadArgs PrepareNdsReadArgs(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
+                               const std::vector<size_t> &indices, const std::vector<uint8_t> &slots)
+{
+    NdsReadArgs args;
+    args.keys.reserve(indices.size());
+    args.buffers.reserve(indices.size());
+    args.lengths.reserve(indices.size());
+    args.ownerSlots.reserve(indices.size());
+    for (size_t idx : indices) {
+        args.keys.push_back(keys[idx]);
+        args.ownerSlots.push_back(slots.empty() ? 0 : slots[idx]);
+        const auto &keyBuffers = bufArrs[idx].Buffers();
+        auto &addresses = args.buffers.emplace_back();
+        auto &lengths = args.lengths.emplace_back();
+        addresses.reserve(keyBuffers.size());
+        lengths.reserve(keyBuffers.size());
+        for (const auto &buffer : keyBuffers) {
+            addresses.push_back(reinterpret_cast<void *>(buffer.addr + buffer.offset));
+            lengths.push_back(buffer.len);
+        }
+    }
+    return args;
+}
 } // namespace
 
 constexpr int CLIENT_THREAD_COUNT = 2;
@@ -82,6 +114,9 @@ constexpr uint32_t GVA_LEASE_CLEANUP_INTERVAL_SECONDS = 1U;
 constexpr uint32_t CLIENT_METRIC_REPORT_INTERVAL_SECONDS = 30U;
 constexpr uint64_t PROMOTE_INTERVAL_MS = 500;
 constexpr int32_t MAX_PUT_RETRY_TIMES = 2;
+// Wait before retrying an allocation that returned -3016. CheckAndEvict triggers asynchronous eviction at the
+// high watermark, so this delay gives eviction time to free space. Only capacity failures incur the delay.
+constexpr int32_t kAllocOomRetryBackoffMs = 50;
 
 MmcClientDefault *MmcClientDefault::gClientHandler = nullptr;
 std::mutex MmcClientDefault::gClientHandlerMtx;
@@ -99,6 +134,11 @@ Result MmcClientDefault::Start(const mmc_client_config_t &config)
     MMC_ASSERT_LOG_AND_RETURN(bmProxy_ != nullptr, "bmProxy_ is nullptr", MMC_MALLOC_FAILED);
     rankId_ = bmProxy_->RankId();
     bmInitialized_ = bmProxy_->IsReady();
+
+    ubsIoProxy_ = MmcUbsIoProxyFactory::GetInstance("ubsIoProxyDefault");
+    if (ubsIoProxy_ == nullptr) {
+        MMC_LOG_WARN("ubsIoProxy_ is nullptr, NDS direct read will be unavailable");
+    }
 
     threadPool_ = MmcMakeRef<MmcThreadPool>("client_pool", 1);
     MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -435,9 +475,10 @@ Result MmcClientDefault::BatchPut(const std::vector<std::string> &keys, const st
     // DoBatchPut assigns batchResult centrally; an early return on alloc RPC failure preserves the caller's values.
     auto ret = DoBatchPut(keys, bufArrs, options, flags, batchResult);
 
-    // Defensive retry: -2017 means the GVA registration is missing or unmounted. WRITE_FAIL released the failed keys,
-    // so allocation and writing can be retried. Clear preferredLocalServiceIDs to switch nodes; retry only if all RPCs
-    // succeeded.
+    // -2017 means the GVA registration is missing or unmounted. WRITE_FAIL already released the failed keys.
+    // -3016 means the requested tier ran out of space or the target rank was unmounted during allocation.
+    // Clear the preferred ranks to try another node. If the pool is full, back off to let eviction free space.
+    // Retry only if all RPCs in the round succeeded.
     for (int32_t retryRound = 1; retryRound <= MAX_PUT_RETRY_TIMES; ++retryRound) {
         const std::vector<size_t> retryIndices = CollectPutRetryKeys(batchResult);
         if (!ShouldContinuePutRetry(ret, retryIndices)) {
@@ -454,13 +495,24 @@ Result MmcClientDefault::BatchPut(const std::vector<std::string> &keys, const st
             retryKeys.push_back(keys[index]);
             retryBufArrs.push_back(bufArrs[index]);
         }
-        MMC_LOG_WARN("client " << name_ << " batch put " << retryKeys.size() << " keys copy failed, retry round "
+        MMC_LOG_WARN("client " << name_ << " batch put " << retryKeys.size() << " keys retryable failed, retry round "
                                << retryRound << "/" << MAX_PUT_RETRY_TIMES);
+        // Allow eviction to free space after an allocation failure. Copy failures can retry immediately.
+        for (size_t index : retryIndices) {
+            if (IsAllocOomRetryable(batchResult[index])) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kAllocOomRetryBackoffMs));
+                break;
+            }
+        }
         mmc_put_options retryOptions = options;
         std::fill(std::begin(retryOptions.preferredLocalServiceIDs), std::end(retryOptions.preferredLocalServiceIDs),
                   -1);
-        // Keep the initial -2017: an early return on alloc RPC failure during retry must preserve the original failure.
-        std::vector<int> retryResult(retryKeys.size(), SMEM_BM_GVA_NOT_FOUND);
+        // Preserve each key’s original error if the retry allocation RPC returns early.
+        // A key that returned -2017 or -3016 keeps that status in this case.
+        std::vector<int> retryResult(retryKeys.size());
+        for (size_t j = 0; j < retryIndices.size(); ++j) {
+            retryResult[j] = batchResult[retryIndices[j]];
+        }
         const Result retryRet = DoBatchPut(retryKeys, retryBufArrs, retryOptions, flags, retryResult);
         for (size_t j = 0; j < retryIndices.size(); ++j) {
             batchResult[retryIndices[j]] = retryResult[j];
@@ -481,11 +533,17 @@ bool IsHybmCopyRetryable(Result ret)
     return ret == SMEM_BM_GVA_NOT_FOUND;
 }
 
+bool IsAllocOomRetryable(Result ret)
+{
+    return ret == MMC_NOT_ENOUGH_MEMORY;
+}
+
 std::vector<size_t> CollectPutRetryKeys(const std::vector<int> &batchResult)
 {
     std::vector<size_t> retryIndices;
     for (size_t i = 0; i < batchResult.size(); ++i) {
-        if (IsHybmCopyRetryable(batchResult[i])) {
+        // Collect -2017 copy failures and -3016 capacity failures each round, up to MAX_PUT_RETRY_TIMES.
+        if (IsHybmCopyRetryable(batchResult[i]) || IsAllocOomRetryable(batchResult[i])) {
             retryIndices.push_back(i);
         }
     }
@@ -658,10 +716,22 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
     // get meta
     batchResult.assign(keys.size(), MMC_INVALID_PARAM);
     const uint64_t operateId = GenerateOperateId(rankId_);
-    BatchGetRequest request{keys, rankId_, operateId};
+    uint16_t targetMediaType = MEDIA_NONE;
+    if (!bufArrs.empty() && !bufArrs[0].Buffers().empty()) {
+        targetMediaType = static_cast<uint16_t>(bufArrs[0].Buffers()[0].type);
+    }
+    BatchGetRequest request{keys, rankId_, operateId, targetMediaType};
+    if (ubsIoProxy_ != nullptr) {
+        request.slot_ = ubsIoProxy_->FileSlot();
+    }
     BatchAllocResponse response;
     TP_TRACE_BEGIN(TP_MMC_CLIENT_BATCH_GET_RPC);
     auto getMetaRpcRet = metaNetClient_->SyncCall(request, response, rpcRetryTimeOut_);
+    // If the server rejects the entire batch, it returns only an error code and an empty replica list.
+    if (getMetaRpcRet == MMC_OK && response.numBlobs_.empty() && response.blobs_.empty() &&
+        response.results_.size() == 1) {
+        getMetaRpcRet = response.results_.front();
+    }
     TP_TRACE_END(TP_MMC_CLIENT_BATCH_GET_RPC, getMetaRpcRet == MMC_OK ? 0 : 1);
     MMC_RETURN_ERROR(getMetaRpcRet, "client " << name_ << " batch get failed");
     // check rsp meta
@@ -671,11 +741,19 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
                                 << ", numBlobs=" << response.numBlobs_.size());
         return MMC_ERROR;
     }
+    if (!response.fileSlots_.empty() && (response.fileSlots_.size() != response.blobs_.size() ||
+                                         std::any_of(response.fileSlots_.begin(), response.fileSlots_.end(),
+                                                     [](uint8_t slot) { return slot > MAX_LOCAL_FILE_SLOT; }))) {
+        MMC_LOG_ERROR("client " << name_ << " batch get response has invalid file slots, slots="
+                                << response.fileSlots_.size() << ", blobs=" << response.blobs_.size());
+        return MMC_INVALID_PARAM;
+    }
     // read data — 从此时开始计时, alloc 失败不会产生虚假指标
     BandwidthGuard guard(MetricOp::BATCH_GET, bandwidthCollector_, bufArrs, batchResult);
     std::vector<uint64_t> localLeaseDeadlinesMs = ToLocalLeaseDeadlinesMs(response.blobs_);
     MediaType mediaType = MEDIA_NONE;
     std::vector<std::tuple<uint32_t, uint32_t, std::future<int32_t>>> futures;
+    std::vector<size_t> ndsIndices;
     size_t startKeyIndex = 0;
     BatchCopyDesc copyDesc{};
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -685,7 +763,9 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
         if (numBlobs <= 0 || blobs.empty() || blobs.size() != numBlobs) {
             MMC_LOG_ERROR("client " << name_ << " batch get failed for key " << keys[i]
                                     << ", blob:" << std::to_string(numBlobs) << ", size:" << blobs.size());
-            batchResult[i] = MMC_OBJECT_NOT_EXISTS;
+            batchResult[i] = i < response.results_.size() && response.results_[i] == MMC_SSD_NOT_AVAILABLE
+                                 ? MMC_SSD_NOT_AVAILABLE
+                                 : MMC_OBJECT_NOT_EXISTS;
             continue;
         }
         if (bufArr.TotalSize() != blobs[0].size_) {
@@ -693,6 +773,16 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
                                     << ", blob:" << std::to_string(numBlobs) << ", size:" << blobs[0].size_
                                     << " key size:" << bufArr.TotalSize());
             batchResult[i] = MMC_INTERNAL_ERROR;
+            continue;
+        }
+
+        if (static_cast<MediaType>(blobs[0].mediaType_) == MEDIA_SSD) {
+            if (ubsIoProxy_ == nullptr || !ubsIoProxy_->IsReady()) {
+                MMC_LOG_ERROR("client " << name_ << " NDS direct read unavailable for key " << keys[i]);
+                batchResult[i] = MMC_SSD_NOT_AVAILABLE;
+                continue;
+            }
+            ndsIndices.push_back(i);
             continue;
         }
 
@@ -722,9 +812,13 @@ Result MmcClientDefault::BatchGet(const std::vector<std::string> &keys, const st
         futures.push_back(std::make_tuple(startKeyIndex, (keys.size() - 1), std::move(future)));
     }
 
+    // NDS reads run synchronously alongside RH2D tasks on readThreadPool_.
+    ProcessNdsDirectRead(keys, bufArrs, batchResult, ndsIndices, response.fileSlots_);
+
     TP_TRACE_BEGIN(TP_MMC_LOCAL_GET_WAIT_FUTURE);
-    WaitFeatures(futures, batchResult);
+    WaitFeatures(futures, batchResult, ndsIndices);
     TP_TRACE_END(TP_MMC_LOCAL_GET_WAIT_FUTURE, 0);
+
     bool hasExpiredLease = false;
     const uint64_t leaseCheckNowMs = NowMs();
     for (size_t i = 0; i < localLeaseDeadlinesMs.size() && i < batchResult.size(); ++i) {
@@ -1065,7 +1159,7 @@ Result MmcClientDefault::BatchRemoveLease(const std::vector<std::string> &keys)
 }
 
 void MmcClientDefault::WaitFeatures(std::vector<std::tuple<uint32_t, uint32_t, std::future<int32_t>>> &futures,
-                                    std::vector<int> &batchResult)
+                                    std::vector<int> &batchResult, const std::vector<size_t> &sortedNdsIndices)
 {
     for (auto &tuple : futures) {
         auto res = std::get<2>(tuple).get();
@@ -1076,61 +1170,36 @@ void MmcClientDefault::WaitFeatures(std::vector<std::tuple<uint32_t, uint32_t, s
         auto end = std::get<1>(tuple);
         MMC_LOG_ERROR("batch key from " << start << " to " << end << " failed, error code " << res);
         for (size_t i = start; i <= end && i < batchResult.size(); i++) {
-            if (batchResult[i] == MMC_OK) {
+            if (batchResult[i] == MMC_OK && !std::binary_search(sortedNdsIndices.begin(), sortedNdsIndices.end(), i)) {
                 batchResult[i] = res;
             }
         }
     }
 }
 
-void MmcClientDefault::ProcessUbsIoBatchGetWithHBM(UbsIoBatchGetData &data)
+void MmcClientDefault::ProcessNdsDirectRead(const std::vector<std::string> &keys,
+                                            const std::vector<MmcBufferArray> &bufArrs, std::vector<int> &batchResult,
+                                            const std::vector<size_t> &ndsIndices, const std::vector<uint8_t> &slots)
 {
-    std::vector<size_t> ubsIoIndices;
-    data.ubsIoKeys.reserve(data.keys.size());
-    ubsIoIndices.reserve(data.keys.size());
-    std::vector<std::vector<void *>> npuBufAddrs;
-    std::vector<std::vector<size_t>> npuBufLengths;
-    npuBufAddrs.reserve(data.keys.size());
-    npuBufLengths.reserve(data.keys.size());
-    for (size_t i = 0; i < data.keys.size(); ++i) {
-        if (data.batchResult[i] == MMC_ERROR) {
-            data.ubsIoKeys.emplace_back(data.keys[i]);
-            ubsIoIndices.emplace_back(i);
-            auto &keyBuffers = data.bufArrs[i].Buffers();
-            std::vector<void *> npuBufAddrsForThisKey;
-            std::vector<size_t> npuBufLengthsForThisKey;
-            npuBufAddrsForThisKey.reserve(keyBuffers.size());
-            npuBufLengthsForThisKey.reserve(keyBuffers.size());
-            for (auto &buffer : keyBuffers) {
-                npuBufAddrsForThisKey.emplace_back(reinterpret_cast<void *>(buffer.addr + buffer.offset));
-                npuBufLengthsForThisKey.emplace_back(buffer.len);
-            }
-            npuBufAddrs.emplace_back(std::move(npuBufAddrsForThisKey));
-            npuBufLengths.emplace_back(std::move(npuBufLengthsForThisKey));
-        }
+    if (ndsIndices.empty()) {
+        return;
     }
-    if (!data.ubsIoKeys.empty()) {
-        TP_TRACE_BEGIN(TP_MMC_CLIENT_UBS_IO_BATCH_GET);
-        std::vector<int> ubsIoResults(data.ubsIoKeys.size(), 0);
+    auto args = PrepareNdsReadArgs(keys, bufArrs, ndsIndices, slots);
+    std::vector<int> results(ndsIndices.size(), MMC_ERROR);
+    const Result ret = ubsIoProxy_->BatchGetWithHBM(args.keys, args.buffers, args.lengths, results, args.ownerSlots);
+    if (ret != MMC_OK) {
+        MMC_LOG_ERROR("NDS batch get failed, keys=" << args.keys.size() << ", ret=" << ret);
+        for (size_t idx : ndsIndices) {
+            batchResult[idx] = ret;
+        }
+        return;
+    }
 
-        TP_TRACE_BEGIN(TP_MMC_CLIENT_UBS_IO_BATCH_GET_2);
-        Result ubsIoRet = ubsIoProxy_->BatchGetWithHBM(data.ubsIoKeys, npuBufAddrs, npuBufLengths, ubsIoResults);
-        TP_TRACE_END(TP_MMC_CLIENT_UBS_IO_BATCH_GET_2, MMC_OK);
-        if (ubsIoRet != MMC_OK) {
-            MMC_LOG_ERROR("ubsIo batch get failed, ret: " << ubsIoRet);
-            return;
+    for (size_t i = 0; i < ndsIndices.size(); ++i) {
+        batchResult[ndsIndices[i]] = results[i];
+        if (results[i] != MMC_OK) {
+            MMC_LOG_ERROR("NDS get failed for key " << args.keys[i] << ", result=" << results[i]);
         }
-        for (size_t i = 0; i < data.ubsIoKeys.size(); ++i) {
-            size_t originIndex = ubsIoIndices[i];
-            if (ubsIoResults[i] != 0) {
-                MMC_LOG_ERROR("ubsIo batch get failed for key " << data.ubsIoKeys[i]
-                                                                << ", result: " << ubsIoResults[i]);
-                data.batchResult[originIndex] = MMC_ERROR;
-            } else {
-                data.batchResult[originIndex] = MMC_OK;
-            }
-        }
-        TP_TRACE_END(TP_MMC_CLIENT_UBS_IO_BATCH_GET, MMC_OK);
     }
 }
 
@@ -1426,13 +1495,46 @@ Result MmcClientDefault::PutData2Blobs(const std::vector<std::string> &keys, con
 Result MmcClientDefault::RegisterBuffer(uint64_t addr, uint64_t size)
 {
     MMC_VALIDATE_RETURN(bmProxy_ != nullptr, "BmProxy is null", MMC_CLIENT_NOT_INIT);
-    return bmProxy_->RegisterBuffer(addr, size);
+    Result ret = bmProxy_->RegisterBuffer(addr, size);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    const bool registerNds = ubsIoProxy_ != nullptr && ubsIoProxy_->IsNdsDirectEnabled();
+    auto rollbackBm = [&]() {
+        const auto rollback = bmProxy_->UnRegisterBuffer(addr);
+        if (rollback != MMC_OK) {
+            MMC_LOG_ERROR("Failed to roll back BM registration, addr=" << addr << ", ret=" << rollback);
+        }
+    };
+    if (registerNds) {
+        Result ubsRet = ubsIoProxy_->RegisterMem(reinterpret_cast<void *>(addr), static_cast<size_t>(size));
+        if (ubsRet != MMC_OK) {
+            MMC_LOG_ERROR("Failed to register mem with ubsio, addr=" << addr << ", size=" << size
+                                                                     << ", ret=" << ubsRet);
+            rollbackBm();
+            return ubsRet;
+        }
+    }
+    return MMC_OK;
 }
 
 Result MmcClientDefault::UnRegisterBuffer(uint64_t addr, uint64_t size)
 {
     MMC_VALIDATE_RETURN(bmProxy_ != nullptr, "BmProxy is null", MMC_CLIENT_NOT_INIT);
-    return bmProxy_->UnRegisterBuffer(addr);
+    Result result = MMC_OK;
+    auto recordError = [&](const char *backend, Result ret) {
+        if (ret != MMC_OK) {
+            MMC_LOG_ERROR("Failed to unregister " << backend << " buffer, addr=" << addr << ", ret=" << ret);
+            if (result == MMC_OK) {
+                result = ret;
+            }
+        }
+    };
+    recordError("BM", bmProxy_->UnRegisterBuffer(addr));
+    if (ubsIoProxy_ != nullptr && ubsIoProxy_->IsNdsDirectEnabled()) {
+        recordError("UBSIO", ubsIoProxy_->UnregisterMem(reinterpret_cast<void *>(addr), static_cast<size_t>(size)));
+    }
+    return result;
 }
 
 Result MmcClientDefault::BatchMalloc(const std::vector<std::string> &keys, const std::vector<size_t> &sizes,

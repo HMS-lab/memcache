@@ -2,9 +2,48 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+8 A2 node divided by 4P4D, adopted**Integrated deployment**Multi-node pool scheme: LocalService loads and contributes to DRAM with a vLLM process, connects all nodes to the same MetaService and uses `device_rdma` for cross-node KV Cache pool; requests to forward proxy distribution to P/ D nodes upon request.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P Node (P0 ~ P3, A2)"]
+        VP["vLLM Prefill Process<br/>Internal LocalService（device_rdma）<br/>dram.size = 100 GB/cal"]:::vllm
+    end
+    subgraph D["D Node (D0 ~ D3, A2)"]
+        VD["vLLM Decode Process<br/>Internal LocalService（device_rdma）<br/>dram.size = 100 GB/cal"]:::vllm
+    end
+    M["MetaService process <br/> deployed at any node"]:::meta
+    X["Request to forward agent <br/>Q1QX"]:::proxy
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["Integration deployment (per card process) <br/> vLLM process embedded LocalService contribution memory <br/>Q3QX = contribution per process (per card)"]:::vllm
+        LG2["MetaService"]:::meta
+        LG3["Request forwarding proxy"]:::proxy
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | All P/ D nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+| Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
 ## 环境说明
 
@@ -16,7 +55,7 @@
 
 【NPU驱动固件】：最低要求为25.5.1 [下载地址](https://www.hiascend.com/hardware/firmware-drivers/old/community?product=4&model=32&cann=All&driver=Ascend+HDK+25.5.1)
 
-**OS PAGESIZE**: Run `getconf PAGESIZE` to check the system page size. A 64K page size requires MemCache/MemFabric 1.3.1 or later.
+[OS PAGESIZE] Use command `getconf PAGESIZE` query system page size and require memcache/memfabric version not less than 1. 3.1 if 64K result.
 
 ## 部署
 
@@ -28,7 +67,7 @@ docker pull quay.nju.edu.cn/ascend/vllm-ascend:v0.18.0
 
 ### 2. 安装MemCache
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+MemCache and its companions have been installed in the official vllm-ascend mirror, and the available versions can be consulted in the following ways:
 
 ```shell
 pip list | grep mem
@@ -49,7 +88,7 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下
+On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -57,7 +96,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService集�
 
 #### MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf
+Select any node to start the node as MetaService, and modify the configuration to the IP of lock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url, saving it as mmc-meta.conf.
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -77,7 +116,7 @@ ock.mmc.log_level = info
 
 #### LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，根据实际情况修改IP和内存容量
+Prepare mmc-local.conf configuration files at each node to adapt IP and memory capacity to the actual situation.
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -89,15 +128,11 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
  ## 卡侧ROCE网络传输为A2典型配置
 ock.mmc.local_service.protocol = device_rdma
 
 ## 每卡配置100GB内存容量，可根据环境实际内存大小适当调整
 ock.mmc.local_service.dram.size = 100GB
-ock.mmc.local_service.max.dram.size = 1024GB
 
 ## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
 ```
@@ -211,7 +246,7 @@ if __name__ == "__main__":
 
 #### 4.2 vLLM启动脚本
 
-在所有P节点上准备脚本`run_dp_template.sh`
+Prepare scripts on all P nodes `run_dp_template.sh`:
 
 ```shell
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
@@ -324,7 +359,7 @@ vllm serve /data02/weight/GLM-5.1-w8a8_modelers \
 
 ```
 
-在所有D节点准备脚本`run_dp_template.sh`
+Prepare scripts for all D nodes `run_dp_template.sh`:
 
 ```shell
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
@@ -441,31 +476,31 @@ vllm serve /data02/weight/GLM-5.1-w8a8_modelers \
 
 **需要根据环境做相应修改的包括：**
 
-- local_ip：本机IP地址
-- nic_name：本地网卡名称
-- 权重路径
+- local_ip: Local IP address.
+- nic_name: Local card name.
+- Weight path.
 
-**相比基线脚本，启用MF时仅涉及以下变化**
+**Compared to the baseline script, MF is enabled only with the following changes:**
 
-1. 添加了环境变量
+1. Adds an environment variable.
 
     ```shell
     # 导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
     export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
-    # 设置Python哈子函数随机种子，保证不同实例接收相同请求后生成相同key
+    # Sets the PythonHashi function random torrent to ensure that different examples receive the same request and generate the same key
     export PYTHONHASHSEED=0
     ```
 
-2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector
+2. kv-transfer-config changed from only MooncakeConnectV1 to also MooncakeConnectV1+AscendStoreConnector.
 
-   - MooncakeConnectorV1负责每个请求P=>D传输kvcache
-   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用
+   - MooncakeConnectorV1 is responsible for each request P=D transmits kvcache.
+   - AscendStoreConnector is responsible for calling the memcache reading and writing interface to make the request re-trieved.
 
 #### 4.3 请求转发脚本
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+Get agent from vllm-ascend repository[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
-使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）
+Starts the forwarding with the following script (requires to modify the corresponding ip, ip, port set for the actual start of the service).
 
 ```shell
 unset http_proxy
@@ -504,13 +539,13 @@ python load_balance_proxy_server_example.py \
 
 #### 5.1 在每个节点配置大页内存
 
-宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量
+The host asks for a large page configuration using the following command to get Hugepagesize to calculate the number of large pages that need to be configured.
 
 ```shell
 grep -i huge /proc/meminfo
 ```
 
-计算方法为
+The calculation is as follows:
 
 ```text
 每台环境所需大页数量 = 单卡内存量 * 服务使用卡数 / 大页大小
@@ -518,13 +553,13 @@ grep -i huge /proc/meminfo
 
 例如，每台服务器8张卡，每卡配置100GB内存，大页大小为2MB，则每台环境需要大页数量为 `100GB * 8 / 2MB = 409600`。
 
-通过如下命令设置大页数量
+Set the number of pages by the following command:
 
 ```shell
 echo 409600 > /proc/sys/vm/nr_hugepages
 ```
 
-如果是非root用户可使用如下命令
+In the case of non-root users, the following commands can be used:
 
 ```shell
 echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
@@ -532,7 +567,7 @@ echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
 
 #### 5.2 拉起MetaService元数据管理服务
 
-在前面选中的MetaService启动节点通过如下脚本拉起MetaService元数据管理服务
+The previously selected MetaService startup node pulls up the MetaService metadata management service through the following script.
 
 ```shell
 export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
@@ -541,7 +576,7 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.3 在所有节点拉起推理服务
 
-##### P0~P4
+**P0~P4**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-start 0 --dp-address <prefill_node_0_ip> --dp-rpc-port 63521 --vllm-start-port 6700
@@ -553,7 +588,7 @@ python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-s
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 1 --dp-rank-start 3 --dp-address <prefill_node_0_ip> --dp-rpc-port 63521 --vllm-start-port 6700
 ```
 
-##### D0~D4
+**D0~D4**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 2 --dp-rank-start 0 --dp-address <decode_node_0_ip> --dp-rpc-port 63523 --vllm-start-port 6721

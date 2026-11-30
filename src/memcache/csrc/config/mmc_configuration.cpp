@@ -65,6 +65,8 @@ bool Configuration::Setup(const local_config *config)
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_META_SERVICE_URL.first, config->meta_service_url);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT.first, config->config_store_url);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_BACKEND_ID.first, config->backend_id);
+    const std::string nodeLabel(config->node_label, strnlen(config->node_label, sizeof(config->node_label)));
+    res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first, nodeLabel);
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOG_LEVEL.first, config->log_level);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE.first, config->world_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL.first, config->protocol);
@@ -341,6 +343,10 @@ bool Configuration::SetWithTypeAutoConvert(const std::string &key, const std::st
 
 bool Configuration::SetWithStrAutoConvert(const std::string &key, const std::string &value)
 {
+    if (key == ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first && !IsValidNodeLabel(value)) {
+        MMC_LOG_ERROR(key << ": " << NODE_LABEL_REQUIREMENT);
+        return false;
+    }
     std::string tempValue = value;
     if (key == ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first ||
         key == ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first ||

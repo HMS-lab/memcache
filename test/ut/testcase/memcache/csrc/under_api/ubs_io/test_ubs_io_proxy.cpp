@@ -11,6 +11,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <dlfcn.h>
+#include "dl_ubsio_api.h"
 #include "mmc_ubs_io_proxy.h"
 
 using namespace ock::mmc;
@@ -30,6 +32,21 @@ protected:
         if (proxy_ != nullptr) {
             proxy_->DestroyUbsIo();
         }
+    }
+
+    void EnableLocalFileRead()
+    {
+        proxy_->DestroyUbsIo();
+        ASSERT_EQ(DlUbsioApi::LoadLibrary(), MMC_OK);
+        auto setInfo =
+            reinterpret_cast<void (*)(UbsioUnderFsType, uint8_t, uint8_t)>(dlsym(RTLD_DEFAULT, "MockUbsioSetInitInfo"));
+        ASSERT_NE(setInfo, nullptr);
+        setInfo(UBSIO_UNDERFS_LOCAL, MAX_LOCAL_FILE_SLOT, 1);
+        const auto ret = proxy_->InitUbsIo();
+        setInfo(UBSIO_UNDERFS_SHARED, 0, 0);
+        ASSERT_EQ(ret, MMC_OK);
+        EXPECT_TRUE(proxy_->IsNdsDirectEnabled());
+        EXPECT_EQ(proxy_->FileSlot(), MAX_LOCAL_FILE_SLOT);
     }
 
     MmcUbsIoProxyPtr proxy_;
@@ -157,21 +174,38 @@ TEST_F(TestUbsIoProxy, BatchPutAndGet)
         ASSERT_EQ(res, 0);
     }
 
-    // 批量Get操作
-    std::vector<void *> get_bufs(keys.size(), nullptr);
-    std::vector<size_t> get_lengths(keys.size(), 0);
-    std::vector<int> get_results(keys.size());
-
-    result_ = proxy_->BatchGet(keys, get_bufs.data(), get_lengths, get_results);
-    ASSERT_EQ(result_, MMC_OK);
-    for (int i = 0; i < get_results.size(); ++i) {
-        ASSERT_EQ(get_results[i], 0);
-        ASSERT_STREQ(static_cast<char *>(get_bufs[i]), values[i].c_str());
+    std::vector<std::string> outputs;
+    outputs.reserve(values.size());
+    for (const auto &value : values) {
+        outputs.emplace_back(value.size(), '\0');
     }
+    std::vector<void *> getBufs;
+    for (auto &output : outputs) {
+        getBufs.push_back(output.data());
+    }
+    std::vector<int> getResults(keys.size(), MMC_ERROR);
+    ASSERT_EQ(proxy_->BatchGet(keys, getBufs.data(), lengths, getResults), MMC_OK);
+    EXPECT_EQ(outputs, values);
+    EXPECT_EQ(getResults, std::vector<int>(keys.size(), MMC_OK));
+}
 
-    // 测试BatchGetFree操作（释放UBSIO分配的内存）
-    result_ = proxy_->BatchGetFree(get_bufs.data(), get_bufs.size());
+TEST_F(TestUbsIoProxy, BatchGetWithHbmSupportsDifferentBufferCounts)
+{
+    ASSERT_NO_FATAL_FAILURE(EnableLocalFileRead());
+    std::vector<std::string> keys = {"ragged_key1", "ragged_key2", "ragged_key3"};
+    char buffer1[4] = {0};
+    char buffer2[4] = {0};
+    char buffer3[4] = {0};
+    char buffer4[4] = {0};
+    std::vector<std::vector<void *>> buffers = {{buffer1, buffer2}, {buffer3}, {buffer1, buffer4}};
+    std::vector<std::vector<size_t>> lengths = {
+        {sizeof(buffer1), sizeof(buffer2)}, {sizeof(buffer3)}, {sizeof(buffer1), sizeof(buffer4)}};
+    std::vector<int> results(keys.size(), MMC_ERROR);
+
+    result_ = proxy_->BatchGetWithHBM(keys, buffers, lengths, results, {1, 2, MAX_LOCAL_FILE_SLOT});
+
     ASSERT_EQ(result_, MMC_OK);
+    EXPECT_EQ(results, std::vector<int>({MMC_OK, MMC_OK, MMC_OK}));
 }
 
 TEST_F(TestUbsIoProxy, BatchExist)
@@ -274,28 +308,28 @@ struct MetadataProxyAccessor {
     }
 };
 struct MetadataQuerySymbol {
-    using Type = UbsioGetUnderFsTypeFunc *;
+    using Type = ubsioGetInitInfoFunc *;
     friend Type MetadataMember(MetadataQuerySymbol);
 };
 struct MetadataInitSymbol {
-    using Type = ubsio_client_initFunc *;
+    using Type = ubsioClientInitFunc *;
     friend Type MetadataMember(MetadataInitSymbol);
 };
 struct MetadataCallbackSymbol {
-    using Type = ubsio_register_meta_event_callbackFunc *;
+    using Type = ubsioRegisterMetaEventCallbackFunc *;
     friend Type MetadataMember(MetadataCallbackSymbol);
 };
 struct MetadataExitSymbol {
-    using Type = ubsio_kv_cache_exitFunc *;
+    using Type = ubsioKvCacheExitFunc *;
     friend Type MetadataMember(MetadataExitSymbol);
 };
-template struct MetadataProxyAccessor<MetadataQuerySymbol, &DlUbsioApi::pUbsioGetUnderFsType>;
+template struct MetadataProxyAccessor<MetadataQuerySymbol, &DlUbsioApi::pUbsioGetInitInfo>;
 template struct MetadataProxyAccessor<MetadataInitSymbol, &DlUbsioApi::pUbsioClientInit>;
 template struct MetadataProxyAccessor<MetadataCallbackSymbol, &DlUbsioApi::pUbsioRegisterMetaEventCallback>;
 template struct MetadataProxyAccessor<MetadataExitSymbol, &DlUbsioApi::pUbsioKvCacheExit>;
-UbsioMetaEventCallbackC gMetadataCallback = nullptr;
+ubsioMetaEventCallbackFunc gMetadataCallback = nullptr;
 void *gMetadataContext = nullptr;
-UbsioUnderFsType gUnderFsType = UBSIO_UNDERFS_NONE;
+UbsioInitInfo gInitInfo{};
 Result gMetadataQueryResult = MMC_OK;
 bool gMetadataInitAttempted = false;
 size_t gMetadataExitCount = 0;
@@ -315,16 +349,19 @@ int32_t MetadataInit(int32_t)
     return MMC_OK;
 }
 
-int32_t MetadataQuery(UbsioUnderFsType *type)
+int32_t MetadataQuery(UbsioInitInfo *info)
 {
-    if (type == nullptr) {
+    EXPECT_TRUE(gMetadataInitAttempted);
+    if (info == nullptr) {
         return MMC_INVALID_PARAM;
     }
-    *type = gUnderFsType;
+    if (gMetadataQueryResult == MMC_OK) {
+        *info = gInitInfo;
+    }
     return gMetadataQueryResult;
 }
 
-int32_t MetadataRegisterCallback(UbsioMetaEventCallbackC callback, void *context)
+int32_t MetadataRegisterCallback(ubsioMetaEventCallbackFunc callback, void *context)
 {
     EXPECT_FALSE(gMetadataInitAttempted);
     gMetadataCallback = callback;
@@ -345,6 +382,7 @@ void InstallMetadataProxyStubs()
     *MetadataMember(MetadataQuerySymbol{}) = MetadataQuery;
     *MetadataMember(MetadataCallbackSymbol{}) = MetadataRegisterCallback;
     *MetadataMember(MetadataExitSymbol{}) = MetadataExit;
+    gInitInfo = {};
     gMetadataQueryResult = MMC_OK;
     gMetadataInitAttempted = false;
     gMetadataExitCount = 0;
@@ -359,7 +397,7 @@ TEST(MetadataProxyTest, RegistersDeleteCallbackForAllUnderFsTypes)
         const bool separated = type == UBSIO_UNDERFS_SHARED;
         ASSERT_EQ(DlUbsioApi::LoadLibrary(), MMC_OK);
         InstallMetadataProxyStubs();
-        gUnderFsType = type;
+        gInitInfo.underFsType = type;
         MmcUbsIoProxy proxy("metadata_events");
         std::vector<std::vector<std::string>> batches;
         proxy.SetMetaEventCallback([&](int type, const std::vector<std::string> &keys) {
@@ -384,7 +422,7 @@ TEST(MetadataProxyTest, InitializesWithoutMetaEventCallback)
     for (auto type : {UBSIO_UNDERFS_NONE, UBSIO_UNDERFS_LOCAL, UBSIO_UNDERFS_SHARED}) {
         ASSERT_EQ(DlUbsioApi::LoadLibrary(), MMC_OK);
         InstallMetadataProxyStubs();
-        gUnderFsType = type;
+        gInitInfo.underFsType = type;
         MmcUbsIoProxy proxy("metadata_no_callback");
         EXPECT_EQ(proxy.InitUbsIo(), MMC_OK);
         EXPECT_TRUE(proxy.IsReady());
@@ -402,7 +440,7 @@ TEST(MetadataProxyTest, QueryFailureUsesDefaultAggregatedMetadata)
     for (const auto queryResult : {MMC_ERROR, MMC_NOT_INITIALIZED}) {
         ASSERT_EQ(DlUbsioApi::LoadLibrary(), MMC_OK);
         InstallMetadataProxyStubs();
-        gUnderFsType = UBSIO_UNDERFS_SHARED;
+        gInitInfo.underFsType = UBSIO_UNDERFS_SHARED;
         gMetadataQueryResult = queryResult;
         if (queryResult == MMC_NOT_INITIALIZED) {
             *MetadataMember(MetadataQuerySymbol{}) = nullptr;
@@ -430,10 +468,7 @@ TEST(MetadataProxyTest, UnknownUnderFsTypeUsesAggregatedMetadata)
     for (auto unknownType : {UBSIO_UNDERFS_BUTT, beyondRange}) {
         ASSERT_EQ(DlUbsioApi::LoadLibrary(), MMC_OK);
         InstallMetadataProxyStubs();
-        gUnderFsType = unknownType;
-        UbsioUnderFsType type = UBSIO_UNDERFS_LOCAL;
-        EXPECT_EQ(DlUbsioApi::UbsioGetUnderFsType(type), MMC_OK);
-        EXPECT_EQ(type, unknownType);
+        gInitInfo.underFsType = unknownType;
         MmcUbsIoProxy proxy("unknown_underfs_type");
         std::vector<std::string> deletedKeys;
         proxy.SetMetaEventCallback([&](int, const std::vector<std::string> &keys) {

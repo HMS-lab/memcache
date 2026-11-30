@@ -2,9 +2,58 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 GLM-5.2 是面向长任务时代的旗舰模型。支持真正可用的1M上下文，实测可承载项目级工程上下文，长程任务执行更稳定、工程规范遵循更可靠，开发场景成功率进一步提升。一次任务即可完成“从需求到多端可部署产物”的完整开发链路。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+4 A3 Nodes by P0, P1, D0, D1**Disaggregated deployment**: each node is contributed by an independent LocalService process to 600GB memory, LocalService Channel not contributing memory (`dram.size = 0`) to the vLLM process, `device_sdma` transfer between nodes; high-performance services are shared with 1M long-series services in the MemCache pool, requesting the requested forwarding agent (one each) to the corresponding P/ D node. MetaService is deployed at the P0 node.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P Node (P0, P1, A3)"]
+        SP["Independent LocalService process <br/> contribution memory dram.size = 600GB"]:::ls
+        VP["vLLM Prefill Process<br/>Internal LocalService Client<br/>dram.size = 0"]:::client
+        VP -- "KV cache reads and writes" --> SP
+    end
+    subgraph D["D Nodes (D0, D1, A3)"]
+        SD["Independent LocalService process <br/> contribution memory dram.size = 600GB"]:::ls
+        VD["vLLM Decode Process<br/>Internal LocalService Client<br/>dram.size = 0"]:::client
+        VD -- "KV cache reads and writes" --> SD
+    end
+    M["MetaService process <br/> deployed at P0 node"]:::meta
+    X["Request forwarding agent (one for each of the two services) <br/>Q1QX"]:::proxy
+    SP -- "meta_service_url" --> M
+    SD -- "meta_service_url" --> M
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["vLLM process built-in Client (a process per card) <br/>dram.size = 0, not contributing memory"]:::client
+        LG2["Separation of deployment (one process per node)<br/>Independence LocalService Process Contribution Memory<br/>dram.size = contribution per process (node)"]:::ls
+        LG3["MetaService"]:::meta
+        LG4["Request forwarding proxy"]:::proxy
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | P0 Node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| Independent LocalService | One process per node | `mmc-local.conf` (modify `dram.size` after copying) | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (envelope with `start_proxy.sh` pull-up) | Configure `--prefiller-hosts`, `--decoder-hosts`, etc. by high performance service, 1M long sequence service |
+
+> Note: `ock.mmc.local_service.dram.size` in `mmc-local.conf` on the side of the client (vLLM process) needs to be visiblely set to `0`: the default value for this configuration is not 0, and does not set it to add an additional DRAM to the reasoning process.
 
 ## 部署准备
 
@@ -20,12 +69,15 @@ GLM-5.2 是面向长任务时代的旗舰模型。支持真正可用的1M上下�
 
 ### 环境准备
 
-GLM-5.2-w4a8c8权重下载地址：
-[*https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8*](https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8)
+GLM-5.2-w4a8c8 weights[Download Address](https://modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8).
 
 拉取vllm镜像：
-``docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1``
-以下保存为start-docker.sh脚本
+
+```bash
+docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1
+```
+
+Save as start-docker.sh script as follows:
 
 ```bash
 #!/bin/bash
@@ -68,16 +120,23 @@ docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
     "${IMAGES_ID}"
 ```
 
-执行以下命令创建容器
-`bash start-docker.sh 611962961cde glm5.2-memcache`
-执行以下命令进入创建完成的容器
-`docker exec -it glm5.2-memcache bash`
+Create packagings with the following command:
+
+```bash
+bash start-docker.sh 611962961cde glm5.2-memcache
+```
+
+Enter the container that was created as a result of the following orders:
+
+```bash
+docker exec -it glm5.2-memcache bash
+```
 
 ## MemCache
 
 ### 安装
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+MemCache and its companions have been installed in the official vllm-ascend mirror, and the available versions can be consulted in the following ways:
 
 ```shell
 pip list | grep mem
@@ -94,9 +153,8 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 下载链接：
 
-[memfabric](https://pypi.org/project/memfabric-hybrid/#history)
-
-[memcache](https://pypi.org/project/memcache-hybrid/#history)
+- [memfabric](https://pypi.org/project/memfabric-hybrid/#history)
+- [memcache](https://pypi.org/project/memcache-hybrid/#history)
 
 安装其他非正式发布版可以直接源码编译安装，参考 [官方编译文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md) 即可。
 
@@ -116,11 +174,16 @@ which python
 ```
 
 **步骤二：修改配置文件**
+
 假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改，然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
 
-修改MetaService 配置文件：
-`vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf`
-进行如下内容修改：
+**Modify MetaService profile:**
+
+```bash
+vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
+```
+
+Amend to read as follows:
 
 ```ini
 ## Meta service start-up url
@@ -139,10 +202,16 @@ ock.mmc.meta_service.metrics_url = http://<P0_node_ip>:8000
 ock.mmc.log_level = info
 ```
 
-注意：以上3处 127.0.0.1 需改为启动meta_service服务节点IP。
+> [! TIP] Attention.
+> The three above `<P0_node_ip>` addresses need to be changed to the IP address for the startup of the meta_service service node.
+
 **修改LocalService 配置文件：**
-`vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`
-进行如下内容修改：
+
+```bash
+vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+```
+
+Amend to read as follows:
 
 ```ini
 ## Meta service start-up url
@@ -158,9 +227,6 @@ ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
 ## 超节点内sdma传输为A3典型配置，A2设备使用device_rdma
@@ -173,11 +239,13 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ## 新增配置
 ```
 
-注意：其中2处 127.0.0.1 需改为启动meta_service服务节点IP
+> [! TIP] Attention.
+> The three above `<P0_node_ip>` addresses need to be changed to the IP address for the startup of the meta_service service node.
 
 ### 所有节点清理缓存空间
 
-**若部署服务前已reboot重启过节点，则可跳过此步骤。**
+> [! NOTE] Description
+> If reboot has been restarted before the deployment of the service, you can skip this step.
 
 系统缓存空间中可能占用了部分memcache可用内存地址，执行free -h命令可查看系统缓存空间占用情况，需执行以下命令清理缓存，给memcache分配更多的可用空间。注意：若出现之前拉起模型服务速度快，清理缓存后拉起模型服务的速度变慢属于正常现象，因为缓存中的模型权重被清空，需重新加载，时间变长。
 
@@ -190,7 +258,8 @@ echo 3 > /proc/sys/vm/drop_caches
 
 ### 启动主进程
 
-注意：本操作只需在MetaService启动节点上执行，启动一个MetaService服务即可，不需指定具体目录执行。
+> [! TIP] Attention.
+> This operation will only be carried out at the MetaService start-up node, starting a MetaService service, without specifying a specific directory.
 
 ```bash
 export MMC_META_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
@@ -200,9 +269,10 @@ nohup python3 -c "from memcache_hybrid import MetaService; MetaService.main()" >
 
 ### 所有节点启动独立进程占用memcache可用空间
 
-**注意：四台节点均执行以下步骤，每台节点拉起一个独立进程。**
+> [! NOTE] Attention.
+> The following steps were implemented at each of the four nodes, and an independent process was initiated at each node.
 
-**步骤一**：**复制一份mmc-local配置文件**​，用于memcache独立进程启动使用，并修改其申请的内存容量。
+**Step one.**Copy a mmc-local profile for use in the start-up of the memcache independent process and modify the memory capacity of its application.
 
 ```bash
 mkdir -p /data/glm-5.2-start
@@ -221,10 +291,14 @@ vim /data/deploy_glm5.2_dp32tp1/mmc-local.conf
 ock.mmc.local_service.dram.size = 600GB
 ```
 
-说明：每个节点根据实际情况进行设置，最终可用kv pool空间为4台A3节点设置的dram.size空间总和，如4台节点都设置为600GB，则最终可用池化空间为600GB * 4 = 2400GB。每台节点占用空间可以不同。
+> [! NOTE] Description
+> The total of dram.size space, set for 4 A3 nodes in kv pol space, is set for each node, and 600 * 4 = 2400 GB is set for each node. Each node can be occupied differently.
+
 **步骤三**：新建独立进程启动脚本。
 
-`vim /data/deploy_glm5.2_dp32tp1/memcache.py`
+```bash
+vim /data/deploy_glm5.2_dp32tp1/memcache.py
+```
 
 脚本内容：
 
@@ -254,13 +328,14 @@ export MMC_LOCAL_CONFIG_PATH=/data/deploy_glm5.2_dp32tp1/mmc-local.conf
 nohup python3 /data/deploy_glm5.2_dp32tp1/memcache.py >> /data/mmc-log/run_mmc-local.log 2>&1 &
 ```
 
-**注意**：独立进程启动脚本执行完后，不要着急拉起GLM-5.2的vllm serve服务，查看/data/mmc-log/run_mmc-local.log日志，待4台节点均出现如下日志时，说明4台节点独立进程占用内存正常。若出现内存分配失败的报错，则需要调低ock.mmc.local_service.dram.size配置，重新拉起独立进程，直到4个独立进程均成功拉起。
+> [! TIP] Attention.
+> Upon completion of the start-up script of the independence process, do not rush to pull up the vllm service of the GLM-5.2 and view the logs/data/mmc-log/run_mmc-local.log, which indicate that the four node independent processes are normal when all four dots appear, indicating that the four node independent processes are normal. In case of error in the distribution of memory, it is necessary to lower the set-up of the lock. mmc.local_service.dram. size and restart the independence process until the four independent processes are successfully launched.
 
 ```text
 Successfully initialized memcache.
 ```
 
-也可以通过 `http://<P0_node_ip>:8000/metrics/summary` 页面快速访问确认总kv pool大小
+You can also quickly access the `http://<P0_node_ip>:8000/metrics/summary` page to confirm the total kv pool size.
 
 ## 部署GLM-5.2高性能服务
 
@@ -368,7 +443,7 @@ if __name__ == "__main__":
 
 ### 在所有的节点容器中准备部署脚本run_dp_template.sh
 
-P节点
+**P Node**
 
 ```bash
 nic_name="bond0" # change to your own nic name
@@ -454,7 +529,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D节点
+**D Node**
 
 ```bash
 nic_name="eth-bond4" # change to your own nic name
@@ -540,7 +615,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
 
 ### 依次在每个节点上启动推理服务
 
-Prefill1 Node0启动，创建p0-run.sh文件运行，需要修改高亮的地方为实际的ip和端口：
+Prefill1 Node0 starts, creates p0-run.sh file running, needs to be modified to highlight the actual IPip and port:
 
 ```bash
 nohup python launch_online_dp.py \
@@ -580,9 +655,9 @@ nohup python launch_online_dp.py \
   >> launch_dp_output.log 2>&1 &
 ```
 
-### 通过proxy对外提供服务ip和端口
+### Delivery of IP and port services through proxy
 
-脚本从容器中的/vllm-workspace路径下的版本文件中中获取：
+Scripts are obtained from the version files in the container under the /vllm-workspace path:
 
 ```bash
 root@localhost:/vllm-workspace# find -name load_balance_proxy_server_example.py
@@ -650,15 +725,18 @@ nohup python load_balance_proxy_server_example.py \
 ```
 
 创建好脚本后，执行以下命令拉起代理服务：
-`bash start_proxy.sh`
+
+```bash
+bash start_proxy.sh
+```
 
 ## 部署GLM-5.2长序列（1M）服务
 
-脚本launch_online_dp.py参考前一节高性能服务
+Script launch_online_dp.py refers to the previous section of high performance services.
 
 ### 所有节点部署脚本配置
 
-P0节点配置
+**P0 Node Configuration**
 
 ```bash
 nic_name="bond0"
@@ -747,7 +825,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-P1节点配置
+**P1 Node Configuration**
 
 ```bash
 nic_name="bond0"
@@ -836,7 +914,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D0节点配置
+**D0 Node Configuration**
 
 ```bash
 nic_name="eth-bond4"
@@ -925,7 +1003,7 @@ vllm serve /data/GLM-5.2-w4a8c8 \
     }'
 ```
 
-D1节点配置
+**D1 Node Configuration**
 
 ```bash
 nic_name="eth-bond4"
@@ -1017,12 +1095,13 @@ vllm serve /data/GLM-5.2-w4a8c8 \
 ### 依次在每个节点上启动推理服务
 
 将前一节的四个启动脚本创建成对应的**-run.sh文件，四台机器各自执行：
-`nohup bash p0-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash p1-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash d0-run.sh >> launch_dp_output.log 2>&1 &`
-`nohup bash d1-run.sh >> launch_dp_output.log 2>&1 &`
 
-### 通过proxy对外提供服务ip和端口
+- `nohup bash p0-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash p1-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash d0-run.sh >> launch_dp_output.log 2>&1 &`
+- `nohup bash d1-run.sh >> launch_dp_output.log 2>&1 &`
+
+### Delivery of IP and port services through proxy
 
 创建start_proxy.sh脚本，拉起代理转发服务，脚本内容如下：
 
@@ -1045,11 +1124,14 @@ nohup python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_
 ```
 
 创建好脚本后，执行以下命令拉起代理服务：
-`bash start_proxy.sh`
+
+```bash
+bash start_proxy.sh
+```
 
 ## 性能测试
 
-在四机A3集群上，基于GLM5.2-w4a8c8量化模型、PD分离架构（2节点组成Prefill + 2节点 Decode）基于高性能服务配置，对MemCache前缀缓存进行了4组场景的性能测试。有缓存测试数据的前缀数量种类是并发数量一半，90%前缀重复，--dp 4预热前缀测试，模拟多用户多种前缀AI Coding场景。主要结果如下
+In the four A3 clusters, based on the GLM 5.2-w4a8c8 quantitative model, the PD separation architecture (two nodes consisting of Prefil + 2 nodes) and based on high performance service configurations, the MemCache pre-fix cache was tested for performance. The prefix types with cache test data are half-sale, 90 per cent pre-suffix duplicates, -dp 4 pre-heat pre-fix tests, with the following main results.
 
 | 场景         | Input Len | 实际 并发 | 有无缓存   | TTFT(ms) | TTFT降幅 | 输出吞吐(token/s) | 输出吞吐提升 |
 | ------------ | --------- | --------- | ---------- | -------- | -------- | ----------------- | ------------ |

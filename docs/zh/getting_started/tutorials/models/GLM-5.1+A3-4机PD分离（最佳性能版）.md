@@ -1,10 +1,52 @@
-# 20260714此文档已过期，请参考[A3 * 4 + GLM5.1](./GLM-5.1+A3-4机PD分离.md)
+# GLM-5.1 +A3-4 PD separation (best performance version)
+
+> [! TIP] Information
+> **20260714 is out of date, please refer to[A3 * 4 + GLM5.1](./GLM-5.1+A3-4机PD分离.md)**
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 **GLM-5.1** 是智谱最新旗舰模型，代码能力大大增强，**长程任务**显著提升，能够在单次任务中持续、自主地工作长达 8 小时，完成从规划、执行到迭代优化的完整闭环，交付工程级成果。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+4 A3 Node by 2P2D, adopted**Integrated deployment**LocalService for all nodes follows the vLLM process load (`dram.size = 25GB`) and uses `device_sdma` for transfer between nodes; requests for uniform transmission to P/ D nodes from the requested forwarding agent `load_balance_proxy_server_example.py` (capture as `start_proxy.sh` pull, default listening 8000 port).
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P Node (P0, P1, A3)"]
+        VP["vLLM Prefill Process<br/>Internal LocalService（device_sdma）<br/>dram.size = 25GB/cal"]:::vllm
+    end
+    subgraph D["D Nodes (D0, D1, A3)"]
+        VD["vLLM Decode Process<br/>Internal LocalService（device_sdma）<br/>dram.size = 25GB/cal"]:::vllm
+    end
+    M["MetaService process <br/> deployed at any node"]:::meta
+    X["Request for forwarding agent<br/>load_balance_proxy_server_example.py<br/>start_proxy.sh（--port 8000）"]:::proxy
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["Integration deployment (per card process) <br/> vLLM process embedded LocalService contribution memory <br/>Q3QX = contribution per process (per card)"]:::vllm
+        LG2["MetaService"]:::meta
+        LG3["Request forwarding proxy"]:::proxy
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | All P/ D nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| Request forwarding proxy | Any machine with access to P/ D nodes (example `10.246.224.16`) | `start_proxy.sh` (internal call `load_balance_proxy_server_example.py`) | `--host`, `--port 8000`, `--prefiller-hosts`/ `--prefiller-ports`, `--decoder-hosts`/ `--decoder-ports` Fill in by actual P/ D node IP and port |
 
 ## 测试结果总结
 
@@ -21,7 +63,7 @@
 | 128K × 20CC | 131072 | 1024 | 10 | 80 | 20 | 17.82 | 0 | 无 | 107,496 | / | 20.3 | 142.3 | / |
 | 128K × 20CC | 131072 | 1024 | 10 | 80 | 20 | 17.90 | 0 | 90% | 39,251 | 63.5% | 20.9 | 294.9 | 107.2% |
 
-主要结论：
+**Main conclusions**：
 
 1. **64K 上下文**：提升并发可放大缓存收益，20 并发升至 30 并发后吞吐提升至 143.20%。
 2. **同 20 并发下**，输入从 64K 拉长至 128K，TTFT 降幅由 84.5% 跌至 63.5%，缓存优化效果明显衰减。
@@ -29,7 +71,7 @@
 
 ## 部署
 
-本文采用的部署方案基于 [vllm-ascend部署GLM-5.1官方指导文档](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/tutorials/models/GLM5.html) 修改
+The deployment options used herein are based on: [Vllm-ascend Deployment of GLM-51 Official Guidance Document](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/tutorials/models/GLM5.html) Modify.
 
 【硬件配置】Atlas 900 A3 SuperPoD 四机64卡
 
@@ -65,9 +107,9 @@ vllm_ascend                              0.18.0rc1              /vllm-workspace/
 3. metrics以及GLM5 chat template：<https://github.com/vllm-project/vllm/issues/39614>
 4. 修复偶尔崩溃：<https://github.com/vllm-project/vllm/pull/34079>
 
-### 1. 安装MF
+### 1. Install MemFabric
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+MemCache and its companions have been installed in the official vllm-ascend mirror, and the available versions can be consulted in the following ways:
 
 ```shell
 pip list | grep mem
@@ -82,15 +124,13 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 如果因网络原因无法在线安装，可以在 [PyPI · The Python Package Index](https://pypi.org/) 下载安装包离线安装。
 
-安装其他非正式发布版可以直接源码编译安装，参考官方文档即可
-
-[memcache/doc/install_run.md](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md)
+Installation of other non-official release versions for direct source compilation, reference [Official Compiled Document](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md).
 
 ### 2. 修改配置文件
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下
+On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -124,17 +164,14 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma
 
-## 每个推理进程提供25GB池化空间，可根据环境情况进行调整
+## Each card (each vLLM inference process) contributes 25 GB. Adjust this value for your environment.
 ock.mmc.local_service.dram.size = 25GB
 ```
 
-更多配置可以参考官方文档 <https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md>
+More configurations can refer to official documents <https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md>.
 
 ### 3. 准备推理服务启动相关脚本
 
@@ -245,9 +282,9 @@ if __name__ == "__main__":
 
 #### 3.2 vLLM启动脚本
 
-在每个节点上准备脚本 `run_dp_template.sh`
+Prepare scripts on each node `run_dp_template.sh`:
 
-##### P0
+**P0**
 
 ```shell
 nic_name="br-provider" # change to your own nic name
@@ -340,7 +377,7 @@ vllm serve /model/ \
     }'
 ```
 
-##### P1
+**P1**
 
 ```shell
 nic_name="br-provider" # change to your own nic name
@@ -434,7 +471,7 @@ vllm serve /model/ \
     }'
 ```
 
-##### D0
+**D0**
 
 ```shell
 nic_name="br-provider" # change to your own nic name
@@ -529,7 +566,7 @@ vllm serve /model/ \
     }'
 ```
 
-##### D1
+**D1**
 
 ```shell
 nic_name="br-provider" # change to your own nic name
@@ -628,28 +665,28 @@ vllm serve /model/ \
 
 **需要根据环境做相应修改的包括：**
 
-- local_ip：本机IP地址
-- nic_name：本地网卡名称
-- 权重路径
+- local_ip: Local IP address.
+- nic_name: Local card name.
+- Weight path.
 
-**相比基线脚本，启用MF时仅涉及以下两点变化**
+**Compared to the baseline script, the MF is enabled only with the following two changes:**
 
-1. 添加了环境变量导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
+1. Adds an environment variable to import the MemCache LocalService profile path (here is the whl package default profile path).
 
     ```bash
     export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
     ```
 
-2. kv-transfer-config从仅使用MooncakeConnectorV1变为同时使用MooncakeConnectorV1+AscendStoreConnector
+2. kv-transfer-config changed from only MooncakeConnectV1 to also MooncakeConnectV1+AscendStoreConnector.
 
-   - MooncakeConnectorV1负责每个请求P=>D传输kvcache
-   - AscendStoreConnector负责调用memcache读写接口实现请求间prefix cache复用
+   - MooncakeConnectorV1 is responsible for each request P=D transmits kvcache.
+   - AscendStoreConnector is responsible for calling the memcache reading and writing interface to make the request re-trieved.
 
 #### 3.3 请求转发脚本
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+Get agent from vllm-ascend repository[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
-使用如下脚本启动转发（需要修改对应ip、port为服务实际启动时所设置的ip、port）
+Start forwarding using the following scripts (requires to modify the corresponding ip, ip, port set for the actual start of the service):
 
 ```shell
 unset http_proxy
@@ -693,33 +730,33 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 4.2 拉起推理服务
 
-然后在每个节点上通过以下命令拉起推理服务
+The reasoning service is then drawn up at each node by the following order.
 
-##### P0
+**P0**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 10.246.224.2 --dp-rpc-port 63521 --vllm-start-port 6700
 ```
 
-##### P1
+**P1**
 
 ```shell
 python launch_online_dp.py --dp-size 4 --tp-size 8 --dp-size-local 2 --dp-rank-start 2 --dp-address 10.246.224.2 --dp-rpc-port 63521 --vllm-start-port 6700
 ```
 
-##### D0
+**D0**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 4 --dp-rank-start 0 --dp-address 10.246.224.15 --dp-rpc-port 63523 --vllm-start-port 6721
 ```
 
-##### D1
+**D1**
 
 ```shell
 python launch_online_dp.py --dp-size 8 --tp-size 4 --dp-size-local 4 --dp-rank-start 4 --dp-address 10.246.224.15 --dp-rpc-port 63523 --vllm-start-port 6721
 ```
 
-最后拉起请求转发脚本
+Finally pull up a request for forwarding script:
 
 ```shell
 bash start_proxy.sh
@@ -727,4 +764,4 @@ bash start_proxy.sh
 
 ## FAQ
 
-如果遇到申请内存时报错：Try HalMemCreate ret: -6，请参考[MemCache+vLLM+A3分离部署文档](../../MemCache+vLLM+A3独立部署案例.md)。
+If you are wrong about your application memory: Try HalMemCreate Ret:-6, please.[MemCache +vLLM+A3 disaggregated deployment Document](../../MemCache+vLLM+A3分离部署案例.md).

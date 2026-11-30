@@ -12,6 +12,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
+#include <tuple>
 #include <memory>
 #include <string>
 #include <thread>
@@ -102,4 +104,19 @@ TEST(ClientBatchAlloc, UninitializedClientReturnsZeroForEveryKey)
     const mmc_put_options options{};
     EXPECT_EQ(client.BatchMalloc(keys, sizes, options, TEST_LEASE_TTL_MS, gvas), MMC_CLIENT_NOT_INIT);
     EXPECT_EQ(gvas, std::vector<uintptr_t>(keys.size(), 0));
+}
+
+TEST(ClientBatchGet, CopyFailureOnlyUpdatesSubmittedKeyIndices)
+{
+    MmcClientDefault client("batch_get_test");
+    std::promise<int32_t> copy;
+    copy.set_value(MMC_ERROR);
+    std::vector<std::tuple<uint32_t, uint32_t, std::future<int32_t>>> futures;
+    std::vector<int> results{MMC_OK, MMC_OK, MMC_OK};
+    const std::vector<size_t> ndsIndices{1};
+    futures.emplace_back(0, results.size() - 1, copy.get_future());
+
+    client.WaitFeatures(futures, results, ndsIndices);
+
+    EXPECT_EQ(results, (std::vector<int>{MMC_ERROR, MMC_OK, MMC_ERROR}));
 }

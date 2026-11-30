@@ -294,6 +294,100 @@ TEST_F(TestMmcGlobalAllocator, FreeCrossRank)
               size * (allocReq.preferredRank_.empty() ? 0 : allocReq.preferredRank_[0]) + 1 * allocReq.blobSize_);
 }
 
+/* Drain feature: driving rank must be removed from the distribution candidate; stop/ unmount recovered */
+TEST_F(TestMmcGlobalAllocator, DrainExcludesRanksFromAlloc)
+{
+    MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
+    uint64_t size = SIZE_32K * 10U;
+    for (uint32_t i = 0; i < 4; i++) {
+        MmcLocation loc;
+        MmcLocalMemlInitInfo info;
+        loc.mediaType_ = MEDIA_DRAM;
+        loc.rank_ = i;
+        info.bmAddr_ = size * i;
+        info.capacity_ = size;
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+        allocator->Mount(loc, info);
+        allocator->BuildFromBlobs(loc, blobMap);
+        allocator->Start(loc);
+    }
+
+    EXPECT_FALSE(allocator->IsDraining(0));
+    allocator->StartDraining({0, 1});
+    EXPECT_TRUE(allocator->IsDraining(0));
+    EXPECT_TRUE(allocator->IsDraining(1));
+    EXPECT_FALSE(allocator->IsDraining(2));
+    EXPECT_EQ(allocator->GetDrainingRanks().size(), 2U);
+
+    /* Randomly assigned 20 times, the drop point can only be rank 2/3 */
+    for (int i = 0; i < 20; i++) {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
+        std::vector<MmcMemBlobPtr> blobs;
+        Result ret = allocator->Alloc(allocReq, blobs);
+        ASSERT_EQ(ret, MMC_OK);
+        ASSERT_EQ(blobs.size(), 1U);
+        EXPECT_NE(blobs[0]->Rank(), 0U);
+        EXPECT_NE(blobs[0]->Rank(), 1U);
+        allocator->Free(blobs);
+    }
+
+    /* Not allowed for visible designations either. */
+    {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.preferredRank_.push_back(0);
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
+        std::vector<MmcMemBlobPtr> blobs;
+        EXPECT_NE(allocator->Alloc(allocReq, blobs), MMC_OK);
+        /* Alloc's internal failure path is free and no more releases here. */
+        blobs.clear();
+    }
+
+    /* rank 0 reused after canceling */
+    allocator->StopDraining({0, 1});
+    EXPECT_FALSE(allocator->IsDraining(0));
+    {
+        AllocOptions allocReq;
+        allocReq.blobSize_ = SIZE_32K;
+        allocReq.numBlobs_ = 1;
+        allocReq.mediaType_ = MEDIA_DRAM;
+        allocReq.preferredRank_.push_back(0);
+        allocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
+        std::vector<MmcMemBlobPtr> blobs;
+        EXPECT_EQ(allocator->Alloc(allocReq, blobs), MMC_OK);
+        allocator->Free(blobs);
+    }
+}
+
+// After mandatory unloading of an medium, rank remains frozen until it is fully written off.
+TEST_F(TestMmcGlobalAllocator, ForceUnmountKeepsRankDraining)
+{
+    MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
+    uint64_t size = SIZE_32K * 10U;
+    MmcLocation loc;
+    MmcLocalMemlInitInfo info;
+    loc.mediaType_ = MEDIA_DRAM;
+    loc.rank_ = 7;
+    info.bmAddr_ = 0;
+    info.capacity_ = size;
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    allocator->Mount(loc, info);
+    allocator->BuildFromBlobs(loc, blobMap);
+    allocator->Start(loc);
+
+    allocator->StartDraining({7});
+    EXPECT_TRUE(allocator->IsDraining(7));
+
+    EXPECT_EQ(allocator->ForceUnmount(loc), MMC_OK);
+    EXPECT_TRUE(allocator->IsDraining(7));
+}
+
 TEST_F(TestMmcGlobalAllocator, MountUnmount)
 {
     MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
@@ -376,6 +470,37 @@ TEST_F(TestMmcGlobalAllocator, MountUnmount)
         cout << "blob[" << i << "] rank: " << blobs2[i]->Rank() << endl;
         EXPECT_EQ(blobs2[i]->Size(), allocReq.blobSize_);
     }
+}
+
+// Target rank ForceAssign should be reported as an exclusive error code -3016:
+// "OOM" of clit BatchPut determines the distinction between reliance on it and structural MMC_ERROR
+TEST_F(TestMmcGlobalAllocator, AllocExhaustedReturnsNotEnoughMemory)
+{
+    MmcGlobalAllocatorPtr allocator = MmcMakeRef<MmcGlobalAllocator>();
+    constexpr uint64_t blobBytes = SIZE_32K;
+    MmcLocation loc;
+    loc.mediaType_ = MEDIA_DRAM;
+    loc.rank_ = 7;
+    MmcLocalMemlInitInfo info;
+    info.bmAddr_ = blobBytes * 7;
+    info.capacity_ = blobBytes; // Only one blob
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    EXPECT_EQ(allocator->Mount(loc, info), MMC_OK);
+    EXPECT_EQ(allocator->BuildFromBlobs(loc, blobMap), MMC_OK);
+    allocator->Start(loc);
+
+    AllocOptions allocReq;
+    allocReq.blobSize_ = blobBytes;
+    allocReq.numBlobs_ = 1;
+    allocReq.preferredRank_ = {7};
+    allocReq.mediaType_ = MEDIA_DRAM;
+    allocReq.flags_ = ALLOC_FORCE_BY_RANK;
+
+    std::vector<MmcMemBlobPtr> blobs;
+    EXPECT_EQ(allocator->Alloc(allocReq, blobs), MMC_OK); // It's full of space.
+
+    std::vector<MmcMemBlobPtr> more;
+    EXPECT_EQ(allocator->Alloc(allocReq, more), MMC_NOT_ENOUGH_MEMORY);
 }
 
 TEST_F(TestMmcGlobalAllocator, AllocWhenEmpty)

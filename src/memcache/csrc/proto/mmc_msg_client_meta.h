@@ -166,10 +166,14 @@ struct BatchGetRequest : MsgBase {
     uint64_t operateId_;
     uint32_t rankId_;
     std::vector<std::string> keys_;
+    uint16_t targetMediaType_{MEDIA_NONE};
+    uint8_t slot_{0};
 
     BatchGetRequest() : MsgBase{0, ML_BATCH_GET_REQ, 0}, operateId_{0}, rankId_{0} {}
-    explicit BatchGetRequest(const std::vector<std::string> &keys, uint32_t rankId, uint64_t operateId)
-        : MsgBase{0, ML_BATCH_GET_REQ, 0}, keys_(keys), rankId_(rankId), operateId_(operateId)
+    explicit BatchGetRequest(const std::vector<std::string> &keys, uint32_t rankId, uint64_t operateId,
+                             uint16_t targetMediaType = MEDIA_NONE)
+        : MsgBase{0, ML_BATCH_GET_REQ, 0}, operateId_(operateId), rankId_(rankId), keys_(keys),
+          targetMediaType_(targetMediaType)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -180,17 +184,21 @@ struct BatchGetRequest : MsgBase {
         packer.Serialize(operateId_);
         packer.Serialize(rankId_);
         packer.Serialize(keys_);
+        packer.Serialize(targetMediaType_);
+        packer.Serialize(slot_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(operateId_);
-        packer.Deserialize(rankId_);
-        packer.Deserialize(keys_);
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "deserialize msgVer failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "deserialize msgId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "deserialize destRankId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(operateId_), "deserialize operateId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(rankId_), "deserialize rankId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(keys_), "deserialize keys failed");
+        MMC_RETURN_ERROR(packer.Deserialize(targetMediaType_), "deserialize targetMediaType failed");
+        MMC_RETURN_ERROR(packer.Deserialize(slot_), "deserialize slot failed");
         return MMC_OK;
     }
 };
@@ -293,6 +301,7 @@ struct BatchAllocRequest : MsgBase {
 };
 
 struct BatchAllocResponse : MsgBase {
+    std::vector<uint8_t> fileSlots_;
     std::vector<std::vector<MmcMemBlobDesc>> blobs_;
     std::vector<uint8_t> numBlobs_;
     std::vector<uint16_t> prots_;
@@ -319,20 +328,22 @@ struct BatchAllocResponse : MsgBase {
         packer.Serialize(numBlobs_);
         packer.Serialize(blobs_);
         packer.Serialize(results_);
+        packer.Serialize(fileSlots_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(prots_);
-        packer.Deserialize(priorities_);
-        packer.Deserialize(leases_);
-        packer.Deserialize(numBlobs_);
-        packer.Deserialize(blobs_);
-        packer.Deserialize(results_);
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "deserialize msgVer failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "deserialize msgId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "deserialize destRankId failed");
+        MMC_RETURN_ERROR(packer.Deserialize(prots_), "deserialize prots failed");
+        MMC_RETURN_ERROR(packer.Deserialize(priorities_), "deserialize priorities failed");
+        MMC_RETURN_ERROR(packer.Deserialize(leases_), "deserialize leases failed");
+        MMC_RETURN_ERROR(packer.Deserialize(numBlobs_), "deserialize numBlobs failed");
+        MMC_RETURN_ERROR(packer.Deserialize(blobs_), "deserialize blobs failed");
+        MMC_RETURN_ERROR(packer.Deserialize(results_), "deserialize results failed");
+        MMC_RETURN_ERROR(packer.Deserialize(fileSlots_), "deserialize fileSlots failed");
         return MMC_OK;
     }
 };
@@ -578,6 +589,8 @@ struct BatchUpdateResponse : MsgBase {
 struct BmRegisterRequest : MsgBase {
     uint32_t rank_{UINT32_MAX};
     std::string backendId_{};
+    // Node tag: selected source unit for the dry, decoupling with the backId of kv_event
+    std::string nodeLabel_{};
     std::string role_{}; // "writer" (P, writes) / "memory" (D, provides memory only), for node-affinity allocation.
     std::vector<uint16_t> mediaType_{};
     std::vector<uint64_t> addr_{};
@@ -585,6 +598,7 @@ struct BmRegisterRequest : MsgBase {
     std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList_;
     bool storageEnabled_{false};
     bool ssdMetadataSeparated_{false};
+    uint8_t slot_{0};
 
     BmRegisterRequest() : MsgBase{0, ML_BM_REGISTER_REQ, 0} {}
 
@@ -602,6 +616,8 @@ struct BmRegisterRequest : MsgBase {
         packer.Serialize(blobList_);
         packer.Serialize(storageEnabled_);
         packer.Serialize(ssdMetadataSeparated_);
+        packer.Serialize(nodeLabel_);
+        packer.Serialize(slot_);
         return MMC_OK;
     }
 
@@ -619,6 +635,8 @@ struct BmRegisterRequest : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(blobList_), "deserialize blobList failed");
         MMC_RETURN_ERROR(packer.Deserialize(storageEnabled_), "deserialize storageEnabled failed");
         MMC_RETURN_ERROR(packer.Deserialize(ssdMetadataSeparated_), "deserialize ssdMetadataSeparated failed");
+        MMC_RETURN_ERROR(packer.Deserialize(nodeLabel_), "deserialize nodeLabel failed");
+        MMC_RETURN_ERROR(packer.Deserialize(slot_), "deserialize slot failed");
         return MMC_OK;
     }
 };

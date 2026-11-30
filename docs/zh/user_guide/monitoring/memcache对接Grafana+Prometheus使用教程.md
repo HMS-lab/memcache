@@ -1,13 +1,13 @@
-# memcache对接Grafana+Prometheus使用教程
+# MemCache connects to the Grafana+Prometheus tutorial
 
-当前使用的版本为grafana-10.4.2与prometheus-3.12.0，需要根据使用服务器的架构来选择下载的小版本
+The version currently in use is gravana-10.4.2 and prometheus-3.12.0. A small version of the download needs to be selected according to the structure of the server.
 
 下载地址：
 
-- **grafana**：<https://grafana.com/grafana/download/10.4.2?platform=arm>
-- **prometheus**：<https://prometheus.io/download/>
+- **Grafana**：<https://grafana.com/grafana/download/10.4.2?platform=arm>
+- **Prometheus**：<https://prometheus.io/download/>
 
-首先，需要确认服务器架构。可以通过以下命令来查看：
+First, the server structure needs to be confirmed and can be viewed by the following command:
 
 ```bash
 uname -a
@@ -17,7 +17,7 @@ uname -a
 
 **Grafana**
 
-根据你的服务器架构，下载相应的Grafana版本：
+According to the server structure, download the corresponding Grafana version:
 
 ```bash
 wget https://dl.grafana.com/enterprise/release/grafana-enterprise-10.4.2.linux-arm64.tar.gz --no-check-certificate
@@ -26,7 +26,7 @@ tar -zxvf grafana-enterprise-10.4.2.linux-arm64.tar.gz
 
 **Prometheus**
 
-同样，根据你的服务器架构，下载相应的Prometheus版本：
+Similarly, according to the server structure, download the corresponding Prometheus version:
 
 ```bash
 wget https://github.com/prometheus/prometheus/releases/download/v3.12.0/prometheus-3.12.0.linux-arm64.tar.gz
@@ -37,9 +37,9 @@ tar -zxvf prometheus-3.12.0.linux-arm64.tar.gz
 
 **Prometheus**
 
-修改 prometheus.yml 文件，增加监听的端口和目标：
+Modify prometheus.yml files to add intercept ports and targets:
 
-```ini
+```yaml
 # my global config
 global:
   scrape_interval: 15s # Set the scrape interval to every 15 seconds. Default is every 1 minute.
@@ -90,46 +90,46 @@ cd grafana-v10.4.2/
 
 ## 3. 配置Grafana
 
-打开浏览器，访问Grafana的Web界面：<http://141.61.39.235:3000/>
+1. Opens the browser to access the Web interface in Grafana: <http://141.61.39.235:3000/>.
 
-使用默认的用户名和密码 admin 登录，并设置新密码
+2. Use the default username and password admin login and set the new password.
 
-添加Prometheus数据源：
+3. Add Prometheus data source:
 
-在左侧菜单中选择 Connections -> Data Sources -> Add data source
+    Selects on the left menus - > Data Sources - > Add data source.
 
-选择 Prometheus
+4. Select Prometheus.
 
-在 HTTP 部分，输入Prometheus的URL，例如 <http://141.61.39.235:9090/>
+    Enter the URL of Prometheus, for example <http://141.61.39.235:9090/>, in the HTTP section.
 
-点击 Save & Test
+5. Click Save & Test.
 
 ## 4. 创建仪表盘
 
-在Grafana中，选择 Dashboard -> new
+1. In Grafana, choose Dashboard-- > new.
 
-添加新的面板，选择 Add query，选择你刚刚添加的Prometheus数据源
+2. Adds a new panel, selects Add Query, selects the Prometheus data source that you have just added.
 
-选择你想要显示的指标，例如 memcache 相关的指标。
+3. Select the indicator you want to display, such as the related indicator for MemCache.
 
-也可以在Dashboard -> new 之后选择import使用已有的模板
+You can also select the existing template for the Import after Dashboard - > new:
 
-模板1：
+- Template 1
 
-```text
-https://gitcode.com/Ascend/memcache/blob/master/example/metrics/memcache_dashboard_graph.json
-```
+    ```text
+    https://gitcode.com/Ascend/memcache/blob/master/example/metrics/memcache_dashboard_graph.json
+    ```
 
- 效果展示图
+    效果展示图
 
-![1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg](https://raw.gitcode.com/user-images/assets/7672915/d6e337f2-54ca-4e83-87d4-07b4b377ba8f/1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg '1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg')
+    ![1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg](https://raw.gitcode.com/user-images/assets/7672915/d6e337f2-54ca-4e83-87d4-07b4b377ba8f/1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg '1FF81AF5-30BB-4E19-8BAA-7EE50CE9DBE7.jpg')
 
-模板2：
+- Template 2
 
-```text
-https://gitcode.com/Ascend/memcache/blob/master/example/metrics/memcache_dashboard_math.json
-```
+    ```text
+    https://gitcode.com/Ascend/memcache/blob/master/example/metrics/memcache_dashboard_math.json
+    ```
 
- 效果展示图
+    效果展示图
 
- ![A3A78D98-4979-45FE-F22A-CF03D292611F.jpg](https://raw.gitcode.com/user-images/assets/7672915/5df55eb2-bec4-45a0-a71d-cb34a708f9c7/A3A78D98-4979-45FE-F22A-CF03D292611F.jpg 'A3A78D98-4979-45FE-F22A-CF03D292611F.jpg')
+    ![A3A78D98-4979-45FE-F22A-CF03D292611F.jpg](https://raw.gitcode.com/user-images/assets/7672915/5df55eb2-bec4-45a0-a71d-cb34a708f9c7/A3A78D98-4979-45FE-F22A-CF03D292611F.jpg 'A3A78D98-4979-45FE-F22A-CF03D292611F.jpg')

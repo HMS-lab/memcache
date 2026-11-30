@@ -19,7 +19,31 @@
 #include "mmc_acc_runtime.h"
 namespace ock::mmc_acc {
 enum class AccHttpMethod : uint8_t { GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH };
-enum class AccHttpStatusCode : uint16_t { OK = 200 };
+// HTTP status codes used by the REST server; values follow RFC 9110.
+enum class AccHttpStatusCode : uint16_t {
+    OK = 200,                     /* 200 OK */
+    CREATED = 201,                /* 201 Created */
+    ACCEPTED = 202,               /* 202 Accepted */
+    NO_CONTENT = 204,             /* 204 No Content */
+    MOVED_PERMANENTLY = 301,      /* 301 Moved Permanently */
+    FOUND = 302,                  /* 302 Found */
+    NOT_MODIFIED = 304,           /* 304 Not Modified */
+    BAD_REQUEST = 400,            /* 400 Bad Request */
+    UNAUTHORIZED = 401,           /* 401 Unauthorized */
+    FORBIDDEN = 403,              /* 403 Forbidden */
+    NOT_FOUND = 404,              /* 404 Not Found */
+    METHOD_NOT_ALLOWED = 405,     /* 405 Method Not Allowed */
+    REQUEST_TIMEOUT = 408,        /* 408 Request Timeout */
+    CONFLICT = 409,               /* 409 Conflict */
+    GONE = 410,                   /* 410 Gone */
+    LENGTH_REQUIRED = 411,        /* 411 Length Required */
+    PAYLOAD_TOO_LARGE = 413,      /* 413 Payload Too Large */
+    UNSUPPORTED_MEDIA_TYPE = 415, /* 415 Unsupported Media Type */
+    TOO_MANY_REQUESTS = 429,      /* 429 Too Many Requests */
+    INTERNAL_SERVER_ERROR = 500,  /* 500 Internal Server Error */
+    NOT_IMPLEMENTED = 501,        /* 501 Not Implemented */
+    SERVICE_UNAVAILABLE = 503,    /* 503 Service Unavailable */
+};
 class AccHttpRequestContext {
 public:
     explicit AccHttpRequestContext(smem_acc_http_request_t request);

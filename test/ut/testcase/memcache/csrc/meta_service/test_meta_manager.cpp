@@ -15,9 +15,11 @@
 #include <iostream>
 #include <limits>
 #include <thread>
+#include <utility>
 #include "gtest/gtest.h"
 #include "mmc_meta_manager.h"
 #include "mmc_meta_mgr_proxy.h"
+#include "mmc_meta_service.h"
 #include "mmc_def.h"
 #include "mmc_ref.h"
 
@@ -36,6 +38,21 @@ public:
     void TearDown() override;
 
 protected:
+    static void AttachDeferredRead(MmcMetaManagerPtr &manager, const std::string &key, uint64_t operateId,
+                                   const MmcMemObjMetaPtr &object, MmcMemMetaDesc &meta, MediaType target, uint8_t slot)
+    {
+        const std::vector<std::string> keys{key};
+        const std::vector<uint64_t> sizes;
+        std::vector<MmcMemMetaDesc> metas{meta};
+        GetByRankContext context(keys, operateId, metas, sizes);
+        context.objs.front() = object;
+        context.deferredLockList.push_back(0);
+        context.targetMediaType = target;
+        context.slot = slot;
+        manager->AttachReadLocks(context);
+        meta = std::move(metas.front());
+    }
+
     // 桥接访问 MmcMetaManager 私有成员（TestMmcMetaManager 是 friend）
     static auto &MetaContainer(MmcRef<MmcMetaManager> &mgr)
     {
@@ -49,11 +66,23 @@ protected:
     {
         return mgr->rewarmThreadPool_;
     }
+    static auto &DrainThreadPool(MmcRef<MmcMetaManager> &mgr)
+    {
+        return mgr->drainThreadPool_;
+    }
+    static auto &CoordinatorThreadPool(MmcRef<MmcMetaManager> &mgr)
+    {
+        return mgr->threadPool_;
+    }
     // 桥接调用私有方法 ForceEvictForFragmentation（同步执行，返回释放的 key 个数）
     static size_t ForceEvictForFragmentation(MmcRef<MmcMetaManager> &mgr, MediaType media,
                                              const std::vector<uint32_t> &fragmentedRanks, uint64_t wantAllocSize)
     {
         return mgr->ForceEvictForFragmentation(media, fragmentedRanks, wantAllocSize);
+    }
+    static DrainEvictionResult EvictDramForDrain(MmcMetaManagerPtr &mgr, uint64_t targetBytes)
+    {
+        return mgr->ForceEvictForDrain(MEDIA_DRAM, {0U}, targetBytes, MmcDrainStats{});
     }
     // 桥接读取碎片整理单飞行标志（TestMmcMetaManager 是 friend），用于测试等待异步整理完成
     static bool DefragIdle(MmcRef<MmcMetaManager> &mgr)
@@ -105,7 +134,7 @@ protected:
         const std::vector<std::string> keys{key};
         const std::vector<MmcMemObjMetaPtr> objects{object};
         std::vector<MmcMemMetaDesc> metas(keys.size());
-        const MmcMetaManager::RewarmGroupContext context{UINT32_MAX, 0, keys, objects, metas};
+        const RewarmGroupContext context{UINT32_MAX, 0, keys, objects, metas};
         mgr->RewarmRankGroup(rank, {0}, context, false);
     }
 };
@@ -450,6 +479,64 @@ TEST_F(TestMmcMetaManager, StorageSeparationIsResolvedBySuccessfulStorageMount)
         EXPECT_EQ(manager->IsSsdMetadataSeparated(), separated);
         manager->Stop();
     }
+}
+
+TEST_F(TestMmcMetaManager, FileRouteReturnsOwnersSlot)
+{
+    constexpr uint32_t ownerRank = 9;
+    constexpr uint8_t readerSlot = 1;
+    constexpr uint8_t ownerSlot = MAX_LOCAL_FILE_SLOT;
+    auto manager = MmcMakeRef<MmcMetaManager>(2000, 70, 60);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    const MmcLocation location{ownerRank, MEDIA_DRAM};
+    ASSERT_EQ(manager->Mount({location}, {{4096, SIZE_32K}}, blobs, StorageOptions{true, false, ownerSlot}), MMC_OK);
+    uint8_t slot = 0;
+    EXPECT_FALSE(manager->SelectDirectStorage(ownerRank, 0, slot));
+    EXPECT_TRUE(manager->SelectDirectStorage(ownerRank, readerSlot, slot));
+    EXPECT_EQ(slot, ownerSlot);
+    EXPECT_TRUE(manager->IsSsdAvailable(ownerRank));
+    ASSERT_EQ(manager->Unmount(location), MMC_OK);
+    EXPECT_FALSE(manager->IsSsdAvailable(ownerRank));
+    EXPECT_FALSE(manager->SelectDirectStorage(ownerRank, readerSlot, slot));
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DeferredReadRevalidatesSsdAfterDramEviction)
+{
+    constexpr uint32_t owner = 0;
+    constexpr uint8_t readerSlot = 1;
+    constexpr uint8_t ownerSlot = MAX_LOCAL_FILE_SLOT;
+    constexpr uint64_t gva = 4096;
+    const std::string key = "deferred_read_after_dram_eviction";
+    const auto operateId = GenerateOperateId(owner);
+    auto manager = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    manager->SetMetaNetServer(MmcMakeRef<MetaNetServer>(nullptr));
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    ASSERT_EQ(manager->Mount({{owner, MEDIA_DRAM}}, {{gva, SIZE_32K}}, blobs, StorageOptions{true, false, ownerSlot}),
+              MMC_OK);
+
+    auto object = MmcMakeRef<MmcMemObjMeta>();
+    auto dram = MmcMakeRef<MmcMemBlob>(owner, gva, SIZE_32K, MEDIA_DRAM, READABLE, SIZE_32K);
+    auto ssd = MmcMakeRef<MmcMemBlob>(owner, 0, SIZE_32K, MEDIA_SSD, READABLE, 0);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+
+    MmcMemMetaDesc meta;
+    meta.FillFrom(object, dram);
+    AttachDeferredRead(manager, key, operateId, object, meta, MEDIA_DRAM, readerSlot);
+    EXPECT_TRUE(meta.ssdRouteUnavailable);
+    EXPECT_TRUE(meta.blobs_.empty());
+
+    meta.FillFrom(object, dram);
+    AttachDeferredRead(manager, key, operateId, object, meta, MEDIA_HBM, readerSlot);
+    const auto seq = GetSequenceByOperateId(operateId);
+    ASSERT_EQ(meta.blobs_.size(), 1U);
+    EXPECT_EQ(meta.blobs_.front().mediaType_, MEDIA_SSD);
+    EXPECT_EQ(meta.fileSlot, ownerSlot);
+    EXPECT_TRUE(ssd->HasLease(owner, seq));
+    EXPECT_EQ(ssd->UpdateState(key, owner, seq, MMC_READ_FINISH), MMC_OK);
+    manager->Stop();
 }
 
 TEST_F(TestMmcMetaManager, GetRandomStorageRankUsesStorageRegistration)
@@ -1145,6 +1232,38 @@ TEST_F(TestMmcMetaManager, EvictCallback_NoSsd_GoesToRemove)
     EXPECT_EQ(metaMng->ExistKey(keys[keyId]), MMC_OK);
 
     metaMng->Stop();
+}
+
+// When the only copy is in the draining rank, the water level phase-out protection active read lease can be eliminated after reading.
+TEST_F(TestMmcMetaManager, WatermarkEvictsSoleReplicaOnDrainingRankAfterLeaseEnds)
+{
+    constexpr uint32_t rank = 0;
+    constexpr uint64_t writeId = 1;
+    constexpr uint64_t readId = 2;
+    constexpr uint64_t leaseTtlMs = 60000;
+    const MmcLocation loc{rank, MEDIA_DRAM};
+    const std::string key = "cold-draining";
+    for (auto lruType : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        auto manager = MmcMakeRef<MmcMetaManager>(leaseTtlMs, 90U, 80U, MmcMetaExtConfig{}, 0, 0,
+                                                  MMC_DEFAULT_META_LRU_SHARD_COUNT, lruType);
+        ASSERT_EQ(manager->Start(), MMC_OK);
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+        ASSERT_EQ(manager->Mount(loc, {0, 4 * SIZE_32K}, blobMap), MMC_OK);
+        MmcMemMetaDesc desc;
+        ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {rank}, ALLOC_FORCE_BY_RANK}, writeId, 0, desc),
+                  MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, writeId), MMC_OK);
+        ASSERT_EQ(GlobalAllocator(manager)->TryStartDraining({rank}), std::vector<uint32_t>{rank});
+
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_START, readId), MMC_OK);
+        EvictLeastRecentlyUsedDramOnce(manager);
+        EXPECT_EQ(manager->ExistKey(key), MMC_OK);
+
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_FINISH, readId), MMC_OK);
+        EvictLeastRecentlyUsedDramOnce(manager);
+        EXPECT_EQ(manager->ExistKey(key), MMC_UNMATCHED_KEY);
+        manager->Stop();
+    }
 }
 
 // Abandoned writes remain reclaimable after their leases expire.
@@ -2733,6 +2852,67 @@ TEST_F(TestMmcMetaManager, Query_WithLayerWiseFlag_SkipsNonReadableBlobs)
     metaMng->Stop();
 }
 
+TEST_F(TestMmcMetaManager, DrainReclaimsExpiredReadLeaseWithoutReadFinish)
+{
+    constexpr uint64_t leaseTtlMs = 500;
+    const MmcLocation loc{0, MEDIA_DRAM};
+    const std::string key = "abandoned-reader";
+    auto manager = MmcMakeRef<MmcMetaManager>(leaseTtlMs, 100U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(manager->Mount(loc, {0, 2 * SIZE_32K}, blobMap), MMC_OK);
+    MmcMemMetaDesc desc;
+    ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, ALLOC_FORCE_BY_RANK}, 1, leaseTtlMs, desc), MMC_OK);
+    ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, 1), MMC_OK);
+    ASSERT_EQ(manager->UpdateState(key, loc, MMC_READ_START, 2), MMC_OK);
+    ASSERT_EQ(EvictDramForDrain(manager, SIZE_32K).keys, 0U);
+
+    // Simulator reader exits: Do not send READ_FINISH and the reader is registered in a copy after expiry.
+    std::this_thread::sleep_for(std::chrono::milliseconds(leaseTtlMs));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(manager)->Get(key, object), MMC_OK);
+    {
+        std::lock_guard<std::mutex> guard(object->Mutex());
+        const auto blobs = object->GetBlobs();
+        ASSERT_EQ(blobs.size(), 1U);
+        ASSERT_EQ(blobs.front()->UseCount(), 1U);
+        ASSERT_EQ(blobs.front()->LeaseTimeoutTtlMs(), 0U);
+    }
+    const auto released = EvictDramForDrain(manager, SIZE_32K);
+    EXPECT_EQ(released.keys, 1U);
+    EXPECT_EQ(released.bytes, SIZE_32K);
+    EXPECT_EQ(manager->ExistKey(key), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(GlobalAllocator(manager)->GetLocFreeSummary(loc).first, 2 * SIZE_32K);
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DrainEvictionStopsAtByteTargetAcrossCandidateWindows)
+{
+    const MmcLocation loc{0, MEDIA_DRAM};
+    auto manager = MmcMakeRef<MmcMetaManager>(2000, 100U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(manager->Mount(loc, {0, 64 * SIZE_32K}, blobMap, false), MMC_OK);
+    for (int i = 0; i < 40; ++i) {
+        const auto key = "drain-bytes-" + std::to_string(i);
+        MmcMemMetaDesc meta;
+        ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, 0}, 1, 0, meta), MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, loc, MMC_WRITE_OK, 1), MMC_OK);
+    }
+
+    // Missing a byte only releases the coldest copy. A larger gap is filled in the same round across the window.
+    const auto small = EvictDramForDrain(manager, 1);
+    EXPECT_EQ(small.keys, 1U);
+    EXPECT_EQ(small.bytes, SIZE_32K);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-0"), MMC_UNMATCHED_KEY);
+    const auto large = EvictDramForDrain(manager, 7 * SIZE_32K + 1);
+    EXPECT_EQ(large.keys, 8U);
+    EXPECT_EQ(large.bytes, 8 * SIZE_32K);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-8"), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(manager->ExistKey("drain-bytes-9"), MMC_OK);
+    manager->Stop();
+}
+
 // 内存碎片强制淘汰：直接从 LRU 尾部强制释放 5% 的 key，无需相邻空闲条件
 // 布局：key_i 位于偏移 i*32K，Remove key_1 后在 [32K,64K) 留下空洞，
 // LRU 尾部 key_0 被直接释放，释放后与空洞合并为 64K 连续块
@@ -3101,6 +3281,41 @@ TEST_F(TestMmcMetaManager, ForceEvict_MultiReplicaReleasesOnlyTargetRankBlob)
     }
 
     metaMng->Stop();
+}
+
+// The independent migration pool is still operational while all the coordination routes are awaiting relocation tasks; stop must wait for coordination and relocation tasks to be withdrawn.
+TEST_F(TestMmcMetaManager, StopWaitsForCoordinatorsAndIndependentDrainWorkers)
+{
+    constexpr uint64_t defaultTtl = 2000;
+    constexpr uint16_t highWatermark = 70;
+    constexpr uint16_t lowWatermark = 60;
+    constexpr auto readyTimeout = std::chrono::seconds(2);
+    auto mgr = MmcMakeRef<MmcMetaManager>(defaultTtl, highWatermark, lowWatermark);
+    ASSERT_EQ(mgr->Start(), MMC_OK);
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    std::atomic<size_t> entered{0};
+    std::vector<std::future<bool>> coordinators;
+    for (int i = 0; i < METAMGR_POOL_BASE; ++i) {
+        coordinators.emplace_back(CoordinatorThreadPool(mgr)->Enqueue([&mgr, &entered, gate]() {
+            entered.fetch_add(1);
+            gate.wait();
+            auto migration = DrainThreadPool(mgr)->Enqueue([]() { return true; });
+            return migration.valid() && migration.get();
+        }));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + readyTimeout;
+    while (entered.load() != METAMGR_POOL_BASE && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto stopped = std::async(std::launch::async, [&mgr]() { mgr->Stop(); });
+    release.set_value();
+    for (auto &coordinator : coordinators) {
+        EXPECT_TRUE(coordinator.get());
+    }
+    stopped.get();
+    EXPECT_EQ(entered.load(), METAMGR_POOL_BASE);
+    EXPECT_FALSE(DrainThreadPool(mgr)->Enqueue([]() {}).valid());
 }
 
 } // namespace mmc

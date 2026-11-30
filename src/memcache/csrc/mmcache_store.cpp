@@ -62,7 +62,6 @@ SignalBlocker::SignalBlocker()
     sigemptyset(&set_);
     sigaddset(&set_, SIGINT);
     sigaddset(&set_, SIGTERM);
-    sigaddset(&set_, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &set_, &oldset_);
 }
 
@@ -86,10 +85,9 @@ ResourceTracker::ResourceTracker()
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
 
-    // Register for common termination signals
+    // Register for common termination signals (do not override SIGHUP to preserve nohup / host behavior)
     sigaction(SIGINT, &sa, nullptr);  // Ctrl+C
     sigaction(SIGTERM, &sa, nullptr); // kill command
-    sigaction(SIGHUP, &sa, nullptr);  // Terminal closed
 }
 
 ResourceTracker::~ResourceTracker()
@@ -128,8 +126,31 @@ void ResourceTracker::cleanupAllResources()
 
 void ResourceTracker::signalHandler(int signal)
 {
-    const char msg[] = "Received signal, cleaning up resources\n";
-    if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0) {}
+    char buf[64];
+    const char prefix[] = "Received signal ";
+    const char suffix[] = ", cleaning up resources\n";
+    size_t pos = 0;
+    for (size_t i = 0; i < sizeof(prefix) - 1; ++i) {
+        buf[pos++] = prefix[i];
+    }
+    unsigned int uval = static_cast<unsigned int>(signal);
+    if (signal < 0) {
+        buf[pos++] = '-';
+        uval = 0U - uval;
+    }
+    char digits[16];
+    size_t digitCount = 0;
+    do {
+        digits[digitCount++] = static_cast<char>('0' + (uval % 10U));
+        uval /= 10U;
+    } while (uval > 0U && digitCount < sizeof(digits));
+    while (digitCount > 0) {
+        buf[pos++] = digits[--digitCount];
+    }
+    for (size_t i = 0; i < sizeof(suffix) - 1; ++i) {
+        buf[pos++] = suffix[i];
+    }
+    if (write(STDERR_FILENO, buf, pos) < 0) {}
 
     getInstance().cleanupAllResources();
 
