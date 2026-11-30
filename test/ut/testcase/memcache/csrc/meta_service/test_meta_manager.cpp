@@ -251,7 +251,9 @@ TEST_F(TestMmcMetaManager, PrefixTreeLifecycleTracksSuccessfulParentAwareAllocat
     const uint64_t parentOperateId = GenerateOperateId(rank);
     const uint64_t childOperateId = GenerateOperateId(rank);
 
-    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark);
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
     ASSERT_NE(manager, nullptr);
     ASSERT_EQ(manager->Start(), MMC_OK);
     std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
@@ -269,6 +271,34 @@ TEST_F(TestMmcMetaManager, PrefixTreeLifecycleTracksSuccessfulParentAwareAllocat
     ASSERT_EQ(manager->UpdateState("B_k", location, MMC_WRITE_OK, childOperateId), MMC_OK);
     ASSERT_EQ(manager->Remove("B_k"), MMC_OK);
     EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, expectedRemainingNodeCount);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DisabledPrefixEvictionSkipsIndexMaintenance)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t capacity = 1048576U;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation location{rank, MEDIA_DRAM};
+    const AllocOptions options(SIZE_32K, replicaCount, MEDIA_DRAM, {rank}, ALLOC_RANDOM);
+    const uint64_t operateId = GenerateOperateId(rank);
+
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    MmcMemMetaDesc meta;
+    ASSERT_EQ(manager->Alloc("A_k", options, operateId, defaultTtlMs, meta), MMC_OK);
+    EXPECT_EQ(manager->RegisterPrefixPending("A_k", ""), MMC_OK);
+    ASSERT_EQ(manager->UpdateState("A_k", location, MMC_WRITE_OK, operateId), MMC_OK);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, 0U);
 
     manager->Stop();
 }

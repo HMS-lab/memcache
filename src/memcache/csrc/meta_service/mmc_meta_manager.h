@@ -873,6 +873,7 @@ private:
     MmcRef<MmcMetaContainer<std::string, MmcMemObjMetaPtr>> metaContainer_;
     MmcGlobalAllocatorPtr globalAllocator_;
     PrefixTreeIndex prefixTreeIndex_;
+    mutable std::atomic<uint64_t> prefixTreeMetricUpdateCount_{0};
     // Associates the PrefixTreeIndex generation with the exact metadata object. This prevents a delayed removal for an
     // old object from deleting a recreated key's index node.
     mutable std::mutex prefixTreeRegistrationMutex_;

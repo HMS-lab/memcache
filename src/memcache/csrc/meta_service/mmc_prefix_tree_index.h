@@ -59,6 +59,12 @@ struct PrefixTreeIndexStats {
     size_t orphanCount{0};
     uint64_t parentConflictCount{0};
     uint64_t staleHeapPopCount{0};
+    uint64_t staleHeapInvalidationCount{0};
+    uint64_t heapAccessRefreshCount{0};
+    uint64_t heapPushCount{0};
+    uint64_t heapPopCount{0};
+    uint64_t touchUpdateCount{0};
+    uint64_t candidateValidationCount{0};
     uint64_t leafCandidateCount{0};
 };
 
@@ -109,6 +115,9 @@ private:
         uint64_t lastAccessSequence{0};
         size_t childCountHint{0};
         bool ready{false};
+        // At most one heap entry is queued for a leaf. A touch updates the sequence in-place and the entry is
+        // refreshed only if it reaches the heap top, avoiding one lazy entry per read.
+        bool heapEntryQueued{false};
     };
 
     struct HeapEntry {
@@ -130,8 +139,6 @@ private:
         // Child counts whose parent node is not currently present. This lets a later parent registration recover its
         // known child hint without retaining parent-to-child vectors.
         std::unordered_map<std::string, size_t> detachedChildCounts;
-        std::mutex heapMutex;
-        std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryLater> heap;
     };
 
     class ScopedShardPairLock {
@@ -146,16 +153,23 @@ private:
     size_t GetShardIndex(const std::string &key) const;
     uint64_t NextGeneration();
     uint64_t NextAccessSequence();
-    void PushHeapEntry(const std::string &key, uint64_t generation, uint64_t accessSequence);
+    void PushHeapEntry(const PrefixTreeCandidate &candidate);
 
     std::array<Shard, kShardCount> shards_;
     std::atomic<uint64_t> nextGeneration_{0};
     std::atomic<uint64_t> nextAccessSequence_{0};
-    std::atomic<size_t> nextPopShard_{0};
     std::atomic<size_t> nodeCount_{0};
     std::atomic<uint64_t> parentConflictCount_{0};
     std::atomic<uint64_t> staleHeapPopCount_{0};
+    std::atomic<uint64_t> staleHeapInvalidationCount_{0};
+    std::atomic<uint64_t> heapAccessRefreshCount_{0};
+    std::atomic<uint64_t> heapPushCount_{0};
+    std::atomic<uint64_t> heapPopCount_{0};
+    std::atomic<uint64_t> touchUpdateCount_{0};
+    mutable std::atomic<uint64_t> candidateValidationCount_{0};
     std::atomic<uint64_t> leafCandidateCount_{0};
+    std::mutex heapMutex_;
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryLater> heap_;
 };
 
 } // namespace mmc

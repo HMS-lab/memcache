@@ -50,6 +50,7 @@ constexpr uint64_t FORCE_EVICT_FETCH_MULTIPLIER = 2U;
 
 /* 碎片整理释放策略：单次释放上限 5% */
 constexpr uint64_t DEFRAG_EVICT_RELEASE_PERCENT = 5U;
+constexpr uint64_t PREFIX_TREE_METRIC_PUBLISH_INTERVAL = 1024U;
 constexpr uint64_t DEFRAG_EVICT_CANDIDATE_PERCENT = 20U;
 /* 单次分配调用内强制淘汰的最大重试次数：首次失败后最多再重试一次，仍失败则终止，
    避免逐轮清空整个介质缓存造成无意义的数据丢失（如超过任一 rank 的总容量） */
@@ -1682,7 +1683,7 @@ Result MmcMetaManager::UpdateState(const std::string &key, const MmcLocation &lo
     for (const auto &b : storedBlobs) {
         KvEventStored(key, b.first, b.second);
     }
-    if (actRet == MMC_WRITE_OK && result == MMC_OK && !storedBlobs.empty()) {
+    if (extConfig_.prefixEvictionEnabled && actRet == MMC_WRITE_OK && result == MMC_OK && !storedBlobs.empty()) {
         uint64_t generation = 0;
         const Result prefixRet = prefixTreeIndex_.MarkReady(key, generation);
         if (prefixRet != MMC_OK && prefixRet != MMC_OBJECT_NOT_EXISTS) {
@@ -1696,6 +1697,9 @@ Result MmcMetaManager::UpdateState(const std::string &key, const MmcLocation &lo
 
 Result MmcMetaManager::RegisterPrefixPending(const std::string &key, const std::string &parentKey)
 {
+    if (!extConfig_.prefixEvictionEnabled) {
+        return MMC_OK;
+    }
     MmcMemObjMetaPtr meta;
     const Result getRet = metaContainer_->Get(key, meta);
     if (getRet != MMC_OK || meta == nullptr) {
@@ -1731,6 +1735,9 @@ Result MmcMetaManager::RegisterPrefixPending(const std::string &key, const std::
 
 void MmcMetaManager::TouchPrefixNode(const std::string &key)
 {
+    if (!extConfig_.prefixEvictionEnabled) {
+        return;
+    }
     const Result ret = prefixTreeIndex_.Touch(key);
     if (ret != MMC_OK && ret != MMC_OBJECT_NOT_EXISTS && ret != MMC_UNMATCHED_STATE) {
         MMC_LOG_WARN("TouchPrefixNode: unable to touch key=" << key << ", ret=" << ret);
@@ -1739,7 +1746,7 @@ void MmcMetaManager::TouchPrefixNode(const std::string &key)
 
 void MmcMetaManager::RemovePrefixNodeIfMatch(const std::string &key, const MmcMemObjMetaPtr &expected)
 {
-    if (expected == nullptr) {
+    if (!extConfig_.prefixEvictionEnabled || expected == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(prefixTreeRegistrationMutex_);
@@ -1757,6 +1764,13 @@ void MmcMetaManager::RemovePrefixNodeIfMatch(const std::string &key, const MmcMe
 
 void MmcMetaManager::PublishPrefixTreeMetrics() const
 {
+    // Prefix-tree metrics are observability only. Computing orphan count requires walking the index, so doing it for
+    // every allocation/removal turns an O(1) lifecycle update into an O(nodes) hot-path operation.
+    if (prefixTreeMetricUpdateCount_.fetch_add(1, std::memory_order_relaxed) %
+            PREFIX_TREE_METRIC_PUBLISH_INTERVAL !=
+        0U) {
+        return;
+    }
     const PrefixTreeIndexStats stats = prefixTreeIndex_.GetStats();
     MmcMetaMetricManager::GetInstance().SetPrefixTreeStats(stats.nodeCount, stats.orphanCount,
                                                             stats.parentConflictCount, stats.staleHeapPopCount,

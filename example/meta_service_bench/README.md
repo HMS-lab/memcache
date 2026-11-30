@@ -65,12 +65,14 @@ A_v → B_v → C_v → D_v
 ```
 
 For every synthetic request the benchmark issues `BatchGet` for all physical keys, determines the longest complete
-prefix (all components of every page must be readable), and writes only the missing suffix through
-`BatchAllocWithParentsRequest` followed by `BatchUpdateRequest(WRITE_OK)`. The write request is component-major, for
-example `keys=[C_k,D_k,C_v,D_v]`, `parents=[B_k,B_v]`.
+prefix (all components of every page must be readable), and writes only the missing suffix. The physical write layout
+is component-major, for example `keys=[C_k,D_k,C_v,D_v]`. Parent-aware mode uses
+`BatchAllocWithParentsRequest` with `parents=[B_k,B_v]`; legacy mode sends the same keys through `BatchAllocRequest`.
 
-This exercises parent-aware allocation and, with `--prefix-eviction`, normal watermark eviction that prefers ready
-prefix-tree leaves before ordinary LRU. The same workload can run without that option as an LRU baseline.
+This supports three directly comparable modes with the same request sequence, keys, component layout and rank memory
+capacity: legacy allocation + LRU (A), parent-aware allocation + LRU (B), and parent-aware allocation + Prefix Leaf
+Eviction (C). In B, prefix-index maintenance is disabled, so it measures the parent-aware API overhead independently
+from the index. C enables normal watermark eviction that prefers ready prefix-tree leaves before ordinary LRU.
 
 ### Prefix workload options
 
@@ -86,6 +88,9 @@ prefix-tree leaves before ordinary LRU. The same workload can run without that o
 | `--components N` | Physical components per logical page; `2` means K and V. |
 | `--seed N` | Deterministic request generator seed. |
 | `--prefix-eviction` | Enable prefix-leaf preference for normal watermark eviction. Default: off. |
+| `--prefix-allocation legacy` | Use the original non-parent-aware `BatchAllocRequest`; use with LRU only (A). |
+| `--prefix-allocation parent-aware` | Use `BatchAllocWithParentsRequest`; use without prefix eviction for B and with it for C. Default. |
+| `--require-eviction` | Return failure unless the final direct MetaService snapshot reports at least one eviction. |
 | `--validate-prefix-workload` | Run the pure generator self-check and exit. |
 
 ### Examples
@@ -101,22 +106,45 @@ prefix-tree leaves before ordinary LRU. The same workload can run without that o
     --prefix-fanout 8 --shared-prefix-percent 100 --shared-prefix-pages 3 \
     --components 2 -c 64
 
-# Concurrent shared-prefix pressure run.
+# Concurrent pressure run. `--require-eviction` prevents a no-pressure run from being reported as a pressure result.
+# This uses 1 MiB blobs so the 8 possible leaves plus the shared prefix exceed the 16 MiB capacity of every rank.
 ./build/example/meta_service_bench/bench_meta_service \
-    --workload prefix_tree -p 4 -t 4 -n 10000 \
-    --prefix-depth 8 --prefix-fanout 16 --shared-prefix-percent 80 \
-    --shared-prefix-pages 3 --request-pages 6 --components 2 -c 128
+    --workload prefix_tree --prefix-allocation parent-aware --require-eviction -p 4 -t 4 -n 10000 \
+    --prefix-roots 1 --prefix-depth 6 --prefix-fanout 8 --shared-prefix-percent 100 \
+    --shared-prefix-pages 5 --request-pages 6 --components 2 --seed 42 -s 1048576 -c 16
 
-# Repeat with prefix-aware leaf eviction, then compare the prefix metrics with the previous LRU baseline.
+# A/B/C: keep all options after the executable identical.
+# A: original allocation API + LRU.
 ./build/example/meta_service_bench/bench_meta_service \
-    --workload prefix_tree --prefix-eviction -p 4 -t 4 -n 10000 \
-    --prefix-depth 8 --prefix-fanout 16 --shared-prefix-percent 80 \
-    --shared-prefix-pages 3 --request-pages 6 --components 2 -c 128
+    --workload prefix_tree --prefix-allocation legacy --require-eviction -p 4 -t 4 -n 10000 \
+    --prefix-roots 1 --prefix-depth 6 --prefix-fanout 8 --shared-prefix-percent 100 \
+    --shared-prefix-pages 5 --request-pages 6 --components 2 --seed 42 -s 1048576 -c 16
+
+# B: parent-aware allocation + LRU, with PrefixTreeIndex maintenance disabled.
+./build/example/meta_service_bench/bench_meta_service \
+    --workload prefix_tree --prefix-allocation parent-aware --require-eviction -p 4 -t 4 -n 10000 \
+    --prefix-roots 1 --prefix-depth 6 --prefix-fanout 8 --shared-prefix-percent 100 \
+    --shared-prefix-pages 5 --request-pages 6 --components 2 --seed 42 -s 1048576 -c 16
+
+# C: parent-aware allocation + Prefix Leaf Eviction.
+./build/example/meta_service_bench/bench_meta_service \
+    --workload prefix_tree --prefix-allocation parent-aware --prefix-eviction --require-eviction \
+    -p 4 -t 4 -n 10000 --prefix-roots 1 --prefix-depth 6 --prefix-fanout 8 \
+    --shared-prefix-percent 100 --shared-prefix-pages 5 --request-pages 6 --components 2 --seed 42 -s 1048576 -c 16
+
+# Profile C, then inspect PrefixTreeIndex and metric-publication symbols.
+./build/example/meta_service_bench/bench_meta_service \
+    --workload prefix_tree --prefix-allocation parent-aware --prefix-eviction --require-eviction --perf --perf-freq 999 \
+    -p 4 -t 4 -n 10000 --prefix-roots 1 --prefix-depth 6 --prefix-fanout 8 \
+    --shared-prefix-percent 100 --shared-prefix-pages 5 --request-pages 6 --components 2 --seed 42 -s 1048576 -c 16
+perf report --stdio -i perf.data | grep -E 'PrefixTreeIndex|PublishPrefixTreeMetrics|std::.*priority_queue'
 ```
 
 The report includes request/page hit counts, complete-request hits, pages/components written, partial physical pages,
-and lookup/write failures. A partial page means only a subset of its physical components was readable; it is never
-counted as a prefix-cache hit.
+and lookup/write failures. It also shows full hits, misses and partial pages by tree depth, plus the distribution of
+contiguous complete-prefix lengths. The direct MetaService snapshot reports heap pushes/pops, access refreshes,
+touch updates, candidate validations and invalid stale pops. A partial page means only a subset of its physical
+components was readable; it is never counted as a prefix-cache hit.
 
 ## Prerequisites
 

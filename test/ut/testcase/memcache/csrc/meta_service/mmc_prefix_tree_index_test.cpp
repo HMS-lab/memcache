@@ -170,7 +170,7 @@ TEST(MmcPrefixTreeIndexTest, IgnoresStaleGenerationAfterKeyRecreation)
     EXPECT_GE(index.GetStats().staleHeapPopCount, 1U);
 }
 
-TEST(MmcPrefixTreeIndexTest, DiscardsStaleAccessEntryAfterTouch)
+TEST(MmcPrefixTreeIndexTest, RefreshesQueuedLeafAfterTouchWithoutAccumulatingStaleEntries)
 {
     PrefixTreeIndex index;
     const auto registration = RegisterNode(index, "B_k", "A_k");
@@ -179,12 +179,18 @@ TEST(MmcPrefixTreeIndexTest, DiscardsStaleAccessEntryAfterTouch)
     PrefixTreeNodeSnapshot beforeTouch;
     ASSERT_EQ(index.GetSnapshot("B_k", beforeTouch), MMC_OK);
     ASSERT_EQ(index.Touch("B_k"), MMC_OK);
+    ASSERT_EQ(index.Touch("B_k"), MMC_OK);
+    EXPECT_EQ(index.GetStats().heapPushCount, 1U);
 
     PrefixTreeCandidate candidate;
     ASSERT_TRUE(index.PopLeafCandidate(candidate));
     EXPECT_EQ(candidate.generation, registration.generation);
     EXPECT_GT(candidate.accessSequence, beforeTouch.lastAccessSequence);
-    EXPECT_GE(index.GetStats().staleHeapPopCount, 1U);
+    const PrefixTreeIndexStats stats = index.GetStats();
+    EXPECT_EQ(stats.staleHeapPopCount, 0U);
+    EXPECT_EQ(stats.heapAccessRefreshCount, 1U);
+    EXPECT_EQ(stats.heapPushCount, 2U);
+    EXPECT_EQ(stats.heapPopCount, 2U);
 }
 
 TEST(MmcPrefixTreeIndexTest, UpdatesChildHintWhenChildIsRemoved)
