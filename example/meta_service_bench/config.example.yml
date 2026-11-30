@@ -1,4 +1,5 @@
-# Set each cwd to a checkout with a built benchmark.
+# Set each cwd to a checkout with a built benchmark that supports the configured modes.
+# Keep only the legacy iteration when comparing against binaries that predate the random modes.
 # The runner reads the Git HEAD commit from this directory for each run.
 # Run with: python3 runner.py --config config.example.yml
 # A binary path beginning with ./ is relative to its target's cwd.
@@ -12,41 +13,94 @@ bench:
   rerun: 3                             # repeats of the full iteration-by-build matrix
 
 iterations:
-  read-heavy:
-    processes: 4                       # 1–32
+  legacy:
+    processes: 4
     threads: 4
     ops: 5000
-    keyspace: 20000
-    warmup: 5000
     blobsize: 32768
-    put_percent: 10                    # 1–99
-    batch: "1,32"                      # "min,max" or "max" for 1,max
+    batch: "128,128"
     capacity_mb: 16384
-    log_file: read-heavy.log
-    metrics_interval_ms: 1000          # 0 disables sampling
-    queue_depth: 1                     # 1–65535, with threads × queue_depth ≤ 65535
-    completion_mode: poll              # poll | wait
-    meta_numa: null                    # null (unbound) or a quoted node list, e.g. "4-7"
-    worker_numa: null                  # null (unbound) or a quoted node list, e.g. "4,6"
-    numa_mem: bind                     # bind | preferred | none
+    log_file: legacy.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: legacy
+      keyspace: 20000
+      warmup: 5000
+      put_percent: 1
 
-  mixed:
-    processes: 4                       # 1–32
+  uniform-read:
+    processes: 4
     threads: 4
     ops: 5000
-    keyspace: 20000
-    warmup: 5000
     blobsize: 32768
-    put_percent: 50                    # 1–99
-    batch: "1,32"                      # "min,max" or "max" for 1,max
+    batch: "128,128"
     capacity_mb: 16384
-    log_file: mixed.log
-    metrics_interval_ms: 1000          # 0 disables sampling
-    queue_depth: 1                     # 1–65535, with threads × queue_depth ≤ 65535
-    completion_mode: poll              # poll | wait
-    meta_numa: null                    # null (unbound) or a quoted node list, e.g. "4-7"
-    worker_numa: null                  # null (unbound) or a quoted node list, e.g. "4,6"
-    numa_mem: bind                     # bind | preferred | none
+    log_file: uniform-read.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randread
+      keyspace: 20000
+      warmup: 20000
+      distribution:
+        type: uniform
+
+  moving-zipf-mixed:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: moving-zipf-mixed.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randrw
+      keyspace: 20000
+      warmup: 5000
+      put_percent: 5
+      distribution:
+        type: zipf
+        theta: 0.9
+        hot_shift_ms: 2000
+        hot_shift_keys: 2000
+
+  moving-zipf-write:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: moving-zipf-write.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randwrite
+      keyspace: 20000
+      warmup: 0
+      distribution:
+        type: zipf
+        theta: 1.2
+        hot_shift_ms: 1000
 
 perf:
   enabled: false                       # true | false
