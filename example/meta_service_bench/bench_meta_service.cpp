@@ -51,6 +51,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -89,6 +90,7 @@
 #include "bench_net_worker_stats.h"
 #include "bench_process_barrier.h"
 #include "bench_queue_depth.h"
+#include "bench_random_keys.h"
 #include "mmc_blob_allocator.h"
 #include "mmc_blob_state.h"
 #include "mmc_def.h"
@@ -137,6 +139,11 @@ constexpr int kMetaServiceRankId = 0;
 constexpr int kMicroSecPerSec = 1000000;
 constexpr int kPercentileDivisor = 100;
 constexpr char kLegacyWorkloadGenerator[] = "legacy";
+constexpr char kRandomRead[] = "randread";
+constexpr char kRandomWrite[] = "randwrite";
+constexpr char kRandomMixed[] = "randrw";
+constexpr char kUniformDistribution[] = "uniform";
+constexpr char kZipfDistribution[] = "zipf";
 constexpr int kTableWidth = 100;
 constexpr int kMaxProcessCount = 32;
 constexpr int kPerfReadyWaitSec = 1;
@@ -236,6 +243,10 @@ struct BenchConfig {
     int queueDepth = 1;
     bool waitCompletions = false;
     std::string workloadGenerator = kLegacyWorkloadGenerator;
+    std::string distribution;
+    double zipfTheta = 0;
+    int hotShiftMs = 0;
+    int hotShiftKeys = 0;
     int processCount = kDefaultProcessCount;
     int threadCount = kDefaultThreadCount;
     int opsPerThread = kDefaultOpsPerThread;
@@ -570,7 +581,21 @@ using bench::LatencyHistogram;
 constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet};
 using SampleFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
+struct ReadKeyCounts {
+    uint64_t requested = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    void Add(const ReadKeyCounts &counts)
+    {
+        requested += counts.requested;
+        hits += counts.hits;
+        misses += counts.misses;
+    }
+};
+
 struct ThreadStats {
+    ReadKeyCounts readKeys;
     ThreadStats()
     {
         for (auto type : kTimedOperations) {
@@ -596,6 +621,7 @@ struct PerOpResult {
 
 struct ProcessResult {
     int valid;
+    ReadKeyCounts readKeys;
     PerOpResult ops[kOpTypeCount];
     double durationSec;
     int padding[8];
@@ -810,7 +836,9 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
 {
     std::array<PerOpResult, kOpTypeCount> total{};
     double duration = 0;
+    ReadKeyCounts readKeys;
     for (const auto &process : results) {
+        readKeys.Add(process.readKeys);
         duration = std::max(duration, process.durationSec);
         for (int i = 0; i < kOpTypeCount; ++i) {
             total[i].successCount += process.ops[i].successCount;
@@ -863,6 +891,10 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
         std::cout << "  " << operationName(type) << ": success=" << total[type].successCount
                   << " fail=" << total[type].failureCount << " transport failures=" << total[type].transportFailures
                   << " timeouts=" << total[type].timeouts << "\n";
+    }
+    if (cfg.workloadGenerator != kLegacyWorkloadGenerator) {
+        std::cout << "Get keys: hits=" << readKeys.hits << " misses=" << readKeys.misses
+                  << " errors=" << readKeys.requested - readKeys.hits - readKeys.misses << "\n";
     }
     const uint64_t count = total[kOpPut].successCount + total[kOpPut].failureCount +
         total[kOpGet].successCount + total[kOpGet].failureCount;
@@ -942,7 +974,8 @@ public:
     virtual ~WorkloadGenerator() = default;
     virtual Result Warmup(MetaNetClient &client) = 0;
     // Called by each worker after the startup barrier. Each stream owns its mutable state.
-    virtual std::unique_ptr<WorkloadStream> CreateStream(int threadIndex) const = 0;
+    virtual std::unique_ptr<WorkloadStream>
+    CreateStream(int threadIndex, std::chrono::steady_clock::time_point workloadStart) const = 0;
 };
 
 // Fixed SHA-256-shaped text shared by all legacy keys.
@@ -1025,7 +1058,8 @@ public:
         return MMC_OK;
     }
 
-    std::unique_ptr<WorkloadStream> CreateStream(int threadIndex) const override
+    std::unique_ptr<WorkloadStream> CreateStream(int threadIndex,
+                                                 std::chrono::steady_clock::time_point) const override
     {
         return std::make_unique<LegacyWorkloadStream>(cfg_, readKeys_, putPrefixes_[threadIndex]);
     }
@@ -1037,12 +1071,84 @@ private:
     std::vector<std::string> putPrefixes_;
 };
 
+std::string MakeRandomKey(uint32_t index)
+{
+    return std::string("bench_random_") + kKeyHexSegment + "_" + std::to_string(index);
+}
+
+class RandomWorkloadStream final : public WorkloadStream {
+public:
+    RandomWorkloadStream(const BenchConfig &cfg, std::chrono::steady_clock::time_point workloadStart)
+        : cfg_(cfg), workloadStart_(workloadStart), remaining_(cfg.opsPerThread),
+          sampler_(cfg.keySpaceSize, cfg.zipfTheta), batchSize_(cfg.minBatch, cfg.maxBatch)
+    {}
+
+    std::optional<WorkloadOperation> Next() override
+    {
+        if (remaining_ == 0) {
+            return std::nullopt;
+        }
+        --remaining_;
+        WorkloadOperation operation{cfg_.workloadGenerator == kRandomWrite ||
+            (cfg_.workloadGenerator == kRandomMixed && ratio_(rng_) <= cfg_.putPercent), {}};
+        const auto count = batchSize_(rng_);
+        const auto elapsed = cfg_.hotShiftMs == 0 ? 0 : std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - workloadStart_).count();
+        operation.keys.reserve(count);
+        for (const auto index : sampler_.Sample(count, rng_)) {
+            const auto key = cfg_.hotShiftMs == 0 ? index :
+                bench::RotateKey(index, cfg_.keySpaceSize, elapsed, cfg_.hotShiftMs, cfg_.hotShiftKeys);
+            operation.keys.push_back(MakeRandomKey(key));
+        }
+        return operation;
+    }
+
+private:
+    const BenchConfig &cfg_;
+    std::chrono::steady_clock::time_point workloadStart_;
+    int remaining_;
+    bench::RandomKeySampler sampler_;
+    std::mt19937 rng_{std::random_device{}()};
+    std::uniform_int_distribution<int> batchSize_;
+    std::uniform_int_distribution<int> ratio_{1, kPercentileDivisor};
+};
+
+class RandomWorkloadGenerator final : public WorkloadGenerator {
+public:
+    RandomWorkloadGenerator(const BenchConfig &cfg, uint32_t rank) : cfg_(cfg), rank_(rank) {}
+
+    Result Warmup(MetaNetClient &client) override
+    {
+        const int64_t count = cfg_.warmupKeyCount;
+        const auto start = rank_ * count / cfg_.processCount;
+        const auto end = (rank_ + 1) * count / cfg_.processCount;
+        for (auto index = start; index < end; ++index) {
+            const auto key = MakeRandomKey(index);
+            const auto result = DoPut(client, key, rank_, cfg_.blobSize);
+            if (result != MMC_OK) {
+                TermLog("[client %u] Warmup Put failed for %s: %d\n", rank_, key.c_str(), result);
+                return result;
+            }
+        }
+        return MMC_OK;
+    }
+
+    std::unique_ptr<WorkloadStream> CreateStream(int, std::chrono::steady_clock::time_point workloadStart) const override
+    {
+        return std::make_unique<RandomWorkloadStream>(cfg_, workloadStart);
+    }
+
+private:
+    const BenchConfig &cfg_;
+    uint32_t rank_;
+};
+
 std::unique_ptr<WorkloadGenerator> CreateWorkloadGenerator(const BenchConfig &cfg, uint32_t rank)
 {
     if (cfg.workloadGenerator == kLegacyWorkloadGenerator) {
         return std::make_unique<LegacyWorkloadGenerator>(cfg, rank);
     }
-    return nullptr;
+    return std::make_unique<RandomWorkloadGenerator>(cfg, rank);
 }
 
 template<typename ResponseType>
@@ -1072,7 +1178,8 @@ struct PendingOperation : WorkloadOperation {
 };
 
 void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const WorkloadGenerator &generator,
-                 ThreadStats &stats, int threadIndex, uint32_t rank, std::atomic<uint32_t> *queueDepth = nullptr)
+                 ThreadStats &stats, int threadIndex, uint32_t rank,
+                 std::chrono::steady_clock::time_point workloadStart, std::atomic<uint32_t> *queueDepth = nullptr)
 {
     bench::CompletionQueue queue;
     std::unordered_map<uint32_t, PendingOperation> pending;
@@ -1081,7 +1188,9 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
             queueDepth->store(static_cast<uint32_t>(pending.size()), std::memory_order_relaxed);
         }
     };
-    auto stream = generator.CreateStream(threadIndex);
+    auto stream = generator.CreateStream(threadIndex, workloadStart);
+    const bool randomWorkload = cfg.workloadGenerator != kLegacyWorkloadGenerator;
+    const uint32_t allocFlags = randomWorkload ? ALLOC_FLAGS_GVA_MALLOC_MASK : 0;
     bool exhausted = false;
     auto finish = [&](const PendingOperation &operation, bool ok) {
         if (operation.put) {
@@ -1137,10 +1246,17 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
             operation.stage = operation.put ? kOpAlloc : kOpGet;
             operation.operateId = GenerateOperateId(rank);
             operation.batch = operation.keys.size() > 1;
+            if (randomWorkload && !operation.put) {
+                stats.readKeys.requested += operation.keys.size();
+            }
             if (operation.put) {
-                std::vector<AllocOptions> options(operation.keys.size(), AllocOptions(cfg.blobSize, 1, MEDIA_HBM, {rank}, 0));
-                if (operation.batch) submit(operation, BatchAllocRequest(operation.keys, options, 0, operation.operateId, rank));
-                else submit(operation, AllocRequest(operation.keys[0], options[0], operation.operateId, rank));
+                std::vector<AllocOptions> options(operation.keys.size(),
+                    AllocOptions(cfg.blobSize, 1, MEDIA_HBM, {rank}, allocFlags));
+                if (operation.batch) {
+                    submit(operation, BatchAllocRequest(operation.keys, options, allocFlags, operation.operateId, rank));
+                } else {
+                    submit(operation, AllocRequest(operation.keys[0], options[0], operation.operateId, rank));
+                }
             } else if (operation.batch) {
                 submit(operation, BatchGetRequest(operation.keys, rank, operation.operateId));
             } else {
@@ -1183,7 +1299,13 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
                     }
                     if (ok) {
                         for (size_t i = 0; i < operation.keys.size(); ++i) {
-                            if (response.results_[i] != MMC_OK || response.blobs_[i].empty()) { ok = false; continue; }
+                            const auto result = response.results_[i];
+                            const bool hasBlob = !response.blobs_[i].empty();
+                            if (randomWorkload && !operation.put) {
+                                stats.readKeys.hits += result == MMC_OK && hasBlob;
+                                stats.readKeys.misses += result == MMC_UNMATCHED_KEY && !hasBlob;
+                            }
+                            if (result != MMC_OK || !hasBlob) { ok = false; continue; }
                             if (!operation.put) continue;
                             for (const auto &blob : response.blobs_[i]) {
                                 update.keys_.push_back(operation.keys[i]);
@@ -1225,7 +1347,7 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
                              int tid, uint32_t rank)
 {
     const LegacyWorkloadGenerator generator(cfg, rank);
-    RunWorkload(transport, cfg, generator, stats, tid, rank);
+    RunWorkload(transport, cfg, generator, stats, tid, rank, std::chrono::steady_clock::now());
 }
 
 bool WriteResult(ProcessResult &out, const ThreadStats &stats, double durationSec, std::FILE *sampleFile)
@@ -1239,6 +1361,7 @@ bool WriteResult(ProcessResult &out, const ThreadStats &stats, double durationSe
         return false;
     }
     out.durationSec = durationSec;
+    out.readKeys = stats.readKeys;
     for (int i = 0; i < kOpTypeCount; ++i) {
         out.ops[i].successCount = stats.successCount[i];
         out.ops[i].failureCount = stats.failureCount[i];
@@ -1508,7 +1631,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
             static_cast<unsigned long long>(cfg.capacityMB));
 
     auto generator = CreateWorkloadGenerator(cfg, rank);
-    if (!generator || generator->Warmup(*client.Get()) != MMC_OK) {
+    if (generator->Warmup(*client.Get()) != MMC_OK) {
         return 1;
     }
 
@@ -1530,10 +1653,11 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
         TermLog("[client %d] Startup barrier aborted\n", clientIndex);
         return 1;
     }
+    const auto workloadStart = std::chrono::steady_clock::now();
     double startUs = NowUs();
     for (int t = 0; t < cfg.threadCount; ++t) {
         workers.emplace_back(RunWorkload, std::ref(transport), std::ref(cfg), std::cref(*generator),
-                             std::ref(threadStats[static_cast<size_t>(t)]), t, rank,
+                             std::ref(threadStats[static_cast<size_t>(t)]), t, rank, workloadStart,
                              queueDepthMonitor.Counter(clientIndex, t));
     }
     for (auto &w : workers)
@@ -1549,6 +1673,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     }
     ThreadStats merged;
     for (auto &ts : threadStats) {
+        merged.readKeys.Add(ts.readKeys);
         for (int i = 0; i < kOpTypeCount; ++i) {
             merged.successCount[i] += ts.successCount[i];
             merged.failureCount[i] += ts.failureCount[i];
@@ -1580,8 +1705,108 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     return transport.Failed() ? 1 : 0;
 }
 
+bool ParseWorkloadInteger(const std::string &value, int minimum, int maximum, int &result)
+{
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+    }
+    const long parsed = std::strtol(value.c_str(), nullptr, kDecimalBase);
+    if (parsed < minimum || parsed > maximum) {
+        return false;
+    }
+    result = static_cast<int>(parsed);
+    return true;
+}
+
+bool ConfigureWorkload(const std::map<std::string, std::string> &args, BenchConfig &cfg)
+{
+    const bool legacy = cfg.workloadGenerator == kLegacyWorkloadGenerator;
+    const bool mixed = cfg.workloadGenerator == kRandomMixed;
+    if (!legacy && !mixed && cfg.workloadGenerator != kRandomRead && cfg.workloadGenerator != kRandomWrite) {
+        std::cerr << "Unknown workload generator: " << cfg.workloadGenerator << "\n";
+        return false;
+    }
+    const auto number = [&](const std::string &flag, int min, int max, int &result) {
+        const auto found = args.find(flag);
+        if (found == args.end()) {
+            return true;
+        }
+        if (legacy) {
+            result = std::clamp(std::atoi(found->second.c_str()), min, max);
+            return true;
+        }
+        return ParseWorkloadInteger(found->second, min, max, result);
+    };
+    constexpr int maxPutPercent = kPercentileDivisor - 1;
+    if ((!legacy && (mixed != (args.count("-r") != 0))) ||
+        !number("-r", 1, maxPutPercent, cfg.putPercent) ||
+        !number("-k", 1, INT_MAX, cfg.keySpaceSize) ||
+        !number("-w", 0, INT_MAX, cfg.warmupKeyCount)) {
+        std::cerr << "Invalid keyspace, warmup, or Put percentage for " << cfg.workloadGenerator << "\n";
+        return false;
+    }
+    if (const auto batch = args.find("-b"); batch != args.end()) {
+        const auto &value = batch->second;
+        const auto comma = value.find(',');
+        const auto upper = comma == std::string::npos ? value : value.substr(comma + 1);
+        if (legacy) {
+            cfg.minBatch = comma == std::string::npos ? 1 : std::max(1, std::atoi(value.c_str()));
+            cfg.maxBatch = std::max(cfg.minBatch, std::atoi(upper.c_str()));
+        } else {
+            cfg.minBatch = 1;
+            if ((comma != std::string::npos &&
+                 !ParseWorkloadInteger(value.substr(0, comma), 1, INT_MAX, cfg.minBatch)) ||
+                !ParseWorkloadInteger(upper, cfg.minBatch, INT_MAX, cfg.maxBatch)) {
+                std::cerr << "Invalid batch range\n";
+                return false;
+            }
+        }
+    }
+    const auto distribution = args.find("--distribution");
+    const bool zipfOptions = args.count("--zipf-theta") || args.count("--hot-shift-ms") || args.count("--hot-shift-keys");
+    if (legacy) {
+        if (distribution == args.end() && !zipfOptions) {
+            return true;
+        }
+        std::cerr << "Distribution options require a random workload\n";
+        return false;
+    }
+    if (cfg.warmupKeyCount > cfg.keySpaceSize || cfg.maxBatch > cfg.keySpaceSize) {
+        std::cerr << "Warmup and maximum batch size must fit the random workload keyspace\n";
+        return false;
+    }
+    cfg.distribution = distribution == args.end() ? kUniformDistribution : distribution->second;
+    if (cfg.distribution == kUniformDistribution && !zipfOptions) {
+        return true;
+    }
+    if (cfg.distribution != kZipfDistribution || cfg.keySpaceSize < 2 ||
+        !number("--hot-shift-ms", 1, INT_MAX, cfg.hotShiftMs) || cfg.hotShiftMs == 0 ||
+        !number("--hot-shift-keys", 1, cfg.keySpaceSize - 1, cfg.hotShiftKeys)) {
+        std::cerr << "Zipf requires a keyspace of at least two keys and a positive hot-shift interval and step\n";
+        return false;
+    }
+    const auto theta = args.find("--zipf-theta");
+    if (theta != args.end()) {
+        char *end = nullptr;
+        cfg.zipfTheta = std::strtod(theta->second.c_str(), &end);
+        if (*end != '\0') {
+            cfg.zipfTheta = 0;
+        }
+    }
+    if (!std::isfinite(cfg.zipfTheta) || cfg.zipfTheta <= 0) {
+        std::cerr << "Zipf requires a finite positive --zipf-theta\n";
+        return false;
+    }
+    constexpr int defaultShiftDivisor = 10;
+    if (cfg.hotShiftKeys == 0) {
+        cfg.hotShiftKeys = std::max(1, cfg.keySpaceSize / defaultShiftDivisor);
+    }
+    return true;
+}
+
 bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
 {
+    std::map<std::string, std::string> workloadArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") {
@@ -1589,7 +1814,10 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
                 << "Usage: bench_meta_service [options]\n"
                 << "  -q, --queue-depth <depth>  Logical operations per thread (default: 1)\n"
                 << "  --completion-mode poll|wait (default: poll)\n"
-                << "  --workload-generator legacy (default: legacy)\n"
+                << "  --workload-generator legacy|randread|randwrite|randrw (default: legacy)\n"
+                << "  --distribution uniform|zipf (random modes, default: uniform)\n"
+                << "  --zipf-theta <positive number> --hot-shift-ms <positive integer> (required for zipf)\n"
+                << "  --hot-shift-keys <positive integer> (default: 10% of keyspace, at least 1)\n"
                 << "  -p <processes>    Client process count                    (default: " << kDefaultProcessCount
                 << ")\n"
                 << "  -t <threads>      Threads per process                     (default: " << kDefaultThreadCount
@@ -1637,12 +1865,9 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
             }
             cfg.queueDepth = static_cast<int>(depth);
         } else if (a == "--workload-generator") {
-            if (v != kLegacyWorkloadGenerator) {
-                std::cerr << "Unknown workload generator: " << v << " (available: " << kLegacyWorkloadGenerator
-                          << ")\n";
-                return false;
-            }
             cfg.workloadGenerator = v;
+        } else if (a == "--distribution" || a == "--zipf-theta" || a == "--hot-shift-ms" || a == "--hot-shift-keys") {
+            workloadArgs[a] = v;
         } else if (a == "--completion-mode") {
             if (v != "poll" && v != "wait") {
                 std::cerr << "Completion mode must be poll or wait\n";
@@ -1655,24 +1880,11 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
             cfg.threadCount = std::max(1, std::atoi(v.c_str()));
         else if (a == "-n")
             cfg.opsPerThread = std::max(1, std::atoi(v.c_str()));
-        else if (a == "-k")
-            cfg.keySpaceSize = std::max(1, std::atoi(v.c_str()));
-        else if (a == "-w")
-            cfg.warmupKeyCount = std::max(0, std::atoi(v.c_str()));
-        else if (a == "-s")
+        else if (a == "-k" || a == "-w" || a == "-r" || a == "-b") {
+            workloadArgs[a] = v;
+        } else if (a == "-s")
             cfg.blobSize = static_cast<uint64_t>(std::max(1, std::atoi(v.c_str())));
-        else if (a == "-r")
-            cfg.putPercent = std::max(1, std::min(99, std::atoi(v.c_str())));
-        else if (a == "-b") {
-            size_t comma = v.find(',');
-            if (comma != std::string::npos) {
-                cfg.minBatch = std::max(1, std::atoi(v.substr(0, comma).c_str()));
-                cfg.maxBatch = std::max(cfg.minBatch, std::atoi(v.substr(comma + 1).c_str()));
-            } else {
-                cfg.minBatch = 1;
-                cfg.maxBatch = std::max(1, std::atoi(v.c_str()));
-            }
-        } else if (a == "-c")
+        else if (a == "-c")
             cfg.capacityMB = static_cast<uint64_t>(std::max(1, std::atoi(v.c_str())));
         else if (a == "-l")
             cfg.logFile = v;
@@ -1718,6 +1930,9 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
             std::cerr << "Unknown: " << a << "\n";
             return false;
         }
+    }
+    if (!ConfigureWorkload(workloadArgs, cfg)) {
+        return false;
     }
     if (static_cast<uint64_t>(cfg.threadCount) * cfg.queueDepth > UINT16_MAX) {
         std::cerr << "Threads times queue depth exceeds transport capacity\n";
@@ -1851,7 +2066,8 @@ int main(int argc, char *argv[])
               << "  Key space:    " << cfg.keySpaceSize << "\n"
               << "  Blob size:    " << cfg.blobSize << " bytes\n"
               << "  Warmup keys:  " << cfg.warmupKeyCount << "\n"
-              << "  Put percent:  " << cfg.putPercent << "%\n"
+              << "  Put percent:  " << (cfg.workloadGenerator == kRandomRead ? 0 :
+                  cfg.workloadGenerator == kRandomWrite ? kPercentileDivisor : cfg.putPercent) << "%\n"
               << "  Batch range:  [" << cfg.minBatch << ", " << cfg.maxBatch << "]\n"
               << "  HBM/proc:     " << cfg.capacityMB << " MB\n"
               << "  Log file:      " << cfg.logFile << "\n"
@@ -1874,6 +2090,14 @@ int main(int argc, char *argv[])
               << "  TCP transport workers:   " << metaService.tcpWorkerCount << "\n"
               << std::endl;
 
+    if (cfg.workloadGenerator != kLegacyWorkloadGenerator) {
+        std::cout << "  Distribution: " << cfg.distribution;
+        if (cfg.zipfTheta > 0) {
+            std::cout << " (theta=" << cfg.zipfTheta << ", shift=" << cfg.hotShiftKeys << " keys every "
+                      << cfg.hotShiftMs << " ms)";
+        }
+        std::cout << std::endl;
+    }
     MetricsSampler metricsSampler(cfg.metricsIntervalMs);
     metricsSampler.Start();
 

@@ -47,7 +47,7 @@ Alternatively, pass `--python /absolute/path/to/python3.11`. The selected interp
 
 The local test executable is built with the example and is not installed in the runtime package. Building requires the repository dependencies, including pybind11, spdlog, and MemFabric. Standalone CMake integration is retained for existing users with installed libraries exporting internal symbols; the in-tree static-library build is recommended.
 
-Runner profiling-handshake tests use Python's standard library and fake collector/benchmark processes:
+Runner tests use PyYAML to validate workload examples and fake processes to check profiling handshakes:
 
 ```bash
 python3 -B example/meta_service_bench/runner_test.py
@@ -127,13 +127,17 @@ and [pyroscope.ebpf configuration](https://grafana.com/docs/alloy/latest/referen
 | `-p` | Client process count | 4 |
 | `-t` | Generator threads per process | 4 |
 | `-q`, `--queue-depth` | Outstanding logical operations per generator | 1 |
-| `--workload-generator` | Workload implementation. Available value is `legacy` | legacy |
+| `--workload-generator` | `legacy`, `randread`, `randwrite`, or `randrw` | legacy |
+| `--distribution` | `uniform` or `zipf` for random modes | uniform |
+| `--zipf-theta` | Finite positive Zipf exponent | required for Zipf |
+| `--hot-shift-ms` | Positive interval between Zipf rotations | required for Zipf |
+| `--hot-shift-keys` | Zipf rotation step, from 1 to keyspace minus 1 | 10% of keyspace rounded down, minimum 1 |
 | `--completion-mode` | `poll` or `wait` when no completion is available | poll |
 | `-n` | Logical operations issued per thread | 5000 |
-| `-r` | Put percentage, restricted to 1–99 | 50 |
+| `-r` | Put percentage for `legacy` and `randrw`, restricted to 1–99 | 50 for legacy, required for randrw |
 | `-b` | Batch range `min,max`; a single number means `1,max` | 1,32 |
 | `-w` | Warmup key count | 5000 |
-| `-k` | Legacy key-space setting; reads select warmup keys | 20000 |
+| `-k` | Shared key count for random modes | 20000 |
 | `-s` | Blob size in bytes | 32768 |
 | `-c` | Mock HBM capacity per process in MB | 16384 |
 | `-l` | Library log file | bench_meta_service.log |
@@ -152,11 +156,21 @@ Put prefix per worker. During the measured workload, Gets copy cached warmup key
 the decimal counter to their cached worker prefix. The rank/thread/counter suffix keeps each Put key unique.
 No hashing or hex generation is performed.
 
-To add a generator, implement `WorkloadGenerator::Warmup` and `CreateStream` in
-`bench_meta_service.cpp`, and add its name to the factory, CLI validation, and help. Warmup runs once
-per client process before the startup barrier. Each worker then gets its own `WorkloadStream`, whose
-`Next()` yields logical Get or Put operations until it returns an empty optional. The benchmark sends and
-times the RPCs. A stream can use `OnCompletion` to make keys from successful Puts eligible for later Gets.
+In `randread`, `randwrite`, and `randrw` the clients warm up the first `-w` keys, then sample from
+the entire `-k` keyspace. A batch contains distinct keys, even under strong Zipf skew. Require
+warmup and the maximum batch size to fit the keyspace. In `randrw`, `-r` sets the chance of a Put
+batch. `randread` and `randwrite` issue only their respective operation and omit `-r`.
+A Put to an absent key inserts it. A Put to a present key uses MetaService's repeat-allocation path
+and still sends Alloc and Update. MetaService can perform temporary allocator work before finding
+the existing blob. Leave mock capacity above the expected resident set if you want to avoid eviction.
+
+Zipf draws ranks with weights proportional to `rank^-theta` and rotates the entire ranking by the
+configured step at each interval. For example, rotating 20,000 keys by 2,000 moves the hottest key
+from 0 to 2,000 to 4,000. Use at least two keys. Each client starts its timer when it clears the
+warmup barrier and selects one rotation per new batch. Clients can cross the boundary at slightly
+different times. Full warmup gives a hit-heavy read run. Partial warmup can produce misses and lets
+timed writes fill keys that future Gets can read. The random-mode report counts hits and misses per key
+from server responses, with a separate error count for all other attempted read keys, including failed RPCs.
 
 A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail. Get performs a metadata RPC only. No data copy is timed or performed.
 
@@ -198,8 +212,13 @@ fields display as `N/A` and are stored as `null`.
 
 The runner executes `bench.rerun` rounds. Each round visits the workloads in `iterations` order and runs
 each workload against all builds in `bench` order before moving to the next workload.
-An iteration can include `workload_generator: legacy` to pass the selector explicitly. Omit the field when
-running against older binaries that predate the selector.
+Set `iterations.<name>.workload` to a mapping with `mode`, `keyspace`, and `warmup`. Add
+`put_percent` for `legacy` and `randrw`. Random modes require a `distribution` mapping with
+`type: uniform` or `type: zipf`. Zipf also takes `theta`, `hot_shift_ms`, and optional
+`hot_shift_keys`. Keep `batch`, `ops`, and other existing settings at the iteration level.
+See [config.example.yml](config.example.yml) for a legacy baseline, fully warmed uniform reads,
+partially warmed mixed Zipf, and cold write-only Zipf. Flat legacy iterations remain accepted.
+Use the nested `legacy` iteration when comparing with binaries that predate the selector.
 
 When Grafana annotations are enabled, each run creates a multiline annotation with the build name, workload,
 run number, commit hash, commit title, and command. The command includes the executable's full path.
