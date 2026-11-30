@@ -349,6 +349,11 @@ public:
                 recoveredFullPopulation = true;
             }
             if (candidates.empty()) {
+                // Preferred candidates were already removed from their policy provider. Let it restore any candidate
+                // that was not actually evicted before skipping the ordinary-LRU phase.
+                if (preferredEvictionReporter && preferredKeyProvider) {
+                    preferredEvictionReporter(preferredAttempted, prefixEvicted, 0U);
+                }
                 continue;
             }
 

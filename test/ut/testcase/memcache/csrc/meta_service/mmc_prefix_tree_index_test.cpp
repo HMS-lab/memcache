@@ -12,8 +12,10 @@
  */
 
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -29,12 +31,48 @@ constexpr size_t kRemainingKeysPerConcurrentThread = kKeysPerConcurrentThread / 
 constexpr size_t kNodeCountPerConcurrentThread = kRemainingKeysPerConcurrentThread + 1U;
 constexpr size_t kExpectedConcurrentNodeCount = kConcurrentThreadCount * kNodeCountPerConcurrentThread;
 constexpr size_t kExpectedOrphanCount = 1U;
+constexpr size_t kPrefixIndexShardCount = 64U;
+constexpr size_t kShardSearchLimit = 1024U;
 
 PrefixTreeRegistration RegisterNode(PrefixTreeIndex &index, const std::string &key, const std::string &parentKey)
 {
     PrefixTreeRegistration registration;
     EXPECT_EQ(index.RegisterPending(key, parentKey, registration), MMC_OK);
     return registration;
+}
+
+std::pair<std::string, std::string> FindKeysInDifferentShards(const std::string &prefix)
+{
+    const std::string first = prefix + "_0";
+    const size_t firstShard = std::hash<std::string>{}(first) % kPrefixIndexShardCount;
+    for (size_t index = 1; index < kShardSearchLimit; ++index) {
+        const std::string second = prefix + "_" + std::to_string(index);
+        if (std::hash<std::string>{}(second) % kPrefixIndexShardCount != firstShard) {
+            return {first, second};
+        }
+    }
+    return {first, prefix + "_fallback"};
+}
+
+std::pair<std::string, std::string> FindKeysWithDescendingShards(const std::string &prefix)
+{
+    std::string laterKey = prefix + "_0";
+    std::string earlierKey = laterKey;
+    size_t laterShard = std::hash<std::string>{}(laterKey) % kPrefixIndexShardCount;
+    size_t earlierShard = laterShard;
+    for (size_t index = 1; index < kShardSearchLimit; ++index) {
+        const std::string key = prefix + "_" + std::to_string(index);
+        const size_t shard = std::hash<std::string>{}(key) % kPrefixIndexShardCount;
+        if (shard > laterShard) {
+            laterKey = key;
+            laterShard = shard;
+        }
+        if (shard < earlierShard) {
+            earlierKey = key;
+            earlierShard = shard;
+        }
+    }
+    return {laterKey, earlierKey};
 }
 
 TEST(MmcPrefixTreeIndexTest, TracksIndependentKeyAndValuePaths)
@@ -163,6 +201,81 @@ TEST(MmcPrefixTreeIndexTest, UpdatesChildHintWhenChildIsRemoved)
     ASSERT_EQ(index.RemoveIfGeneration("B_k", child.generation), MMC_OK);
     ASSERT_EQ(index.GetSnapshot("A_k", snapshot), MMC_OK);
     EXPECT_EQ(snapshot.childCountHint, 0U);
+}
+
+TEST(MmcPrefixTreeIndexTest, MakesReadyParentEligibleAfterLastChildRemoval)
+{
+    PrefixTreeIndex index;
+    const auto parent = RegisterNode(index, "A_k", "");
+    const auto child = RegisterNode(index, "B_k", "A_k");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady("A_k", generation), MMC_OK);
+    ASSERT_EQ(index.MarkReady("B_k", generation), MMC_OK);
+
+    PrefixTreeCandidate firstCandidate;
+    ASSERT_TRUE(index.PopLeafCandidate(firstCandidate));
+    EXPECT_EQ(firstCandidate.key, "B_k");
+    ASSERT_EQ(index.RemoveIfGeneration("B_k", child.generation), MMC_OK);
+
+    PrefixTreeCandidate exposedParent;
+    ASSERT_TRUE(index.PopLeafCandidate(exposedParent));
+    EXPECT_EQ(exposedParent.key, "A_k");
+    EXPECT_EQ(exposedParent.generation, parent.generation);
+}
+
+TEST(MmcPrefixTreeIndexTest, PreservesDetachedChildrenWhenParentIsRecreatedAcrossShards)
+{
+    PrefixTreeIndex index;
+    const auto [root, parent] = FindKeysInDifferentShards("recreate_parent");
+    const std::string child = parent + "_child";
+    const auto firstParent = RegisterNode(index, parent, root);
+    const auto childRegistration = RegisterNode(index, child, parent);
+    ASSERT_EQ(childRegistration.status, PrefixTreeRegistrationStatus::INSERTED);
+    ASSERT_EQ(index.RemoveIfGeneration(parent, firstParent.generation), MMC_OK);
+
+    const auto recreatedParent = RegisterNode(index, parent, root);
+    PrefixTreeNodeSnapshot snapshot;
+    ASSERT_EQ(index.GetSnapshot(parent, snapshot), MMC_OK);
+    EXPECT_EQ(recreatedParent.status, PrefixTreeRegistrationStatus::INSERTED);
+    EXPECT_EQ(snapshot.childCountHint, 1U);
+    EXPECT_NE(recreatedParent.generation, firstParent.generation);
+}
+
+TEST(MmcPrefixTreeIndexTest, SelectsGlobalOldestLeafAcrossShards)
+{
+    PrefixTreeIndex index;
+    const auto [oldestKey, newestKey] = FindKeysWithDescendingShards("global_oldest");
+    ASSERT_GT(std::hash<std::string>{}(oldestKey) % kPrefixIndexShardCount,
+              std::hash<std::string>{}(newestKey) % kPrefixIndexShardCount);
+    RegisterNode(index, oldestKey, "");
+    RegisterNode(index, newestKey, "");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady(oldestKey, generation), MMC_OK);
+    ASSERT_EQ(index.MarkReady(newestKey, generation), MMC_OK);
+
+    PrefixTreeCandidate candidate;
+    ASSERT_TRUE(index.PopLeafCandidate(candidate));
+    EXPECT_EQ(candidate.key, oldestKey);
+}
+
+TEST(MmcPrefixTreeIndexTest, RequeuesOnlyCurrentReadyLeaf)
+{
+    PrefixTreeIndex index;
+    const auto registration = RegisterNode(index, "B_k", "A_k");
+    uint64_t generation = 0;
+    ASSERT_EQ(index.MarkReady("B_k", generation), MMC_OK);
+
+    PrefixTreeCandidate candidate;
+    ASSERT_TRUE(index.PopLeafCandidate(candidate));
+    EXPECT_TRUE(index.IsCurrentReadyLeaf(candidate));
+    index.RequeueCandidate(candidate);
+
+    ASSERT_EQ(index.Touch("B_k"), MMC_OK);
+    EXPECT_FALSE(index.IsCurrentReadyLeaf(candidate));
+    PrefixTreeCandidate current;
+    ASSERT_TRUE(index.PopLeafCandidate(current));
+    EXPECT_EQ(current.generation, registration.generation);
+    EXPECT_GT(current.accessSequence, candidate.accessSequence);
 }
 
 TEST(MmcPrefixTreeIndexTest, HandlesConcurrentRegisterTouchAndRemove)

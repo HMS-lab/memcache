@@ -1064,7 +1064,18 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
     std::function<std::vector<std::string>(MediaType, size_t)> preferredKeyProvider;
     std::function<void(size_t, size_t, size_t)> preferredEvictionReporter;
     if (extConfig_.prefixEvictionEnabled) {
-        preferredKeyProvider = [this](MediaType mediaType, size_t targetCount) {
+        auto preferredCandidates = std::make_shared<std::unordered_map<std::string, PrefixTreeCandidate>>();
+        const auto prefixAwareMoveFunc = moveFunc;
+        moveFunc = [this, preferredCandidates, prefixAwareMoveFunc](const std::string &key,
+                                                                      const MmcMemObjMetaPtr &objMeta,
+                                                                      MediaType srcMediaType) -> EvictResult {
+            const auto candidate = preferredCandidates->find(key);
+            if (candidate != preferredCandidates->end() && !prefixTreeIndex_.IsCurrentReadyLeaf(candidate->second)) {
+                return EvictResult::FAIL;
+            }
+            return prefixAwareMoveFunc(key, objMeta, srcMediaType);
+        };
+        preferredKeyProvider = [this, preferredCandidates](MediaType mediaType, size_t targetCount) {
             std::vector<std::string> keys;
             if (targetCount == 0U) {
                 return keys;
@@ -1074,6 +1085,8 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
             const size_t attemptLimit = targetCount > maxTargetCount ? std::numeric_limits<size_t>::max()
                                                                      : targetCount * kPrefixCandidateMultiplier;
             keys.reserve(targetCount);
+            preferredCandidates->clear();
+            std::vector<PrefixTreeCandidate> deferredCandidates;
             for (size_t attempt = 0; attempt < attemptLimit && keys.size() < targetCount; ++attempt) {
                 PrefixTreeCandidate candidate;
                 if (!prefixTreeIndex_.PopLeafCandidate(candidate)) {
@@ -1082,13 +1095,30 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
                 // PopLeafCandidate releases the index lock before this normal container lookup. The container
                 // validates identity and tier again while performing eviction.
                 if (metaContainer_->GetMediaType(candidate.key) == mediaType) {
-                    keys.push_back(std::move(candidate.key));
+                    keys.push_back(candidate.key);
+                    preferredCandidates->emplace(candidate.key, std::move(candidate));
+                } else {
+                    // Keep valid leaves for an eviction pass of their current tier instead of permanently consuming
+                    // them while collecting candidates for another tier.
+                    deferredCandidates.emplace_back(std::move(candidate));
                 }
+            }
+            for (const auto &candidate : deferredCandidates) {
+                prefixTreeIndex_.RequeueCandidate(candidate);
             }
             PublishPrefixTreeMetrics();
             return keys;
         };
-        preferredEvictionReporter = [](size_t attempted, size_t succeeded, size_t lruFallback) {
+        preferredEvictionReporter = [this, preferredCandidates](size_t attempted, size_t succeeded,
+                                                                 size_t lruFallback) {
+            // A preferred candidate is removed from the lazy heap before authoritative media/lease validation. Restore
+            // every still-valid leaf; successfully removed keys fail this check and are not reinserted.
+            for (const auto &[key, candidate] : *preferredCandidates) {
+                (void)key;
+                prefixTreeIndex_.RequeueCandidate(candidate);
+            }
+            preferredCandidates->clear();
+            PublishPrefixTreeMetrics();
             auto &metricManager = MmcMetaMetricManager::GetInstance();
             metricManager.IncrementPrefixEvictionAttemptCounter(attempted);
             metricManager.IncrementPrefixEvictionSuccessCounter(succeeded);

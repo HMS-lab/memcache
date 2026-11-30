@@ -85,9 +85,18 @@ public:
     Result GetSnapshot(const std::string &key, PrefixTreeNodeSnapshot &snapshot) const;
     Result RemoveIfGeneration(const std::string &key, uint64_t generation);
 
-    // Returns a ready candidate leaf after validating its lazy-heap generation and access sequence. No index lock is
-    // held when this method returns, so callers must validate the real metadata before acting on the candidate.
+    // Returns the globally oldest ready candidate leaf after validating its lazy-heap generation and access sequence.
+    // No index lock is held when this method returns, so callers must validate the real metadata before acting on the
+    // candidate.
     bool PopLeafCandidate(PrefixTreeCandidate &candidate);
+
+    // Requeues a candidate that was not evicted after an external metadata/lease validation. The entry is restored only
+    // if it still represents the same ready leaf.
+    void RequeueCandidate(const PrefixTreeCandidate &candidate);
+
+    // Validates that a previously returned candidate still represents the same ready leaf. This is intentionally only
+    // an index-level policy check; callers must still validate authoritative metadata and leases.
+    bool IsCurrentReadyLeaf(const PrefixTreeCandidate &candidate) const;
 
     PrefixTreeIndexStats GetStats() const;
 

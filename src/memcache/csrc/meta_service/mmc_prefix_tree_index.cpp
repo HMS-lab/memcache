@@ -91,6 +91,7 @@ Result PrefixTreeIndex::MarkReady(const std::string &key, uint64_t &generation)
     const size_t shardIndex = GetShardIndex(key);
     Shard &shard = shards_[shardIndex];
     uint64_t accessSequence = 0;
+    bool isLeaf = false;
     {
         std::lock_guard<std::mutex> lock(shard.nodeMutex);
         const auto node = shard.nodes.find(key);
@@ -101,8 +102,11 @@ Result PrefixTreeIndex::MarkReady(const std::string &key, uint64_t &generation)
         node->second.lastAccessSequence = NextAccessSequence();
         generation = node->second.generation;
         accessSequence = node->second.lastAccessSequence;
+        isLeaf = node->second.childCountHint == 0U;
     }
-    PushHeapEntry(key, generation, accessSequence);
+    if (isLeaf) {
+        PushHeapEntry(key, generation, accessSequence);
+    }
     return MMC_OK;
 }
 
@@ -112,6 +116,7 @@ Result PrefixTreeIndex::Touch(const std::string &key)
     Shard &shard = shards_[shardIndex];
     uint64_t generation = 0;
     uint64_t accessSequence = 0;
+    bool isLeaf = false;
     {
         std::lock_guard<std::mutex> lock(shard.nodeMutex);
         const auto node = shard.nodes.find(key);
@@ -124,8 +129,11 @@ Result PrefixTreeIndex::Touch(const std::string &key)
         node->second.lastAccessSequence = NextAccessSequence();
         generation = node->second.generation;
         accessSequence = node->second.lastAccessSequence;
+        isLeaf = node->second.childCountHint == 0U;
     }
-    PushHeapEntry(key, generation, accessSequence);
+    if (isLeaf) {
+        PushHeapEntry(key, generation, accessSequence);
+    }
     return MMC_OK;
 }
 
@@ -164,43 +172,55 @@ Result PrefixTreeIndex::RemoveIfGeneration(const std::string &key, uint64_t gene
 
     const size_t parentShardIndex = parentKey.empty() ? keyShardIndex : GetShardIndex(parentKey);
     Shard &parentShard = shards_[parentShardIndex];
-    ScopedShardPairLock lock(keyShard, keyShardIndex, parentShard, parentShardIndex);
-    const auto node = keyShard.nodes.find(key);
-    if (node == keyShard.nodes.end()) {
-        return MMC_OBJECT_NOT_EXISTS;
-    }
-    if (node->second.generation != generation || node->second.parentKey != parentKey) {
-        return MMC_UNMATCHED_STATE;
-    }
+    PrefixTreeCandidate exposedParent;
+    {
+        ScopedShardPairLock lock(keyShard, keyShardIndex, parentShard, parentShardIndex);
+        const auto node = keyShard.nodes.find(key);
+        if (node == keyShard.nodes.end()) {
+            return MMC_OBJECT_NOT_EXISTS;
+        }
+        if (node->second.generation != generation || node->second.parentKey != parentKey) {
+            return MMC_UNMATCHED_STATE;
+        }
 
-    if (node->second.childCountHint != 0U) {
-        parentShard.detachedChildCounts[key] += node->second.childCountHint;
-    }
-    if (!parentKey.empty()) {
-        const auto parent = parentShard.nodes.find(parentKey);
-        if (parent != parentShard.nodes.end()) {
-            if (parent->second.childCountHint != 0U) {
-                --parent->second.childCountHint;
-            }
-        } else {
-            const auto detachedChildren = parentShard.detachedChildCounts.find(parentKey);
-            if (detachedChildren != parentShard.detachedChildCounts.end()) {
-                if (detachedChildren->second > 1U) {
-                    --detachedChildren->second;
-                } else {
-                    parentShard.detachedChildCounts.erase(detachedChildren);
+        if (node->second.childCountHint != 0U) {
+            // A later registration of this key reads detached child counts from keyShard, not from its parent's shard.
+            keyShard.detachedChildCounts[key] += node->second.childCountHint;
+        }
+        if (!parentKey.empty()) {
+            const auto parent = parentShard.nodes.find(parentKey);
+            if (parent != parentShard.nodes.end()) {
+                if (parent->second.childCountHint != 0U) {
+                    --parent->second.childCountHint;
+                }
+                if (parent->second.ready && parent->second.childCountHint == 0U) {
+                    exposedParent = {parentKey, parent->second.generation, parent->second.lastAccessSequence};
+                }
+            } else {
+                const auto detachedChildren = parentShard.detachedChildCounts.find(parentKey);
+                if (detachedChildren != parentShard.detachedChildCounts.end()) {
+                    if (detachedChildren->second > 1U) {
+                        --detachedChildren->second;
+                    } else {
+                        parentShard.detachedChildCounts.erase(detachedChildren);
+                    }
                 }
             }
         }
+        keyShard.nodes.erase(node);
+        nodeCount_.fetch_sub(1, std::memory_order_relaxed);
     }
-    keyShard.nodes.erase(node);
-    nodeCount_.fetch_sub(1, std::memory_order_relaxed);
+    if (!exposedParent.key.empty()) {
+        PushHeapEntry(exposedParent.key, exposedParent.generation, exposedParent.accessSequence);
+    }
     return MMC_OK;
 }
 
 bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate)
 {
     candidate = {};
+    std::vector<PrefixTreeCandidate> shardCandidates;
+    shardCandidates.reserve(kShardCount);
     const size_t firstShard = nextPopShard_.fetch_add(1, std::memory_order_relaxed) % kShardCount;
     for (size_t offset = 0; offset < kShardCount; ++offset) {
         const size_t shardIndex = (firstShard + offset) % kShardCount;
@@ -224,14 +244,51 @@ bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate)
                 staleHeapPopCount_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            candidate.key = entry.key;
-            candidate.generation = entry.generation;
-            candidate.accessSequence = entry.accessSequence;
-            leafCandidateCount_.fetch_add(1, std::memory_order_relaxed);
-            return true;
+            shardCandidates.push_back({entry.key, entry.generation, entry.accessSequence});
+            break;
         }
     }
-    return false;
+    if (shardCandidates.empty()) {
+        return false;
+    }
+
+    size_t oldestIndex = 0;
+    for (size_t index = 1; index < shardCandidates.size(); ++index) {
+        const auto &current = shardCandidates[index];
+        const auto &oldest = shardCandidates[oldestIndex];
+        if (current.accessSequence < oldest.accessSequence ||
+            (current.accessSequence == oldest.accessSequence && current.key < oldest.key)) {
+            oldestIndex = index;
+        }
+    }
+    candidate = shardCandidates[oldestIndex];
+    for (size_t index = 0; index < shardCandidates.size(); ++index) {
+        if (index != oldestIndex) {
+            RequeueCandidate(shardCandidates[index]);
+        }
+    }
+    leafCandidateCount_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void PrefixTreeIndex::RequeueCandidate(const PrefixTreeCandidate &candidate)
+{
+    if (IsCurrentReadyLeaf(candidate)) {
+        PushHeapEntry(candidate.key, candidate.generation, candidate.accessSequence);
+    }
+}
+
+bool PrefixTreeIndex::IsCurrentReadyLeaf(const PrefixTreeCandidate &candidate) const
+{
+    if (candidate.key.empty()) {
+        return false;
+    }
+    const Shard &shard = shards_[GetShardIndex(candidate.key)];
+    std::lock_guard<std::mutex> lock(shard.nodeMutex);
+    const auto node = shard.nodes.find(candidate.key);
+    return node != shard.nodes.end() && node->second.generation == candidate.generation &&
+           node->second.lastAccessSequence == candidate.accessSequence && node->second.ready &&
+           node->second.childCountHint == 0U;
 }
 
 PrefixTreeIndexStats PrefixTreeIndex::GetStats() const

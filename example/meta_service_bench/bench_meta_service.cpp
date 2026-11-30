@@ -71,6 +71,7 @@
 #include "mmc_blob_state.h"
 #include "mmc_def.h"
 #include "mmc_logger.h"
+#include "mmc_meta_metric_manager.h"
 #include "mmc_meta_net_client.h"
 #include "mmc_meta_service.h"
 #include "mmc_msg_client_meta.h"
@@ -361,6 +362,18 @@ struct ProcessResult {
     ThreadStats::PrefixStats prefix;
     double durationSec;
     int padding[8];
+};
+
+struct MetaServiceMetricsResult {
+    int valid;
+    uint64_t evictCount;
+    uint64_t prefixTreeNodeCount;
+    uint64_t prefixTreeOrphanCount;
+    uint64_t prefixTreeStaleHeapPopCount;
+    uint64_t prefixTreeLeafCandidateCount;
+    uint64_t prefixEvictionAttemptCount;
+    uint64_t prefixEvictionSuccessCount;
+    uint64_t prefixEvictionLruFallbackCount;
 };
 
 inline double NowUs();
@@ -668,6 +681,21 @@ void PrintAggReport(const std::vector<ProcessResult> &results, const BenchConfig
     std::cout << "\n";
 }
 
+void PrintDirectMetaServiceMetrics(const MetaServiceMetricsResult &metrics)
+{
+    if (metrics.valid == 0) {
+        return;
+    }
+    std::cout << "\n========== MetaService Metrics (direct final snapshot) ==========\n"
+              << "Eviction: operations=" << metrics.evictCount << "\n"
+              << "Prefix tree: nodes=" << metrics.prefixTreeNodeCount << ", orphans="
+              << metrics.prefixTreeOrphanCount << ", stale_heap_pops=" << metrics.prefixTreeStaleHeapPopCount
+              << ", leaf_candidates=" << metrics.prefixTreeLeafCandidateCount << "\n"
+              << "Prefix eviction: attempts=" << metrics.prefixEvictionAttemptCount
+              << ", successes=" << metrics.prefixEvictionSuccessCount
+              << ", lru_fallbacks=" << metrics.prefixEvictionLruFallbackCount << "\n";
+}
+
 Result RegisterMockBm(MetaNetClient &client, uint32_t rank, uint64_t gva, uint64_t capacity)
 {
     BmRegisterRequest req;
@@ -835,8 +863,12 @@ Result DoBatchGetResults(MetaNetClient &client, const std::vector<std::string> &
 }
 
 Result DoBatchPutWithParents(MetaNetClient &client, const std::vector<std::string> &keys,
-                             const std::vector<std::string> &parents, uint32_t rank, uint64_t blobSize)
+                             const std::vector<std::string> &parents, uint32_t rank, uint64_t blobSize,
+                             size_t *writtenComponentCount = nullptr)
 {
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = 0;
+    }
     if (keys.empty() || parents.empty() || keys.size() % parents.size() != 0) {
         return MMC_INVALID_PARAM;
     }
@@ -854,27 +886,63 @@ Result DoBatchPutWithParents(MetaNetClient &client, const std::vector<std::strin
         return allocRet == MMC_OK ? MMC_ERROR : allocRet;
     }
 
+    Result allocationFailure = MMC_OK;
+    size_t successfulAllocations = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (allocResp.results_[i] == MMC_OK) {
+            if (allocResp.blobs_[i].empty()) {
+                allocationFailure = MMC_ERROR;
+                break;
+            }
+            continue;
+        }
+        if (allocResp.results_[i] != MMC_DUPLICATED_OBJECT) {
+            allocationFailure = allocResp.results_[i];
+            break;
+        }
+    }
+
+    // Every successful allocation must complete its write lease, including a request that ultimately fails because a
+    // later component could not be allocated. This prevents a failed partial request from leaving allocated entries
+    // unreadable until lease expiry.
+    const BlobActionResult updateAction = allocationFailure == MMC_OK ? MMC_WRITE_OK : MMC_WRITE_FAIL;
     BatchUpdateRequest updateReq{};
     for (size_t i = 0; i < keys.size(); ++i) {
         if (allocResp.results_[i] != MMC_OK) {
-            if (allocResp.results_[i] != MMC_DUPLICATED_OBJECT) {
-                return allocResp.results_[i];
-            }
             continue;
         }
         for (const auto &blob : allocResp.blobs_[i]) {
             updateReq.keys_.push_back(keys[i]);
             updateReq.ranks_.push_back(blob.rank_);
             updateReq.mediaTypes_.push_back(blob.mediaType_);
-            updateReq.actionResults_.push_back(MMC_WRITE_OK);
+            updateReq.actionResults_.push_back(updateAction);
             updateReq.operateIds_.push_back(operateId);
         }
+        ++successfulAllocations;
     }
     if (updateReq.keys_.empty()) {
-        return MMC_OK;
+        return allocationFailure;
     }
     BatchUpdateResponse updateResp;
-    return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+    const Result updateRet = client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+    if (updateRet != MMC_OK) {
+        return updateRet;
+    }
+    if (updateResp.results_.size() != updateReq.keys_.size()) {
+        return MMC_ERROR;
+    }
+    for (const Result result : updateResp.results_) {
+        if (result != MMC_OK) {
+            return result;
+        }
+    }
+    if (allocationFailure != MMC_OK) {
+        return allocationFailure;
+    }
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = successfulAllocations;
+    }
+    return MMC_OK;
 }
 
 struct PrefixRequestOutcome {
@@ -931,10 +999,12 @@ PrefixRequestOutcome DoPrefixRequest(MetaNetClient &client, const bench::PrefixW
     }
 
     const bench::PhysicalWritePlan writePlan = workload.MakeWritePlan(request, cachedPageCount);
-    outcome.ret = DoBatchPutWithParents(client, writePlan.keys, writePlan.parents, rank, blobSize);
+    size_t writtenComponentCount = 0;
+    outcome.ret =
+        DoBatchPutWithParents(client, writePlan.keys, writePlan.parents, rank, blobSize, &writtenComponentCount);
     if (outcome.ret == MMC_OK) {
         outcome.pageWrites = request.pages.size() - cachedPageCount;
-        outcome.componentWrites = writePlan.keys.size();
+        outcome.componentWrites = writtenComponentCount;
     }
     return outcome;
 }
@@ -1078,7 +1148,7 @@ void StopPerf(pid_t perfPid)
 }
 
 int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const std::string &metricsUrl,
-                   const std::string &logFile, const BenchConfig &benchConfig)
+                   const std::string &logFile, const BenchConfig &benchConfig, MetaServiceMetricsResult *metricsResult)
 {
     RedirectLogsToFile(logFile);
 
@@ -1087,6 +1157,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     CopyStr(bmUrl, cfg.configStoreURL, sizeof(cfg.configStoreURL));
     CopyStr(metricsUrl, cfg.httpURL, sizeof(cfg.httpURL));
     cfg.haEnable = false;
+    cfg.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
     cfg.lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT;
     cfg.prefixEvictionEnabled = benchConfig.prefixEvictionEnabled;
     cfg.logLevel = WARN_LEVEL;
@@ -1131,6 +1202,19 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
         Result countRet = metaMgrProxy->GetMetaManager()->GetKeyCount(keyCount);
         if (countRet != MMC_OK) {
             TermLog("[meta_service] Failed to print final shard distribution: %d\n", countRet);
+        }
+        if (metricsResult != nullptr) {
+            const MmcMetaMetricSnapshot metrics = MmcMetaMetricManager::GetInstance().GetSnapshot();
+            const PrefixTreeIndexStats prefixStats = metaMgrProxy->GetMetaManager()->GetPrefixTreeIndexStats();
+            metricsResult->evictCount = metrics.evictCount;
+            metricsResult->prefixTreeNodeCount = prefixStats.nodeCount;
+            metricsResult->prefixTreeOrphanCount = prefixStats.orphanCount;
+            metricsResult->prefixTreeStaleHeapPopCount = prefixStats.staleHeapPopCount;
+            metricsResult->prefixTreeLeafCandidateCount = prefixStats.leafCandidateCount;
+            metricsResult->prefixEvictionAttemptCount = metrics.prefixEvictionAttemptCount;
+            metricsResult->prefixEvictionSuccessCount = metrics.prefixEvictionSuccessCount;
+            metricsResult->prefixEvictionLruFallbackCount = metrics.prefixEvictionLruFallbackCount;
+            metricsResult->valid = 1;
         }
     }
     svc->Stop();
@@ -1443,7 +1527,11 @@ int main(int argc, char *argv[])
     std::string bmUrl = "tcp://127.0.0.1:" + std::to_string(kConfigStorePort);
     std::string metricsUrl = "http://127.0.0.1:" + std::to_string(kMetricsPort);
 
-    size_t shmSize = sizeof(ProcessResult) * static_cast<size_t>(cfg.processCount);
+    const size_t processResultsSize = sizeof(ProcessResult) * static_cast<size_t>(cfg.processCount);
+    const size_t metricsAlignment = alignof(MetaServiceMetricsResult);
+    const size_t metricsOffset =
+        (processResultsSize + metricsAlignment - 1U) / metricsAlignment * metricsAlignment;
+    const size_t shmSize = metricsOffset + sizeof(MetaServiceMetricsResult);
     auto *sharedResults =
         static_cast<ProcessResult *>(mmap(nullptr, shmSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     if (sharedResults == MAP_FAILED) {
@@ -1451,11 +1539,13 @@ int main(int argc, char *argv[])
         return 1;
     }
     std::memset(sharedResults, 0, shmSize);
+    auto *metricsResult = reinterpret_cast<MetaServiceMetricsResult *>(
+        reinterpret_cast<char *>(sharedResults) + metricsOffset);
 
     std::cout << "[1/3] Starting meta_service process..." << std::endl;
     pid_t metaPid = fork();
     if (metaPid == 0) {
-        return RunMetaService(metaUrl, bmUrl, metricsUrl, cfg.logFile, cfg);
+        return RunMetaService(metaUrl, bmUrl, metricsUrl, cfg.logFile, cfg, metricsResult);
     }
     if (metaPid < 0) {
         std::cerr << "Failed to fork meta_service!" << std::endl;
@@ -1531,7 +1621,11 @@ int main(int argc, char *argv[])
     } else {
         std::cerr << "No valid results collected!" << std::endl;
     }
-    metricsSampler.PrintReport();
+    if (metricsResult->valid != 0) {
+        PrintDirectMetaServiceMetrics(*metricsResult);
+    } else {
+        metricsSampler.PrintReport();
+    }
 
     munmap(sharedResults, shmSize);
     std::cout << "Benchmark finished." << std::endl;
