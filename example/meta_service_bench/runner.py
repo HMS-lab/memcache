@@ -112,12 +112,12 @@ def load_config(stream):
         loader.dispose()
 
 
-def validate_fields(values, required, location):
+def validate_fields(values, required, location, optional=()):
     if not isinstance(values, dict):
         raise ValueError(f"{location} must be a mapping")
     if missing := required - values.keys():
         raise ValueError(f"{location} is missing required field(s): {', '.join(sorted(missing))}")
-    if unknown := values.keys() - required:
+    if unknown := (values.keys() - required).difference(optional):
         raise ValueError(f"{location} has unknown field(s): {', '.join(sorted(unknown))}")
 
 
@@ -175,7 +175,9 @@ def parse_iterations(iterations):
     }
     for name, values in iterations.items():
         location = f"iterations[{name!r}]"
-        validate_fields(values, required, location)
+        validate_fields(values, required, location, optional=("workload_generator",))
+        if "workload_generator" in values:
+            validate_string(values["workload_generator"], f"{location}.workload_generator")
         for field, _, field_type, example, description in PARAMS:
             value = values[field]
             field_location = f"{location}.{field}"
@@ -239,6 +241,8 @@ def build_command(cfg, args):
     cmd = [cfg["bench"]["binary"]]
     for name, flag, _, _, _ in PARAMS:
         cmd += [flag, str(getattr(args, name))]
+    if (generator := getattr(args, "workload_generator", None)) is not None:
+        cmd += ["--workload-generator", generator]
     if args.perf or tool_enabled(cfg, "pyroscope"):
         cmd += ["--perf", "--perf-freq", str(args.perf_freq)]
     cmd += ["--perf-target", args.perf_target]

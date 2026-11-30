@@ -35,6 +35,27 @@ def load_runner():
 
 
 RUNNER = load_runner()
+
+
+class WorkloadGeneratorTest(unittest.TestCase):
+    # Forward an explicit generator and keep commands for older binaries compatible when it is omitted.
+    def test_optional_generator_is_forwarded(self):
+        values = {name: default for name, _, _, default, _ in RUNNER.PARAMS}
+        values.update(completion_mode="poll", numa_mem="none", meta_numa=None, worker_numa=None)
+        cfg = {"bench": {"binary": "bench"}}
+        for generator in (None, "legacy"):
+            with self.subTest(generator=generator):
+                if generator is not None:
+                    values["workload_generator"] = generator
+                iterations = RUNNER.parse_iterations({"read-heavy": values})
+                args = SimpleNamespace(**iterations["read-heavy"], perf=False, perf_target="meta")
+                command = RUNNER.build_command(cfg, args)
+                if generator is None:
+                    self.assertNotIn("--workload-generator", command)
+                else:
+                    self.assertEqual(command[command.index("--workload-generator") + 1], generator)
+
+
 BENCHMARK = """
 import os
 from pathlib import Path

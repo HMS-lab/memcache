@@ -127,6 +127,7 @@ and [pyroscope.ebpf configuration](https://grafana.com/docs/alloy/latest/referen
 | `-p` | Client process count | 4 |
 | `-t` | Generator threads per process | 4 |
 | `-q`, `--queue-depth` | Outstanding logical operations per generator | 1 |
+| `--workload-generator` | Workload implementation. Available value is `legacy` | legacy |
 | `--completion-mode` | `poll` or `wait` when no completion is available | poll |
 | `-n` | Logical operations issued per thread | 5000 |
 | `-r` | Put percentage, restricted to 1–99 | 50 |
@@ -142,13 +143,20 @@ and [pyroscope.ebpf configuration](https://grafana.com/docs/alloy/latest/referen
 
 Maximum logical concurrency is `processes × threads × queue depth`. Within a process, `threads × queue depth` must fit the transport's 16-bit send-queue capacity. Near the end of a run the window drains naturally. Poll mode consumes CPU continuously; wait mode sleeps only when its completion queue is empty.
 
-Warmup and Get keys use `bench_key_<64 lowercase hex characters>_<index>`. Measured Put keys use
+The `legacy` generator pre-fills the warmup keys and samples Gets from that fixed pool. Each measured Put
+creates fresh keys. Warmup and Get keys use `bench_key_<64 lowercase hex characters>_<index>`. Measured Put keys use
 `bench_<64 lowercase hex characters>_p<rank>_t<thread>_<counter>`. All keys share the fixed hex segment
 `2e3f71ee82c2e0f4c0e5dbe107b92d368cc34dc724c15dee5862abec4d25f437`, which resembles SHA-256 text.
 Before warmup and the profiling/start barrier, each client precomputes all read keys and one complete
 Put prefix per worker. During the measured workload, Gets copy cached warmup keys and Puts append only
 the decimal counter to their cached worker prefix. The rank/thread/counter suffix keeps each Put key unique.
 No hashing or hex generation is performed.
+
+To add a generator, implement `WorkloadGenerator::Warmup` and `CreateStream` in
+`bench_meta_service.cpp`, and add its name to the factory, CLI validation, and help. Warmup runs once
+per client process before the startup barrier. Each worker then gets its own `WorkloadStream`, whose
+`Next()` yields logical Get or Put operations until it returns an empty optional. The benchmark sends and
+times the RPCs. A stream can use `OnCompletion` to make keys from successful Puts eligible for later Gets.
 
 A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail. Get performs a metadata RPC only. No data copy is timed or performed.
 
@@ -190,6 +198,8 @@ fields display as `N/A` and are stored as `null`.
 
 The runner executes `bench.rerun` rounds. Each round visits the workloads in `iterations` order and runs
 each workload against all builds in `bench` order before moving to the next workload.
+An iteration can include `workload_generator: legacy` to pass the selector explicitly. Omit the field when
+running against older binaries that predate the selector.
 
 When Grafana annotations are enabled, each run creates a multiline annotation with the build name, workload,
 run number, commit hash, commit title, and command. The command includes the executable's full path.
