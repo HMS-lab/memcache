@@ -55,6 +55,58 @@ class WorkloadGeneratorTest(unittest.TestCase):
                 else:
                     self.assertEqual(command[command.index("--workload-generator") + 1], generator)
 
+    def test_nested_examples_validate_and_forward(self):
+        import yaml
+
+        with mock.patch.object(RUNNER, "yaml", yaml):
+            cfg = RUNNER.load_config(Path(__file__).with_name("config.example.yml").read_text(encoding="utf-8"))
+        iterations = RUNNER.parse_iterations(cfg["iterations"])
+        def command_for(name):
+            args = SimpleNamespace(**iterations[name], perf=False, perf_target="meta")
+            return RUNNER.build_command({"bench": {"binary": "bench"}}, args)
+
+        legacy = command_for("legacy")
+        self.assertNotIn("--workload-generator", legacy)
+        mixed = command_for("moving-zipf-mixed")
+        self.assertEqual(mixed[mixed.index("--workload-generator") + 1], "randrw")
+        self.assertEqual(mixed[mixed.index("--zipf-theta") + 1], "0.9")
+        self.assertEqual(mixed[mixed.index("--hot-shift-keys") + 1], "2000")
+        self.assertNotIn("-r", command_for("uniform-read"))
+        self.assertNotIn("--hot-shift-keys", command_for("moving-zipf-write"))
+
+    def test_nested_distribution_rejects_invalid_values(self):
+        workload = {"mode": "randread", "keyspace": 8, "warmup": 4}
+        for distribution in (
+            {"type": "zipf", "hot_shift_ms": 2},
+            {"type": "zipf", "theta": float("inf"), "hot_shift_ms": 2},
+            {"type": "zipf", "theta": 1, "hot_shift_ms": 0},
+            {"type": "zipf", "theta": 1, "hot_shift_ms": 2, "hot_shift_keys": 8},
+            {"type": "uniform", "theta": 1},
+        ):
+            with self.subTest(distribution=distribution), self.assertRaises(ValueError):
+                RUNNER.validate_workload({**workload, "distribution": distribution}, 8, "workload")
+        with self.assertRaisesRegex(ValueError, "maximum batch"):
+            RUNNER.validate_workload({**workload, "distribution": {"type": "uniform"}}, 9, "workload")
+
+    def test_loader_rejects_duplicate_distribution_keys(self):
+        import yaml
+
+        config = """bench: {}
+iterations:
+  test:
+    workload:
+      distribution:
+        type: zipf
+        theta: 1
+        theta: 2
+"""
+        with mock.patch.object(RUNNER, "yaml", yaml), self.assertRaisesRegex(ValueError, "duplicate key 'theta'"):
+            RUNNER.load_config(config)
+
+    def test_read_key_counts_are_saved(self):
+        report = "Benchmark report:\nGet keys: hits=60 misses=3 errors=1\n"
+        self.assertEqual(RUNNER.parse_report(report)["read_keys"], {"hits": 60, "misses": 3, "errors": 1})
+
 
 BENCHMARK = """
 import os

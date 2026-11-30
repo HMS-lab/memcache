@@ -71,10 +71,120 @@ void RunChildReapingTest()
     Check(waitpid(child, nullptr, WNOHANG) == -1 && errno == ECHILD);
 }
 
+// Sample every key exactly once in full batches and verify Zipf weights and rotation boundaries.
+void RunRandomKeySamplerTest()
+{
+    constexpr uint32_t keyCount = 128;
+    constexpr unsigned int seed = 1729;
+    constexpr int batchTrials = 4;
+    constexpr double testThetas[] = {0.0, 0.9, 1.0, 1.2, 1000.0};
+    std::mt19937 rng(seed);
+    for (double theta : testThetas) {
+        bench::RandomKeySampler sampler(keyCount, theta);
+        for (int trial = 0; trial < batchTrials; ++trial) {
+            const auto &keys = sampler.Sample(keyCount, rng);
+            Check(keys.size() == keyCount);
+            std::set<uint32_t> unique(keys.begin(), keys.end());
+            Check(unique.size() == keyCount && *unique.rbegin() < keyCount);
+        }
+    }
+    constexpr uint32_t smallKeyspace = 3;
+    constexpr uint32_t trials = 12000;
+    bench::RandomKeySampler sampler(smallKeyspace, 1.0);
+    uint32_t firstRank = 0;
+    for (uint32_t trial = 0; trial < trials; ++trial) {
+        firstRank += sampler.Sample(1, rng).front() == 0;
+    }
+    // The first rank has probability 1 / (1 + 1/2 + 1/3).
+    constexpr double expected = 6.0 / 11;
+    constexpr double tolerance = 0.02;
+    Check(std::abs(static_cast<double>(firstRank) / trials - expected) < tolerance);
+
+    constexpr uint32_t intervalMs = 2000;
+    constexpr uint32_t step = 32;
+    constexpr uint64_t skippedPhases = 5;
+    Check(bench::RotateKey(0, keyCount, intervalMs - 1, intervalMs, step) == 0);
+    Check(bench::RotateKey(0, keyCount, intervalMs, intervalMs, step) == step);
+    Check(bench::RotateKey(0, keyCount, intervalMs * skippedPhases, intervalMs, step) == step);
+}
+
+// A cold random batch misses, then allocation and update populate it for the next read.
+void RunRandomWorkloadTest()
+{
+    BenchConfig config;
+    constexpr int keyCount = 8;
+    config.keySpaceSize = keyCount;
+    config.minBatch = config.maxBatch = keyCount;
+    config.opsPerThread = 1;
+    config.warmupKeyCount = 0;
+    bench::AsyncTransport transport;
+    bool readable = false;
+    std::set<std::string> allocated;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t sequence, int16_t opcode, const std::string &bytes) {
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_ALLOC_REQ) {
+            BatchAllocRequest request;
+            Check(DecodeResponse(bytes, request));
+            Check(request.keys_.size() == keyCount && request.options_.size() == keyCount);
+            allocated.insert(request.keys_.begin(), request.keys_.end());
+            Check(allocated.size() == keyCount);
+            Check(std::all_of(request.options_.begin(), request.options_.end(),
+                [](const AllocOptions &option) { return option.flags_ == ALLOC_FLAGS_GVA_MALLOC_MASK; }));
+            BatchAllocResponse response;
+            response.results_.assign(keyCount, MMC_OK);
+            response.blobs_.assign(keyCount, std::vector<MmcMemBlobDesc>(1));
+            response.Serialize(reply);
+        } else if (opcode == ML_BATCH_UPDATE_REQ) {
+            BatchUpdateRequest request;
+            Check(DecodeResponse(bytes, request));
+            const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
+            Check(request.keys_.size() == keyCount && keys == allocated);
+            Check(request.actionResults_.size() == keyCount &&
+                std::all_of(request.actionResults_.begin(), request.actionResults_.end(),
+                    [](auto result) { return result == MMC_WRITE_OK; }));
+            readable = true;
+            BatchUpdateResponse response;
+            response.results_.assign(keyCount, MMC_OK);
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_GET_REQ);
+            BatchGetRequest request;
+            Check(DecodeResponse(bytes, request));
+            Check(request.keys_.size() == keyCount);
+            const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
+            Check(keys.size() == keyCount && (!readable || keys == allocated));
+            BatchAllocResponse response;
+            response.results_.assign(keyCount, readable ? MMC_OK : MMC_UNMATCHED_KEY);
+            response.blobs_.resize(keyCount);
+            if (readable) {
+                response.blobs_.assign(keyCount, std::vector<MmcMemBlobDesc>(1));
+            }
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, sequence, reply.String());
+        return MMC_OK;
+    });
+    auto run = [&](const std::string &mode) {
+        config.workloadGenerator = mode;
+        auto stats = std::make_unique<ThreadStats>();
+        RandomWorkloadGenerator generator(config, 0);
+        RunWorkload(transport, config, generator, *stats, 0, 0, std::chrono::steady_clock::now());
+        return stats;
+    };
+    const auto cold = run(kRandomRead);
+    Check(cold->readKeys.requested == keyCount && cold->readKeys.misses == keyCount && cold->readKeys.hits == 0);
+    const auto written = run(kRandomWrite);
+    Check(written->successCount[kOpPut] == 1 && written->readKeys.requested == 0);
+    const auto warm = run(kRandomRead);
+    Check(warm->readKeys.hits == keyCount && warm->readKeys.misses == 0);
+}
+
 // Exercise asynchronous completion and failure scenarios; counters and latency samples must match each outcome.
 int main()
 {
     RunChildReapingTest();
+    RunRandomKeySamplerTest();
+    RunRandomWorkloadTest();
     constexpr int testOperations = 8;
     constexpr int testDepth = 4;
     constexpr int allPut = 100;

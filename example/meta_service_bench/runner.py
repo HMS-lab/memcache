@@ -69,8 +69,7 @@ def check_explicit_keys(loader, node, location):
         if key in seen:
             raise ValueError(f"{location} has duplicate key {key!r}")
         seen.add(key)
-        if location in ("bench", "iterations"):
-            check_explicit_keys(loader, value_node, f"{location}[{key!r}]")
+        check_explicit_keys(loader, value_node, f"{location}[{key!r}]")
 
 
 def load_config(stream):
@@ -162,6 +161,49 @@ def parse_targets(bench):
     return targets, rerun
 
 
+WORKLOAD_FIELDS = {"keyspace", "warmup", "put_percent"}
+RANDOM_MODES = ("randread", "randwrite", "randrw")
+
+
+def validate_workload(workload, batch_max, location):
+    if not isinstance(workload, dict):
+        raise ValueError(f"{location} must be a mapping")
+    mode = workload.get("mode")
+    if mode not in ("legacy", *RANDOM_MODES):
+        raise ValueError(f"{location}.mode must be legacy, randread, randwrite, or randrw")
+    required = {"mode", "keyspace", "warmup"}
+    if mode in ("legacy", "randrw"):
+        required.add("put_percent")
+    if mode != "legacy":
+        required.add("distribution")
+    validate_fields(workload, required, location)
+    keyspace = workload["keyspace"]
+    validate_int(keyspace, 1, MAX_INT, f"{location}.keyspace")
+    validate_int(workload["warmup"], 0, MAX_INT if mode == "legacy" else keyspace, f"{location}.warmup")
+    if "put_percent" in workload:
+        validate_int(workload["put_percent"], 1, 99, f"{location}.put_percent")
+    if mode == "legacy":
+        return
+    if batch_max > keyspace:
+        raise ValueError(f"{location}.keyspace must fit the maximum batch size")
+    distribution = workload["distribution"]
+    dist_location = f"{location}.distribution"
+    if not isinstance(distribution, dict) or distribution.get("type") not in ("uniform", "zipf"):
+        raise ValueError(f"{dist_location} must have a type of uniform or zipf")
+    if distribution["type"] == "uniform":
+        validate_fields(distribution, {"type"}, dist_location)
+        return
+    validate_fields(distribution, {"type", "theta", "hot_shift_ms"}, dist_location, optional=("hot_shift_keys",))
+    theta = distribution["theta"]
+    if type(theta) not in (int, float) or not 0 < theta <= sys.float_info.max:
+        raise ValueError(f"{dist_location}.theta must be finite and positive")
+    if keyspace < 2:
+        raise ValueError(f"{location}.keyspace must contain at least two keys for Zipf")
+    validate_int(distribution["hot_shift_ms"], 1, MAX_INT, f"{dist_location}.hot_shift_ms")
+    if "hot_shift_keys" in distribution:
+        validate_int(distribution["hot_shift_keys"], 1, keyspace - 1, f"{dist_location}.hot_shift_keys")
+
+
 def parse_iterations(iterations):
     if not isinstance(iterations, dict) or not iterations:
         raise ValueError("iterations must contain at least one named workload")
@@ -175,10 +217,16 @@ def parse_iterations(iterations):
     }
     for name, values in iterations.items():
         location = f"iterations[{name!r}]"
-        validate_fields(values, required, location, optional=("workload_generator",))
-        if "workload_generator" in values:
-            validate_string(values["workload_generator"], f"{location}.workload_generator")
+        nested = isinstance(values, dict) and "workload" in values
+        if nested:
+            validate_fields(values, (required - WORKLOAD_FIELDS) | {"workload"}, location)
+        else:
+            validate_fields(values, required, location, optional=("workload_generator",))
+            if "workload_generator" in values:
+                validate_string(values["workload_generator"], f"{location}.workload_generator")
         for field, _, field_type, example, description in PARAMS:
+            if nested and field in WORKLOAD_FIELDS:
+                continue
             value = values[field]
             field_location = f"{location}.{field}"
             if field_type is int:
@@ -191,6 +239,8 @@ def parse_iterations(iterations):
                 bounds = [int(bound) for bound in value.split(",")]
                 if not 1 <= bounds[0] <= bounds[-1] <= MAX_INT:
                     raise ValueError(f"{field_location} must use positive, ascending bounds")
+        if nested:
+            validate_workload(values["workload"], bounds[-1], f"{location}.workload")
         if values["threads"] * values["queue_depth"] > MAX_TRANSPORT_DEPTH:
             raise ValueError(f"{location}: threads times queue_depth exceeds {MAX_TRANSPORT_DEPTH}")
         for field, choices in WORKLOAD_OPTIONS.items():
@@ -239,8 +289,20 @@ def tool_enabled(cfg, section):
 
 def build_command(cfg, args):
     cmd = [cfg["bench"]["binary"]]
+    workload = getattr(args, "workload", None)
     for name, flag, _, _, _ in PARAMS:
-        cmd += [flag, str(getattr(args, name))]
+        if workload is not None and name in WORKLOAD_FIELDS:
+            if name in workload:
+                cmd += [flag, str(workload[name])]
+        else:
+            cmd += [flag, str(getattr(args, name))]
+    if workload is not None and workload["mode"] != "legacy":
+        distribution = workload["distribution"]
+        cmd += ["--workload-generator", workload["mode"], "--distribution", distribution["type"]]
+        if distribution["type"] == "zipf":
+            cmd += ["--zipf-theta", str(float(distribution["theta"])), "--hot-shift-ms", str(distribution["hot_shift_ms"])]
+            if "hot_shift_keys" in distribution:
+                cmd += ["--hot-shift-keys", str(distribution["hot_shift_keys"])]
     if (generator := getattr(args, "workload_generator", None)) is not None:
         cmd += ["--workload-generator", generator]
     if args.perf or tool_enabled(cfg, "pyroscope"):
@@ -483,6 +545,8 @@ def parse_report(output):
             results[field] = value
         else:
             results[field] = None if value == "N/A" else int(value)
+    if match := re.search(r"^Get keys: hits=(\d+) misses=(\d+) errors=(\d+)$", output, re.MULTILINE):
+        results["read_keys"] = dict(zip(("hits", "misses", "errors"), map(int, match.groups())))
     if worker_stats := parse_net_worker_stats(output):
         results["meta_net_worker_stats"] = worker_stats
     if match := META_RSS_CHANGE_RE.search(output):
