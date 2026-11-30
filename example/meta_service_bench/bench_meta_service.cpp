@@ -1273,11 +1273,17 @@ ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service)
 {
     using namespace ock::mmc_acc;
     auto facade = MmcMakeRef<MmcRestApiFacade>(&service, service.GetMetaMgrProxy());
+    if (facade == nullptr) {
+        TermLog("[meta_service] Failed to create the metrics facade\n");
+        return nullptr;
+    }
     auto server = AccHttpServer::Create();
-    if (facade == nullptr || server == nullptr) {
+    if (server == nullptr) {
+        TermLog("[meta_service] Failed to create the metrics HTTP server\n");
         return nullptr;
     }
 
+    server->RegisterLinkBrokenHandler([](const AccTcpLinkComplexPtr &) { return ock::mmc_acc::ACC_OK; });
     server->RegisterHttpHandler(AccHttpMethod::GET, "/metrics", [facade](AccHttpRequestContext &request) {
         constexpr auto unavailable = static_cast<AccHttpStatusCode>(503);
         std::string metrics;
@@ -1290,7 +1296,9 @@ ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service)
     AccHttpServerOptions options;
     options.listenIp = kMetricsListenIp;
     options.listenPort = kMetricsPort;
-    if (server->Start(options, {}) != ock::mmc_acc::ACC_OK) {
+    const auto result = server->Start(options, {});
+    if (result != ock::mmc_acc::ACC_OK) {
+        TermLog("[meta_service] Metrics HTTP server start returned %d\n", result);
         return nullptr;
     }
     return server;
