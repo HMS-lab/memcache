@@ -2525,8 +2525,8 @@ TEST_F(TestMmcMetaManager, PrefetchKeys_ValidKeys_ReturnsOk)
     metaMng->Stop();
 }
 
-// EvictKeys with valid keys returns MMC_OK (async operation)
-TEST_F(TestMmcMetaManager, EvictKeys_ValidKeys_ReturnsOk)
+// Targeted eviction of a DRAM-only key removes its metadata when the last blob is evicted.
+TEST_F(TestMmcMetaManager, EvictKeys_DramOnlyKey_RemovesMetadata)
 {
     MmcLocation dramLoc{0, MEDIA_DRAM};
     MmcLocalMemlInitInfo dramInfo{0, 128 * 1024};
@@ -2545,12 +2545,13 @@ TEST_F(TestMmcMetaManager, EvictKeys_ValidKeys_ReturnsOk)
     ASSERT_EQ(metaMng->Alloc(key, allocReq, 1, 0, objMeta), MMC_OK);
     ASSERT_EQ(metaMng->UpdateState(key, dramLoc, MMC_WRITE_OK, 1), MMC_OK);
 
-    // EvictKeys should return MMC_OK (async operation dispatched)
-    std::vector<std::string> keys = {key};
-    EXPECT_EQ(metaMng->EvictKeys(keys), MMC_OK);
+    MemObjQueryInfo queryInfo;
+    ASSERT_EQ(metaMng->Query(key, 0, 0, queryInfo), MMC_OK);
+    ASSERT_TRUE(queryInfo.valid_);
 
-    // Wait for async operation
-    usleep(100000U);
+    std::vector<std::string> keys = {key};
+    ASSERT_EQ(metaMng->EvictKeys(keys), MMC_OK);
+    EXPECT_EQ(metaMng->Query(key, 0, 0, queryInfo), MMC_UNMATCHED_KEY);
 
     metaMng->Stop();
 }

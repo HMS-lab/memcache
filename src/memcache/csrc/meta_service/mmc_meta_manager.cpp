@@ -2508,19 +2508,11 @@ Result MmcMetaManager::EvictKeys(std::vector<std::string> keys, MediaType srcMed
                                                                                      << ", dstMedia: " << dstMedia);
         return MMC_INVALID_PARAM;
     }
-    for (const auto &key : keys) {
-        MmcMemObjMetaPtr objMeta;
-        auto ret = metaContainer_->Get(key, objMeta);
-        if (ret != MMC_OK || objMeta == nullptr) {
-            MMC_LOG_INFO("key not found: " << key << ", EvictKeys() skip");
-            continue;
-        }
-
-        // 先从 DRAM LRU 摘除，防止被自动淘汰并发处理
-        metaContainer_->RemoveFromLru(key, MEDIA_DRAM);
-
-        EvictCallBackFunction(key, objMeta, MEDIA_DRAM);
-    }
+    auto moveFunc = [this](const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType mediaType) {
+        return EvictCallBackFunction(key, objMeta, mediaType);
+    };
+    // 在容器锁内应用驱逐结果，最后一个 blob 被驱逐时同时移除 key。
+    metaContainer_->EvictDefragTargets(keys, moveFunc, srcMedia);
     return MMC_OK;
 }
 
