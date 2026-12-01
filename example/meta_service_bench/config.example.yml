@@ -2,6 +2,8 @@
 # Keep only the legacy iteration when comparing against binaries that predate the random modes.
 # The runner reads the Git HEAD commit from this directory for each run.
 # Run with: python3 runner.py --config config.example.yml
+# stdout_file: bench-run.log           # optional, with the run's UTC start time added to the filename
+
 # A binary path beginning with ./ is relative to its target's cwd.
 bench:
   baseline:
