@@ -98,7 +98,7 @@ fi
 
 # 启动容器（变量加引号，避免特殊字符问题）
 docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
-    --privileged=true \
+    --device=/dev/davinci{0..15} \
     -w /home \
     --device=/dev/davinci_manager \
     --device=/dev/hisi_hdc \

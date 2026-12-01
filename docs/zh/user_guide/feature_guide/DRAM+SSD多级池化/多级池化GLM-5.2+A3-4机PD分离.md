@@ -144,9 +144,9 @@ MMC + SSD 池化方案在五个并发档位上的成功率均高于仅 MMC 内�
 IMAGES_ID="$1"
 NAME="$2"
 
-# 检查参数数量（需要2个：镜像ID和容器名）
-if [ $# -ne 2 ]; then
-    echo "error: 需要传入2个参数，格式：$0 <镜像ID> <容器名>"
+# 检查参数数量（镜像ID、容器名，以及可选的块设备路径）
+if [ $# -lt 2 ]; then
+    echo "用法：$0 <镜像ID> <容器名> [块设备路径 ...]"
     exit 1
 fi
 
@@ -156,9 +156,15 @@ if ! docker images --format "{{.ID}}" | grep -q "^${IMAGES_ID:0:12}$"; then
     exit 1
 fi
 
+BLOCK_DEVICE_ARGS=()
+for device in "${@:3}"; do
+    BLOCK_DEVICE_ARGS+=(--device "$device")
+done
+
 # 启动容器（变量加引号，避免特殊字符问题）
 docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
-    --privileged=true \
+    --device=/dev/davinci{0..15} \
+    "${BLOCK_DEVICE_ARGS[@]}" \
     -w /home \
     --device=/dev/davinci_manager \
     --device=/dev/hisi_hdc \
@@ -180,8 +186,8 @@ docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
     "${IMAGES_ID}"
 ```
 
-执行以下命令创建容器
-`bash start-docker.sh 611962961cde glm5.2-memcache`
+执行以下命令创建容器。启用 SSD 池化时，先按下文步骤三准备 loop 设备，按实际数量在命令末尾追加块设备路径（未启用 SSD 池化时省略末尾设备参数）：
+`bash start-docker.sh 611962961cde glm5.2-memcache "$LOOP0" "$LOOP1"`
 执行以下命令进入创建完成的容器
 `docker exec -it glm5.2-memcache bash`
 
@@ -369,7 +375,7 @@ findmnt -S "$LOOP0"
 findmnt -S "$LOOP1"
 ```
 
-预期两个loop设备均无挂载点、无需要保留的数据，并且 `BACK-FILE` 分别指向本机两个 1.75 TB 镜像文件；镜像文件应位于计划使用的 SSD物理盘。两块本地 SSD 的合计随机4MB IO读带宽建议不低于 7 GB/s。loop 设备需在宿主机创建；如果容器已提前启动，本文使用的特权 Docker 容器需要执行 `docker restart <容器名>` 后，再在容器内确认两个实际 loop 设备均可见。
+预期两个loop设备均无挂载点、无需要保留的数据，并且 `BACK-FILE` 分别指向本机两个 1.75 TB 镜像文件；镜像文件应位于计划使用的 SSD物理盘。两块本地 SSD 的合计随机4MB IO读带宽建议不低于 7 GB/s。在容器内确认映射的两个 loop 设备均可见。
 
 **步骤四：仅修改独立缓存进程使用的 `/data/deploy_glm5.2_dp32tp1/mmc-local.conf`。** A3 分离模式每台节点只有该独立进程启用 SSD 池化，因此 `device_count` 固定为 `1`：
 
