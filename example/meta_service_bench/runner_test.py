@@ -162,6 +162,7 @@ class SchedulingTest(unittest.TestCase):
         cfg = {"bench": targets, "iterations": iterations}
         exit_codes = [0, 3, 0, 0, 0, 0, 5, 0]
         with (
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
             mock.patch.object(sys, "argv", ["runner.py", "--config", __file__]),
             mock.patch.object(RUNNER, "load_config", return_value=cfg),
             mock.patch.object(RUNNER, "parse_targets", return_value=(targets, 2)),
@@ -181,6 +182,55 @@ class SchedulingTest(unittest.TestCase):
             ("baseline", "mixed", 2, 2),
             ("candidate", "mixed", 2, 2),
         ])
+        self.assertEqual([line.strip("= ") for line in stdout.getvalue().splitlines() if line.startswith("=")], [
+            "Begin rerun 1/2",
+            "memcache: baseline | workload: read-heavy | 1/2",
+            "memcache: candidate | workload: read-heavy | 1/2",
+            "memcache: baseline | workload: mixed | 1/2",
+            "memcache: candidate | workload: mixed | 1/2",
+            "End rerun 1/2",
+            "Begin rerun 2/2",
+            "memcache: baseline | workload: read-heavy | 2/2",
+            "memcache: candidate | workload: read-heavy | 2/2",
+            "memcache: baseline | workload: mixed | 2/2",
+            "memcache: candidate | workload: mixed | 2/2",
+            "End rerun 2/2",
+        ])
+
+    # Save the live benchmark output and markers to a new file when the start timestamp collides.
+    def test_stdout_log_matches_terminal_and_preserves_existing_file(self):
+        started_at = RUNNER.datetime(2026, 12, 1, 14, 30, 5, 123456, tzinfo=RUNNER.timezone.utc)
+        targets = {"baseline": {}}
+        iterations = {"legacy": {}}
+
+        def run_workload(*_args):
+            command = [sys.executable, "-c", "print('Benchmark report: café')"]
+            return RUNNER.run(command, None)[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_base = Path(tmp) / "bench.log"
+            existing = log_base.with_name("bench-2026-12-01_14-30-05.123456Z.log")
+            existing.write_text("previous results\n", encoding="utf-8")
+            cfg = {"bench": targets, "iterations": iterations, "stdout_file": str(log_base)}
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                mock.patch.object(sys, "argv", ["runner.py", "--config", __file__]),
+                mock.patch.object(RUNNER, "datetime") as clock,
+                mock.patch.object(RUNNER, "load_config", return_value=cfg),
+                mock.patch.object(RUNNER, "parse_targets", return_value=(targets, 1)),
+                mock.patch.object(RUNNER, "parse_iterations", return_value=iterations),
+                mock.patch.object(RUNNER, "run_workload", side_effect=run_workload),
+            ):
+                clock.now.return_value = started_at
+                with self.assertRaises(SystemExit) as exit_status:
+                    RUNNER.main()
+                self.assertIs(sys.stdout, stdout)
+
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "previous results\n")
+            log = log_base.with_name("bench-2026-12-01_14-30-05.123456Z-2.log")
+            self.assertEqual(log.read_text(encoding="utf-8"), stdout.getvalue())
+            self.assertIn("Benchmark report: café\n", stdout.getvalue())
 
 
 class LatencyReportTest(unittest.TestCase):
