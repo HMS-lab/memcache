@@ -734,6 +734,12 @@ private:
                                const std::vector<uint32_t> &fragmentedRanks, Result originRet,
                                std::vector<MmcMemBlobPtr> &blobs);
 
+    // Capacity exhaustion at the lowest mounted tier cannot be recovered by asynchronous move-down eviction before
+    // the current allocation returns. Release eligible cache entries synchronously and retry this single allocation.
+    // Fragmentation and multi-tier move-down continue to use their existing paths.
+    Result AllocWithCapacityEvict(const AllocOptions &allocOpt, MediaType media, Result originRet,
+                                  std::vector<MmcMemBlobPtr> &blobs);
+
     EvictResult EvictRemoveSrc(const std::string &key, const MmcMemObjMetaPtr &objMeta,
                                const MmcBlobFilterPtr &srcFilter, MediaType dstMedium);
     EvictResult EvictRemoveSrc(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType,

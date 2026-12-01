@@ -47,6 +47,8 @@ constexpr uint64_t FORCE_EVICT_RELEASE_PERCENT = 5U;
 constexpr uint64_t FORCE_EVICT_PERCENT_DENOM = 100U;
 /* 候选取数倍率：目标数量外预留一倍余量，用于租约跳过后的一次向后延伸 */
 constexpr uint64_t FORCE_EVICT_FETCH_MULTIPLIER = 2U;
+constexpr uint32_t CAPACITY_EVICT_WAIT_RETRY_COUNT = 50U;
+constexpr uint32_t CAPACITY_EVICT_WAIT_DURATION_MS = 1U;
 
 /* 碎片整理释放策略：单次释放上限 5% */
 constexpr uint64_t DEFRAG_EVICT_RELEASE_PERCENT = 5U;
@@ -1189,6 +1191,117 @@ Result MmcMetaManager::AllocWithForceEvict(const AllocOptions &allocOpt, MediaTy
     return ret;
 }
 
+Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, MediaType media, Result originRet,
+                                              std::vector<MmcMemBlobPtr> &blobs)
+{
+    if (media == MEDIA_NONE || media == MEDIA_SSD || !globalAllocator_->GetMediaLocations(MoveDown(media)).empty()) {
+        return originRet;
+    }
+
+    bool expected = false;
+    bool acquiredEvictFlag = false;
+    for (uint32_t retry = 0; retry < CAPACITY_EVICT_WAIT_RETRY_COUNT; ++retry) {
+        if (evictCheck_.compare_exchange_strong(expected, true)) {
+            acquiredEvictFlag = true;
+            break;
+        }
+        expected = false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(CAPACITY_EVICT_WAIT_DURATION_MS));
+    }
+    if (!acquiredEvictFlag) {
+        return originRet;
+    }
+    struct EvictFlagGuard {
+        std::atomic<bool> &flag_;
+        ~EvictFlagGuard()
+        {
+            flag_.store(false);
+        }
+    } flagGuard{evictCheck_};
+
+    std::vector<uint32_t> targetRanks = allocOpt.preferredRank_;
+    if (targetRanks.empty()) {
+        for (const MmcLocation &location : globalAllocator_->GetMediaLocations(media)) {
+            targetRanks.push_back(location.rank_);
+        }
+    }
+    const size_t candidateCount = metaContainer_->GetKeyCount(media);
+    if (targetRanks.empty() || candidateCount == 0U) {
+        return originRet;
+    }
+
+    std::vector<PrefixTreeCandidate> prefixCandidates;
+    std::unordered_set<std::string> attemptedKeys;
+    if (extConfig_.prefixEvictionEnabled) {
+        prefixCandidates.reserve(candidateCount);
+        std::vector<PrefixTreeCandidate> deferredCandidates;
+        for (size_t index = 0; index < candidateCount; ++index) {
+            PrefixTreeCandidate candidate;
+            if (!prefixTreeIndex_.PopLeafCandidate(candidate)) {
+                break;
+            }
+            if (metaContainer_->GetMediaType(candidate.key) == media) {
+                attemptedKeys.emplace(candidate.key);
+                prefixCandidates.push_back(std::move(candidate));
+            } else {
+                deferredCandidates.push_back(std::move(candidate));
+            }
+        }
+        for (const auto &candidate : deferredCandidates) {
+            prefixTreeIndex_.RequeueCandidate(candidate);
+        }
+    }
+
+    size_t prefixAttempted = 0;
+    size_t prefixReleased = 0;
+    const auto tryRelease = [this, &allocOpt, media, &targetRanks, &blobs](const std::string &key) {
+        if (!ForceReleaseKey(key, media, targetRanks)) {
+            return MMC_ERROR;
+        }
+        return globalAllocator_->Alloc(allocOpt, blobs);
+    };
+
+    Result ret = originRet;
+    size_t prefixIndex = 0;
+    for (; prefixIndex < prefixCandidates.size(); ++prefixIndex) {
+        const auto &candidate = prefixCandidates[prefixIndex];
+        if (!prefixTreeIndex_.IsCurrentReadyLeaf(candidate)) {
+            continue;
+        }
+        ++prefixAttempted;
+        ret = tryRelease(candidate.key);
+        if (ret == MMC_OK) {
+            ++prefixReleased;
+            ++prefixIndex;
+            break;
+        }
+        prefixTreeIndex_.RequeueCandidate(candidate);
+    }
+    for (; prefixIndex < prefixCandidates.size(); ++prefixIndex) {
+        prefixTreeIndex_.RequeueCandidate(prefixCandidates[prefixIndex]);
+    }
+    if (prefixAttempted != 0U) {
+        auto &metricManager = MmcMetaMetricManager::GetInstance();
+        metricManager.IncrementPrefixEvictionAttemptCounter(prefixAttempted);
+        metricManager.IncrementPrefixEvictionSuccessCounter(prefixReleased);
+    }
+    if (ret == MMC_OK) {
+        return ret;
+    }
+
+    const auto lruCandidates = metaContainer_->GetEvictCandidateKeys(media, candidateCount);
+    for (const auto &key : lruCandidates) {
+        if (!attemptedKeys.emplace(key).second) {
+            continue;
+        }
+        ret = tryRelease(key);
+        if (ret == MMC_OK) {
+            return ret;
+        }
+    }
+    return originRet;
+}
+
 size_t MmcMetaManager::ForceEvictForFragmentation(MediaType media, const std::vector<uint32_t> &fragmentedRanks,
                                                   uint64_t wantAllocSize)
 {
@@ -1284,10 +1397,13 @@ bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, co
     }
     // 重新判空（锁序：容器锁 → objMeta 锁，与 EvictDefragTargets 一致）
     if (shouldErase) {
-        metaContainer_->EraseIfEmpty(key, [](const MmcMemObjMetaPtr &meta) {
+        const Result eraseRet = metaContainer_->EraseIfEmpty(key, [](const MmcMemObjMetaPtr &meta) {
             std::unique_lock<std::mutex> guard(meta->Mutex());
             return meta->NumBlobs() == 0;
         });
+        if (eraseRet == MMC_OK) {
+            RemovePrefixNodeIfMatch(key, objMeta);
+        }
     } else if (!hasSameMediaBlob) {
         metaContainer_->InsertLru(key, MEDIA_NONE);
     }
@@ -1553,6 +1669,16 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
                 if (ret == MMC_OK) {
                     MMC_LOG_INFO("Alloc succeed after force evict, key=" << key);
                 }
+            }
+        }
+        if (ret != MMC_OK && media != MEDIA_NONE && media != MEDIA_SSD &&
+            globalAllocator_->GetFreeSpace(media) < MmcBlobAllocator::AllocSizeAlignUp(allocOpt.blobSize_)) {
+            MMC_LOG_WARN("Alloc capacity exhausted, media=" << media << ", wantSize=" << allocOpt.blobSize_
+                                                              << ", freeSize=" << globalAllocator_->GetFreeSpace(media)
+                                                              << ", trigger synchronous capacity eviction");
+            ret = AllocWithCapacityEvict(allocOpt, media, ret, blobs);
+            if (ret == MMC_OK) {
+                MMC_LOG_INFO("Alloc succeed after capacity eviction, key=" << key);
             }
         }
         if (ret != MMC_OK) {

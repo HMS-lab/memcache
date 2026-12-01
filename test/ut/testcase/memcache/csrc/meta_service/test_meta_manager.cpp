@@ -303,6 +303,50 @@ TEST_F(TestMmcMetaManager, DisabledPrefixEvictionSkipsIndexMaintenance)
     manager->Stop();
 }
 
+TEST_F(TestMmcMetaManager, CapacityExhaustionSynchronouslyReleasesPrefixLeafForAllocation)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t blobSize = 1024U * 1024U;
+    constexpr size_t initialKeyCount = 4U;
+    constexpr uint64_t capacity = blobSize * initialKeyCount;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation location{rank, MEDIA_HBM};
+    const AllocOptions options(blobSize, replicaCount, MEDIA_HBM, {rank}, ALLOC_RANDOM);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    for (size_t index = 0; index < initialKeyCount; ++index) {
+        const std::string key = "capacity_prefix_" + std::to_string(index);
+        const uint64_t operateId = GenerateOperateId(rank);
+        MmcMemMetaDesc meta;
+        ASSERT_EQ(manager->Alloc(key, options, operateId, defaultTtlMs, meta), MMC_OK);
+        ASSERT_EQ(manager->RegisterPrefixPending(key, ""), MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, location, MMC_WRITE_OK, operateId), MMC_OK);
+    }
+
+    const uint64_t replacementOperateId = GenerateOperateId(rank);
+    MmcMemMetaDesc replacementMeta;
+    ASSERT_EQ(manager->Alloc("capacity_prefix_replacement", options, replacementOperateId, defaultTtlMs,
+                             replacementMeta),
+              MMC_OK);
+    size_t keyCount = 0;
+    ASSERT_EQ(manager->GetKeyCount(keyCount), MMC_OK);
+    EXPECT_EQ(keyCount, initialKeyCount);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, initialKeyCount - 1U);
+
+    manager->Stop();
+}
+
 TEST_F(TestMmcMetaManager, BatchQuerySsdEvictionWakesPendingAndPreservesOtherKeys)
 {
     constexpr uint64_t defaultTtlMs = 2000U;

@@ -348,6 +348,7 @@ struct ThreadStats {
         uint64_t partialPageCount{0};
         uint64_t lookupFailureCount{0};
         uint64_t writeFailureCount{0};
+        int32_t lastWriteFailureResult{MMC_OK};
         std::array<uint64_t, kMaxPrefixDepthMetrics> fullHitsByDepth{};
         std::array<uint64_t, kMaxPrefixDepthMetrics> missesByDepth{};
         std::array<uint64_t, kMaxPrefixDepthMetrics> partialPagesByDepth{};
@@ -666,6 +667,9 @@ void PrintAggReport(const std::vector<ProcessResult> &results, const BenchConfig
             prefix.partialPageCount += result.prefix.partialPageCount;
             prefix.lookupFailureCount += result.prefix.lookupFailureCount;
             prefix.writeFailureCount += result.prefix.writeFailureCount;
+            if (result.prefix.lastWriteFailureResult != MMC_OK) {
+                prefix.lastWriteFailureResult = result.prefix.lastWriteFailureResult;
+            }
             for (size_t depth = 0; depth < kMaxPrefixDepthMetrics; ++depth) {
                 prefix.fullHitsByDepth[depth] += result.prefix.fullHitsByDepth[depth];
                 prefix.missesByDepth[depth] += result.prefix.missesByDepth[depth];
@@ -687,7 +691,8 @@ void PrintAggReport(const std::vector<ProcessResult> &results, const BenchConfig
                   << ", components_written=" << prefix.componentWriteCount
                    << ", partial_pages=" << prefix.partialPageCount
                    << ", lookup_failures=" << prefix.lookupFailureCount
-                   << ", write_failures=" << prefix.writeFailureCount << "\n\n";
+                   << ", write_failures=" << prefix.writeFailureCount
+                   << ", last_write_error=" << prefix.lastWriteFailureResult << "\n\n";
         const size_t reportedDepthCount = std::min<size_t>(cfg.prefixRequestPages, kMaxPrefixDepthMetrics);
         std::cout << "Prefix depth telemetry (full_hits/misses/partial):\n";
         for (size_t depth = 0; depth < reportedDepthCount; ++depth) {
@@ -1168,6 +1173,7 @@ void AddPrefixOutcome(ThreadStats::PrefixStats &stats, const PrefixRequestOutcom
             ++stats.lookupFailureCount;
         } else {
             ++stats.writeFailureCount;
+            stats.lastWriteFailureResult = outcome.ret;
         }
     } else if (outcome.pageMisses == 0) {
         ++stats.fullHitCount;
@@ -1462,6 +1468,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
         merged.prefix.partialPageCount += ts.prefix.partialPageCount;
         merged.prefix.lookupFailureCount += ts.prefix.lookupFailureCount;
         merged.prefix.writeFailureCount += ts.prefix.writeFailureCount;
+        if (ts.prefix.lastWriteFailureResult != MMC_OK) {
+            merged.prefix.lastWriteFailureResult = ts.prefix.lastWriteFailureResult;
+        }
         for (size_t depth = 0; depth < kMaxPrefixDepthMetrics; ++depth) {
             merged.prefix.fullHitsByDepth[depth] += ts.prefix.fullHitsByDepth[depth];
             merged.prefix.missesByDepth[depth] += ts.prefix.missesByDepth[depth];
