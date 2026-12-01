@@ -14,7 +14,7 @@
 // concurrent Put/Get pressure.
 //
 // Put = Alloc + Update (simulating MmcClientDefault::Put, BM data copy stubbed)
-// Get = GetRequest (BM data copy stubbed)
+// Get = metadata lookup + read-finish update for hits (BM data copy stubbed)
 // Both support single and batch variants. Batch size is randomly picked from
 // a configurable [min, max] range per operation.
 //
@@ -222,7 +222,7 @@ inline const char *NumaMemPolicyName(NumaMemPolicy policy)
     }
 }
 
-enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpTypeCount };
+enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpReadFinish, kOpTypeCount };
 
 inline const char *OpTypeName(OpType t)
 {
@@ -233,6 +233,7 @@ inline const char *OpTypeName(OpType t)
             return "Get";
         case kOpAlloc: return "  Alloc";
         case kOpUpdate: return "  Update";
+        case kOpReadFinish: return "  Read finish";
         default:
             return "Unknown";
     }
@@ -578,7 +579,7 @@ void SetProcessName(const std::string &name, char *processTitle, size_t processT
 
 using bench::LatencyHistogram;
 
-constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet};
+constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish};
 using SampleFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
 struct ReadKeyCounts {
@@ -855,7 +856,12 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     constexpr int metricColumnCount = 8;
     constexpr int latencyPrecision = 2;
     auto operationName = [](OpType type) {
-        return type == kOpAlloc ? "put-alloc" : type == kOpUpdate ? "put-update" : "get";
+        switch (type) {
+            case kOpAlloc: return "put-alloc";
+            case kOpUpdate: return "put-update";
+            case kOpReadFinish: return "get-finish";
+            default: return "get";
+        }
     };
     auto printTable = [&](LatencyHistogram (&samples)[kOpTypeCount], const char *title) {
         const auto savedFlags = std::cout.flags();
@@ -1277,8 +1283,8 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
             BatchUpdateRequest update;
             if (ok) {
                 stats.histogram[operation.stage].Record(completion.arrival - operation.start);
-                if (operation.stage == kOpUpdate) {
-                    if (operation.batch) {
+                if (operation.stage == kOpUpdate || operation.stage == kOpReadFinish) {
+                    if (operation.batch || operation.stage == kOpReadFinish) {
                         BatchUpdateResponse response;
                         ok = DecodeResponse(completion.bytes, response) && response.results_.size() == operation.updateCount &&
                             std::all_of(response.results_.begin(), response.results_.end(), [](Result r) { return r == MMC_OK; });
@@ -1306,13 +1312,12 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
                                 stats.readKeys.misses += result == MMC_UNMATCHED_KEY && !hasBlob;
                             }
                             if (result != MMC_OK || !hasBlob) { ok = false; continue; }
-                            if (!operation.put) continue;
                             for (const auto &blob : response.blobs_[i]) {
                                 update.keys_.push_back(operation.keys[i]);
                                 update.ranks_.push_back(blob.rank_);
                                 update.mediaTypes_.push_back(blob.mediaType_);
                                 update.operateIds_.push_back(operation.operateId);
-                                update.actionResults_.push_back(MMC_WRITE_OK);
+                                update.actionResults_.push_back(operation.put ? MMC_WRITE_OK : MMC_READ_FINISH);
                             }
                         }
                     }
@@ -1320,10 +1325,10 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
             } else stats.transportFailures[operation.stage]++;
             (ok ? stats.successCount[operation.stage] : stats.failureCount[operation.stage])++;
             operation.failed = operation.failed || !ok;
-            if (operation.stage == kOpAlloc && !update.keys_.empty()) {
+            if (!update.keys_.empty()) {
                 operation.updateCount = update.keys_.size();
-                operation.stage = kOpUpdate;
-                if (operation.batch) submit(operation, update);
+                operation.stage = operation.put ? kOpUpdate : kOpReadFinish;
+                if (operation.batch || !operation.put) submit(operation, update);
                 else submit(operation, UpdateRequest(MMC_WRITE_OK, update.keys_[0], update.ranks_[0],
                     update.mediaTypes_[0], operation.operateId));
             } else {
@@ -1671,7 +1676,8 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
         TermLog("[client %d] Teardown barrier aborted\n", clientIndex);
         return 1;
     }
-    ThreadStats merged;
+    auto mergedStats = std::make_unique<ThreadStats>();
+    auto &merged = *mergedStats;
     for (auto &ts : threadStats) {
         merged.readKeys.Add(ts.readKeys);
         for (int i = 0; i < kOpTypeCount; ++i) {
@@ -2244,10 +2250,10 @@ int main(int argc, char *argv[])
     }
 
     std::vector<ProcessResult> results;
-    ProcessLatencies latencies;
+    auto latencies = std::make_unique<ProcessLatencies>();
     for (size_t i = 0; i < sampleFiles.size(); ++i) {
         if (sharedResults->clients[i].valid) {
-            if (!latencies.MergeSamples(sampleFiles[i].get())) {
+            if (!latencies->MergeSamples(sampleFiles[i].get())) {
                 std::cerr << "Failed to read latency samples from client " << i << std::endl;
                 clientsFailed = true;
                 results.clear();
@@ -2259,7 +2265,7 @@ int main(int argc, char *argv[])
     }
 
     if (!results.empty()) {
-        PrintAggReport(results, latencies, cfg);
+        PrintAggReport(results, *latencies, cfg);
     } else {
         std::cerr << "No valid results collected!" << std::endl;
     }
