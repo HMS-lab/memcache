@@ -211,7 +211,16 @@ stores them as `bench_name`, `iteration_name`, `git_commit`, and `git_commit_tit
 fields display as `N/A` and are stored as `null`.
 
 The runner executes `bench.rerun` rounds. Each round visits the workloads in `iterations` order and runs
-each workload against all builds in `bench` order before moving to the next workload.
+each workload against all builds in `bench` order before moving to the next workload. Stdout marks each
+round's beginning and end and shows the build, workload, and round number before each benchmark.
+
+Set the optional top-level `stdout_file` to a path such as `bench-run.log` to save a live copy of the
+runner's stdout, including benchmark results, in one file for the entire invocation. Relative paths
+use the runner's working directory, and the parent directory must exist. The runner inserts its UTC
+start time before the extension, producing a name like `bench-run-2026-12-01_14-30-05.123456Z.log`.
+If the name already exists, the runner adds a numeric suffix. Omit `stdout_file` or set it to `null`
+for terminal output only.
+
 Set `iterations.<name>.workload` to a mapping with `mode`, `keyspace`, and `warmup`. Add
 `put_percent` for `legacy` and `randrw`. Random modes require a `distribution` mapping with
 `type: uniform` or `type: zipf`. Zipf also takes `theta`, `hot_shift_ms`, and optional

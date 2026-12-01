@@ -1081,35 +1081,77 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
     return exit_code
 
 
+class StdoutTee:
+    """Mirror the runner's text output to a log file."""
+
+    def __init__(self, stdout, log):
+        self.stdout = stdout
+        self.log = log
+
+    def write(self, text):
+        self.stdout.write(text)
+        return self.log.write(text)
+
+    def flush(self):
+        self.stdout.flush()
+        self.log.flush()
+
+
+def open_stdout_log(path, started_at):
+    validate_string(path, "stdout_file")
+    stem, extension = os.path.splitext(path)
+    timestamp = started_at.strftime("%Y-%m-%d_%H-%M-%S.%fZ")
+    suffix = ""
+    attempt = 1
+    while True:
+        try:
+            return open(f"{stem}-{timestamp}{suffix}{extension}", "x", encoding="utf-8", buffering=1)
+        except FileExistsError:
+            attempt += 1
+            suffix = f"-{attempt}"
+
+
 def main():
+    started_at = datetime.now(timezone.utc)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", required=True, help="YAML configuration path")
     config_path = parser.parse_args().config
-    try:
-        with open(config_path, encoding="utf-8") as stream:
-            cfg = load_config(stream)
-        targets, rerun = parse_targets(cfg["bench"])
-        iterations = parse_iterations(cfg["iterations"])
-    except (OSError, ValueError, yaml.YAMLError) as error:
-        sys.exit(f"{config_path}: {error}")
+    with contextlib.ExitStack() as stack:
+        try:
+            with open(config_path, encoding="utf-8") as stream:
+                cfg = load_config(stream)
+            targets, rerun = parse_targets(cfg["bench"])
+            iterations = parse_iterations(cfg["iterations"])
+            stdout_file = cfg.get("stdout_file")
+            if stdout_file is not None:
+                log = stack.enter_context(open_stdout_log(stdout_file, started_at))
+                stack.enter_context(contextlib.redirect_stdout(StdoutTee(sys.stdout, log)))
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            sys.exit(f"{config_path}: {error}")
 
-    profiling = apply_config_options(SimpleNamespace(), cfg)
-    mongo = cfg.get("mongo", {})
-    client = connect_mongo(mongo["url"]) if tool_enabled(cfg, "mongo") else None
+        if stdout_file is not None:
+            print(f"Saving stdout to {log.name}", flush=True)
+        profiling = apply_config_options(SimpleNamespace(), cfg)
+        if tool_enabled(cfg, "mongo"):
+            client = connect_mongo(cfg["mongo"]["url"])
+            stack.callback(client.close)
+        else:
+            client = None
 
-    final_exit_code = 0
-    try:
+        final_exit_code = 0
         for run_number in range(1, rerun + 1):
+            progress = f"{run_number}/{rerun}"
+            print(f"\n=================== Begin rerun {progress} ===================", flush=True)
             for iteration_name, values in iterations.items():
                 args = SimpleNamespace(**values, **vars(profiling))
                 for target_name, target in targets.items():
+                    label = f"memcache: {target_name} | workload: {iteration_name} | {progress}"
+                    print(f"\n=========== {label} ===========", flush=True)
                     exit_code = run_workload(
                         {**cfg, "bench": target}, args, client, target_name, iteration_name, run_number, rerun,
                     )
                     final_exit_code = final_exit_code or exit_code
-    finally:
-        if client is not None:
-            client.close()
+            print(f"\n=================== End rerun {progress} ===================", flush=True)
     sys.exit(final_exit_code)
 
 
