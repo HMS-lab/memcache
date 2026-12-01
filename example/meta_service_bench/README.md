@@ -172,12 +172,14 @@ different times. Full warmup gives a hit-heavy read run. Partial warmup can prod
 timed writes fill keys that future Gets can read. The random-mode report counts hits and misses per key
 from server responses, with a separate error count for all other attempted read keys, including failed RPCs.
 
-A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail. Get performs a metadata RPC only. No data copy is timed or performed.
+A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail.
+
+After Get or BatchGet, the client sends a BatchUpdate with `MMC_READ_FINISH` for every blob returned by a successful lookup, including hits in a partial batch. The update uses the original operation ID and the returned blob's rank and media type. The Get holds its logical slot until the update completes or fails. A reply with no hits needs no update. The benchmark performs no data copy.
 
 During the workload, a queue-depth table refreshes in place every second using ANSI cursor controls,
 with one fixed row per client process and one
 column per generator worker. Values are instantaneous pending RPC counts (up to `--queue-depth`),
-not averages or transport send-queue occupancy. A Put retains its logical slot across Alloc and Update;
+not averages or transport send-queue occupancy. A Put or a Get hit retains its logical slot across both RPCs;
 the transition may briefly sample as one fewer pending RPC. The table also prints at workload start and end.
 Publishing counters and printing snapshots add a small amount of monitoring overhead.
 
@@ -191,10 +193,10 @@ Each RPC captures steady-clock timestamps:
 
 **Submission duration** is T1−T0. **Client-observed RPC round-trip latency** is T2−T0. These overlap: do not add them, or subtract submission duration to claim server-only timing. A response may arrive before submission returns.
 
-RPC timing includes submission internals, transport queues and scheduling, network time, and server queues and processing. It excludes benchmark request construction, response copying/deserialization, completion-queue handling, and work between Alloc and Update. Client overhead still affects achieved throughput.
+RPC timing includes submission internals, transport queues and scheduling, network time, and server queues and processing. It excludes benchmark request construction, response copying/deserialization, completion-queue handling, and work between dependent RPCs. Client overhead still affects achieved throughput.
 
 The report prints one RPC round-trip latency table and one submission duration table for all client processes.
-Each table has rows for `put-alloc`, `put-update`, and `get`, with columns for Samples, Avg (us), P50 (us),
+Each table has rows for `put-alloc`, `put-update`, `get`, and `get-finish`, with columns for Samples, Avg (us), P50 (us),
 P95 (us), P99 (us), P999 (us), Min (us), and Max (us). Latencies use microseconds and display two decimal places.
 Each row pools observations from single and batch RPCs across all client threads and processes. Logical Put counts
 and per-RPC outcomes appear below the tables. Each percentile is the exact observation at the one-based rank
@@ -263,4 +265,4 @@ With fewer than 1,000 samples it is the maximum.
 
 Success requires valid response structure and successful application statuses, including all requested entries for batches. Send failures and 30-second RPC timeouts count as failures but contribute no round-trip samples. Submission calls that returned contribute submission samples. Late and duplicate completions are discarded. A broken workload connection aborts the run; requests are not automatically retried.
 
-Logical totals and achieved logical operations/sec count Put and Get only; Alloc and Update detail rows do not increase those totals. Failed logical operations are included in the achieved operation rate. Initialization and warmup are outside each process's measured interval. Throughput uses the longest client process duration, as in the original benchmark.
+Logical totals and achieved logical operations/sec count each Put and Get once. Failed operations are included in the achieved operation rate. The measured duration includes waiting for the read-finish updates, whose failures and timeouts appear in the `get-finish` RPC outcome row. Initialization and warmup are outside each process's measured interval. Throughput uses the longest client process duration, as in the original benchmark.
