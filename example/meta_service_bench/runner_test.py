@@ -363,6 +363,8 @@ Benchmark finished.
 Benchmark report: maximum logical concurrency=2
 Client-observed RPC round-trip latency (us = microseconds)
 put-alloc 2 5.50 5.00 6.00 6.00 6.00 5.00 6.00
+get-finish 1 4.00 4.00 4.00 4.00 4.00 4.00 4.00
+get-finish: success=1 fail=1 transport failures=0 timeouts=1
 Benchmark finished.
 """
                 client = mock.MagicMock()
@@ -393,6 +395,8 @@ Benchmark finished.
                 self.assertEqual(doc["meta_net_async_workers"], 16)
                 self.assertEqual(doc["meta_net_tcp_workers"], 4)
                 self.assertEqual(doc["rpc_put_alloc_p99_us"], 6.0)
+                self.assertEqual(doc["rpc_get_finish_samples"], 1)
+                self.assertEqual(doc["get_finish_timeouts"], 1)
                 self.assertEqual(doc["output"], output)
 
     # A run that stops after configuration still yields the available settings and a failed completion marker.

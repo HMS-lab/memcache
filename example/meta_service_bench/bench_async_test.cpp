@@ -108,7 +108,7 @@ void RunRandomKeySamplerTest()
     Check(bench::RotateKey(0, keyCount, intervalMs * skippedPhases, intervalMs, step) == step);
 }
 
-// A cold random batch misses, then allocation and update populate it for the next read.
+// Cold reads send no acknowledgements, and full or partial hits acknowledge exactly the returned leases.
 void RunRandomWorkloadTest()
 {
     BenchConfig config;
@@ -119,7 +119,11 @@ void RunRandomWorkloadTest()
     config.warmupKeyCount = 0;
     bench::AsyncTransport transport;
     bool readable = false;
+    bool partialHit = false;
     std::set<std::string> allocated;
+    std::vector<std::string> leasedKeys;
+    uint64_t readOperateId = 0;
+    constexpr uint32_t blobRank = 2;
     bench::AsyncTransportTest::SetSend(transport, [&](uint32_t sequence, int16_t opcode, const std::string &bytes) {
         NetMsgPacker reply;
         if (opcode == ML_BATCH_ALLOC_REQ) {
@@ -137,14 +141,21 @@ void RunRandomWorkloadTest()
         } else if (opcode == ML_BATCH_UPDATE_REQ) {
             BatchUpdateRequest request;
             Check(DecodeResponse(bytes, request));
-            const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
-            Check(request.keys_.size() == keyCount && keys == allocated);
-            Check(request.actionResults_.size() == keyCount &&
-                std::all_of(request.actionResults_.begin(), request.actionResults_.end(),
-                    [](auto result) { return result == MMC_WRITE_OK; }));
-            readable = true;
+            if (readable) {
+                Check(!leasedKeys.empty() && request.keys_ == leasedKeys);
+                Check(request.ranks_ == std::vector<uint32_t>(leasedKeys.size(), blobRank));
+                Check(request.mediaTypes_ == decltype(request.mediaTypes_)(leasedKeys.size(), MEDIA_HBM));
+                Check(request.operateIds_ == std::vector<uint64_t>(leasedKeys.size(), readOperateId));
+                Check(request.actionResults_ == std::vector<BlobActionResult>(leasedKeys.size(), MMC_READ_FINISH));
+                leasedKeys.clear();
+            } else {
+                const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
+                Check(request.keys_.size() == keyCount && keys == allocated);
+                Check(request.actionResults_ == std::vector<BlobActionResult>(keyCount, MMC_WRITE_OK));
+                readable = true;
+            }
             BatchUpdateResponse response;
-            response.results_.assign(keyCount, MMC_OK);
+            response.results_.assign(request.keys_.size(), MMC_OK);
             response.Serialize(reply);
         } else {
             Check(opcode == ML_BATCH_GET_REQ);
@@ -154,10 +165,18 @@ void RunRandomWorkloadTest()
             const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
             Check(keys.size() == keyCount && (!readable || keys == allocated));
             BatchAllocResponse response;
-            response.results_.assign(keyCount, readable ? MMC_OK : MMC_UNMATCHED_KEY);
+            response.results_.assign(keyCount, MMC_UNMATCHED_KEY);
             response.blobs_.resize(keyCount);
             if (readable) {
-                response.blobs_.assign(keyCount, std::vector<MmcMemBlobDesc>(1));
+                readOperateId = request.operateId_;
+                const size_t hitCount = partialHit ? keyCount - 1 : keyCount;
+                for (size_t i = 0; i < hitCount; ++i) {
+                    response.results_[i] = MMC_OK;
+                    response.blobs_[i].emplace_back();
+                    response.blobs_[i].back().rank_ = blobRank;
+                    response.blobs_[i].back().mediaType_ = MEDIA_HBM;
+                    leasedKeys.push_back(request.keys_[i]);
+                }
             }
             response.Serialize(reply);
         }
@@ -173,10 +192,16 @@ void RunRandomWorkloadTest()
     };
     const auto cold = run(kRandomRead);
     Check(cold->readKeys.requested == keyCount && cold->readKeys.misses == keyCount && cold->readKeys.hits == 0);
+    Check(cold->submission[kOpReadFinish].count == 0);
     const auto written = run(kRandomWrite);
     Check(written->successCount[kOpPut] == 1 && written->readKeys.requested == 0);
     const auto warm = run(kRandomRead);
     Check(warm->readKeys.hits == keyCount && warm->readKeys.misses == 0);
+    Check(warm->successCount[kOpReadFinish] == 1 && leasedKeys.empty());
+    partialHit = true;
+    const auto partial = run(kRandomRead);
+    Check(partial->readKeys.hits == keyCount - 1 && partial->readKeys.misses == 1);
+    Check(partial->failureCount[kOpGet] == 1 && partial->successCount[kOpReadFinish] == 1 && leasedKeys.empty());
 }
 
 // Exercise asynchronous completion and failure scenarios; counters and latency samples must match each outcome.
@@ -238,6 +263,7 @@ int main()
     for (bool wait : {false, true}) {
         bench::AsyncTransport unorderedTransport;
         std::vector<uint32_t> held;
+        std::unordered_map<uint64_t, std::string> leaseKeys;
         BenchConfig reads;
         reads.opsPerThread = testOperations;
         reads.queueDepth = testDepth;
@@ -246,8 +272,26 @@ int main()
         reads.waitCompletions = wait;
         auto readStats = std::make_unique<ThreadStats>();
         bench::AsyncTransportTest::SetSend(unorderedTransport,
-            [&](uint32_t sequence, int16_t opcode, const std::string &) {
+            [&](uint32_t sequence, int16_t opcode, const std::string &bytes) {
+                if (opcode == ML_BATCH_UPDATE_REQ) {
+                    BatchUpdateRequest request;
+                    Check(DecodeResponse(bytes, request) && request.operateIds_.size() == 1);
+                    auto lease = leaseKeys.find(request.operateIds_[0]);
+                    Check(lease != leaseKeys.end());
+                    Check(request.keys_ == std::vector<std::string>{lease->second});
+                    Check(request.actionResults_ == std::vector<BlobActionResult>{MMC_READ_FINISH});
+                    leaseKeys.erase(lease);
+                    BatchUpdateResponse response;
+                    response.results_ = {MMC_OK};
+                    NetMsgPacker packer;
+                    response.Serialize(packer);
+                    bench::AsyncTransportTest::Reply(unorderedTransport, sequence, packer.String());
+                    return MMC_OK;
+                }
                 Check(opcode == ML_GET_REQ);
+                GetRequest request;
+                Check(DecodeResponse(bytes, request));
+                Check(leaseKeys.emplace(request.operateId_, request.key_).second);
                 held.push_back(sequence);
                 Check(held.size() <= testDepth);
                 if (held.size() == testDepth) {
@@ -265,6 +309,7 @@ int main()
         Worker(unorderedTransport, reads, *readStats, 0, 0);
         Check(readStats->successCount[kOpGet] == testOperations);
         Check(readStats->histogram[kOpGet].count == testOperations);
+        Check(readStats->successCount[kOpReadFinish] == testOperations && leaseKeys.empty());
     }
     // No response: release slots as timeouts, without manufacturing RTT samples.
     bench::AsyncTransport silent;
@@ -322,7 +367,11 @@ int main()
     // Response arrival and submission return can overlap: never subtract the intervals.
     bench::AsyncTransport delayedReturn;
     constexpr int submissionDelayMs = 2;
-    bench::AsyncTransportTest::SetSend(delayedReturn, [&](uint32_t sequence, int16_t, const std::string &) {
+    bench::AsyncTransportTest::SetSend(delayedReturn, [&](uint32_t sequence, int16_t opcode, const std::string &) {
+        if (opcode == ML_BATCH_UPDATE_REQ) {
+            return MMC_ERROR;
+        }
+        Check(opcode == ML_GET_REQ);
         AllocResponse response;
         response.blobs_.resize(1);
         NetMsgPacker packer;
@@ -339,6 +388,7 @@ int main()
     Worker(delayedReturn, reads, *timingStats, 0, 0);
     Check(timingStats->submission[kOpGet].totalUs > timingStats->histogram[kOpGet].totalUs);
     Check(timingStats->histogram[kOpGet].count == testOperations);
+    Check(timingStats->failureCount[kOpReadFinish] == testOperations);
     AllocResponse malformed;
     Check(!DecodeResponse(std::string(), malformed));
     std::cout << "Async benchmark tests passed\n";

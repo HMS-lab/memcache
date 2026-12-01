@@ -452,8 +452,8 @@ def number(text):
 
 
 LATENCY_COLUMNS = ("samples", "avg_us", "p50_us", "p95_us", "p99_us", "p999_us", "min_us", "max_us")
-LATENCY_ROW_RE = re.compile(r"^(put-alloc|put-update|get)((?:\s+[\d.]+){8})$")
-OUTCOME_RE = re.compile(r"^(put-alloc|put-update|get): success=(\d+) fail=(\d+) "
+LATENCY_ROW_RE = re.compile(r"^(put-alloc|put-update|get|get-finish)((?:\s+[\d.]+){8})$")
+OUTCOME_RE = re.compile(r"^(put-alloc|put-update|get|get-finish): success=(\d+) fail=(\d+) "
                         r"transport failures=(\d+) timeouts=(\d+)$")
 LEGACY_NET_WORKER_ROW_RE = re.compile(
     r"^(net_pool|AccWrk)[ \t]+([a-z_]+)[ \t]+(\d+)[ \t]+(\d+\.\d+|N/A)[ \t]+(\d+\.\d+|N/A)$",
