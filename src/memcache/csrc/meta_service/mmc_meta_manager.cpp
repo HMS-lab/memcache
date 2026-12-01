@@ -1671,8 +1671,10 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
                 }
             }
         }
+        // GetFreeSpace() is an approximate per-media counter. A just-released/reallocated blob can leave it equal to
+        // the request while the rank allocator is already full; Alloc() above is authoritative in that case.
         if (ret != MMC_OK && media != MEDIA_NONE && media != MEDIA_SSD &&
-            globalAllocator_->GetFreeSpace(media) < MmcBlobAllocator::AllocSizeAlignUp(allocOpt.blobSize_)) {
+            globalAllocator_->GetFreeSpace(media) <= MmcBlobAllocator::AllocSizeAlignUp(allocOpt.blobSize_)) {
             MMC_LOG_WARN("Alloc capacity exhausted, media=" << media << ", wantSize=" << allocOpt.blobSize_
                                                               << ", freeSize=" << globalAllocator_->GetFreeSpace(media)
                                                               << ", trigger synchronous capacity eviction");
