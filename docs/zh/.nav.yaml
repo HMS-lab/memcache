@@ -12,6 +12,7 @@ nav:
                   - A2 单机: getting_started/tutorials/models/DSV4-Flash+A2单机.md
                   - A2 PD分离: getting_started/tutorials/models/DSV4-Flash+A2-PD分离.md
                   - A3 PD分离（备选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md
+                  - A5 单机PD分离: getting_started/tutorials/models/DSV4-Flash+A5单机PD分离.md
               - 分离部署:
                   - A3 PD分离（优选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（优选方案）.md
           - GLM-4.7:
