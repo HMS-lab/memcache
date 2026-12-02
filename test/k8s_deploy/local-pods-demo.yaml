@@ -6,6 +6,8 @@
 #    4.1 需要将大页资源挂载到pod中：本yaml中的 'hugepages' 挂载项，使用大小为2MB的大页
 #    4.2 需要指定容器需要的大页资源：在resources.requests和resources.limits配置项中指定 hugepages-2Mi: 500Mi
 #    修改本文档命令中xxxxxxxx为自己的目录或者正确的ip
+#    前置条件：宿主机 /home/meta/config/mmc-local.conf 需按部署文档 2.1 节从安装包 mmc.conf 复制生成（安装包只提供 mmc.conf）。
+#    前置条件：宿主机 /home/meta/config/mmc-local.conf 需按部署文档 2.1 节从安装包 mmc.conf 复制生成（安装包只提供 mmc.conf）。
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

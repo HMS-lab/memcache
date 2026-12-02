@@ -38,8 +38,8 @@ source /usr/local/memcache_hybrid/set_env.sh
 ## 启动元数据服务
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf;
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf;
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf;
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf;
 mmc_meta_service &
 ```
 

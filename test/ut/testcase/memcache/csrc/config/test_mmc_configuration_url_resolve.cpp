@@ -99,6 +99,48 @@ std::string WriteTempConfigFile()
 
     return filePath;
 }
+
+constexpr const char *META_STORE_URL = "tcp://127.0.0.1:6100";
+constexpr const char *LOCAL_STORE_URL = "tcp://127.0.0.1:6200";
+constexpr const char *SETUP_STORE_URL = "tcp://localhost:7200";
+constexpr uint16_t META_STORE_PORT = 6100;
+constexpr uint16_t LOCAL_STORE_PORT = 6200;
+constexpr uint16_t SETUP_STORE_PORT = 7200;
+
+std::string CreateTempConfigPath()
+{
+    char fileNameTemplate[] = "/tmp/mmc_config_test_normalize_XXXXXX";
+    int fd = mkstemp(fileNameTemplate);
+    if (fd == -1) {
+        return {};
+    }
+    close(fd);
+
+    const std::string filePath = std::string(fileNameTemplate) + ".conf";
+    std::remove(fileNameTemplate);
+    return filePath;
+}
+
+bool WriteConfigFile(const std::string &filePath, const std::string &content)
+{
+    std::ofstream ofs(filePath, std::ios::trunc);
+    if (!ofs.is_open()) {
+        return false;
+    }
+    ofs << content;
+    ofs.close();
+    return true;
+}
+
+// 生成一份最小可加载配置：storeUrlLines 用于拼接 meta/local 两个 config_store_url 键
+std::string BuildMinimalConfig(const std::string &storeUrlLines)
+{
+    std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n";
+    content += storeUrlLines;
+    content += "ock.mmc.local_service.protocol=host_rdma\n";
+    content += "ock.mmc.local_service.dram.size=1GB\n";
+    return content;
+}
 } // namespace
 
 class TestMmcConfigurationUrlResolve : public testing::Test {
@@ -193,6 +235,86 @@ TEST_F(TestMmcConfigurationUrlResolve, Setup_LoadFromFile_ResolvesConfiguredUrls
     ExpectResolvedUrl(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL), "tcp://", 7000U);
 
     std::remove(filePath.c_str());
+}
+
+// 场景：配置文件只写 ock.mmc.meta_service.config_store_url，不写 local_service 的 config_store_url。
+// 预期：LocalService 使用的地址继承 meta 键的值，bmIpPortDomain 保留 meta 键原值。
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_OnlyMetaStoreUrl_LocalInheritsMetaValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    const std::string storeUrlLines = std::string("ock.mmc.meta_service.config_store_url=") + META_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(META_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", META_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// 场景：配置文件同时写 meta 键和 local 键，且两者取值不一致。
+// 预期：以 meta 键为准，LocalService 地址与 bmIpPortDomain 都取 meta 键的值。
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_BothStoreUrlKeysDiffer_UsesMetaValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    std::string storeUrlLines = std::string("ock.mmc.meta_service.config_store_url=") + META_STORE_URL + "\n";
+    storeUrlLines += std::string("ock.mmc.local_service.config_store_url=") + LOCAL_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(META_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", META_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// 场景：配置文件只写 local_service.config_store_url（旧模板存量配置），不写 meta 键。
+// 预期：保留 local 键原值，不被 meta 键的默认值覆盖。
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_OnlyLocalStoreUrl_KeepsConfiguredValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    const std::string storeUrlLines = std::string("ock.mmc.local_service.config_store_url=") + LOCAL_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(LOCAL_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", LOCAL_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// 场景：C/Python Setup 路径只设置 local_config.config_store_url，meta 键保持默认值。
+// 预期：沿用 local_config 提供的地址，不被 meta 键默认值覆盖。
+TEST_F(TestMmcConfigurationUrlResolve, Setup_OnlyLocalConfigStoreUrl_KeepsConfiguredValue)
+{
+    ClientConfig clientConfig;
+    auto config = CreateLocalConfigForUrlResolveTest();
+    SafeCopy(SETUP_STORE_URL, config.config_store_url, sizeof(config.config_store_url));
+
+    ASSERT_TRUE(clientConfig.Setup(&config));
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(SETUP_STORE_URL));
+    ExpectResolvedUrl(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT), "tcp://",
+                      SETUP_STORE_PORT);
 }
 
 TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_ReloadsLogLevel)

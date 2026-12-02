@@ -224,6 +224,8 @@ int MmcMetaServiceProcess::LoadConfig()
     // Record the fixed baseline (initialized config values + built-in defaults)
     // for non-hot-reloadable change reporting.
     SetNonHotReloadableBaseline(configManager.GetAllItems());
+    // 共用一份配置文件时，热加载流程需要跳过属于对端组件的配置项，避免误报“不能热加载”
+    SetIgnoredConfPrefixes(configManager.GetIgnoredConfPrefixes());
     return 0;
 }
 

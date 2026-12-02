@@ -48,6 +48,21 @@ namespace {
 // so the report behavior does not depend on call history.
 std::map<std::string, std::string> gBaselineItems;
 
+// Config prefixes owned by the peer component when both components share one config file.
+// Items matching these prefixes are not owned by this process, so the hot-reload report
+// must skip them instead of reporting them as non-hot-reloadable.
+std::vector<std::string> gIgnoredConfPrefixes;
+
+bool IsIgnoredConfKey(const std::string &key)
+{
+    for (const auto &prefix : gIgnoredConfPrefixes) {
+        if (key.compare(0, prefix.size(), prefix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct DynamicConfigKeyEntry {
     const char *key;
 };
@@ -100,6 +115,16 @@ void SetNonHotReloadableBaseline(const std::map<std::string, std::string> &initi
     }
 }
 
+void SetIgnoredConfPrefixes(const std::vector<std::string> &prefixes)
+{
+    gIgnoredConfPrefixes.clear();
+    for (const auto &prefix : prefixes) {
+        if (!prefix.empty()) {
+            gIgnoredConfPrefixes.push_back(prefix);
+        }
+    }
+}
+
 void ReportNonHotReloadableKeys(KVParser &kvParser)
 {
     std::set<std::string> currentKeys;
@@ -108,6 +133,10 @@ void ReportNonHotReloadableKeys(KVParser &kvParser)
         std::string key;
         std::string value;
         kvParser.GetI(i, key, value);
+        // 共用配置文件时，属于对端组件的配置项本进程不解析也不应用，不参与热加载变更检查
+        if (IsIgnoredConfKey(key)) {
+            continue;
+        }
         currentKeys.insert(key);
         if (IsDynamicConfigKey(key)) {
             continue;
@@ -120,6 +149,10 @@ void ReportNonHotReloadableKeys(KVParser &kvParser)
     }
     // A non-whitelisted key removed from the file is a modification: report it.
     for (const auto &item : gBaselineItems) {
+        // 对端组件的配置项既不参与本进程比较，也不能因“未出现在当前键集合中”被判为删除
+        if (IsIgnoredConfKey(item.first)) {
+            continue;
+        }
         if (currentKeys.count(item.first) != 0) {
             continue;
         }

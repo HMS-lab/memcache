@@ -11,6 +11,14 @@
 */
 #include "gtest/gtest.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
 #define private public
 #include "mmc_smem_bm_helper.h"
 #include "mmc_configuration.h"
@@ -941,6 +949,431 @@ TEST_F(TestMmcConfiguration, RankedOpMetricsIncrementAndAppendBranches)
     std::ostringstream ossEmptyNf;
     metrics.AppendPerRankToStream(ossEmptyNf, "req", "succ", "fail", "");
     EXPECT_FALSE(ossEmptyNf.str().empty());
+}
+
+namespace {
+constexpr uint64_t ONE_GB_BYTES = 1024UL * 1024UL * 1024UL;
+
+std::string WriteSharedConfigFile(const std::string &content)
+{
+    char filePathTemplate[] = "/tmp/mmc_shared_config_test_XXXXXX";
+    int fd = mkstemp(filePathTemplate);
+    if (fd == -1) {
+        return {};
+    }
+    close(fd);
+    const std::string filePath(filePathTemplate);
+    std::ofstream ofs(filePath, std::ios::trunc);
+    if (!ofs.is_open()) {
+        std::remove(filePath.c_str());
+        return {};
+    }
+    ofs << content;
+    ofs.close();
+    return filePath;
+}
+
+// 融合部署共用的配置文件：同时包含 MetaService 与 LocalService 的配置项
+const char *SHARED_CONFIG_CONTENT = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                    "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                    "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                    "ock.mmc.log_level=info\n"
+                                    "ock.mmc.local_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                    "ock.mmc.local_service.protocol=host_rdma\n"
+                                    "ock.mmc.local_service.dram.size=1GB\n";
+} // namespace
+
+// 场景：融合部署下 MetaService 与 LocalService 共用一份配置文件，文件中同时存在两类配置项。
+// 预期：MetaServiceConfig 加载成功，MetaService 配置项生效；LocalService 配置项同样被登记并通过校验。
+TEST_F(TestMmcConfiguration, MetaConfigValidatesLocalServiceItems)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_HTTP_URL), "http://127.0.0.1:8000");
+    EXPECT_TRUE(metaConfig.IsConfigured("ock.mmc.local_service.dram.size"));
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：融合部署共用配置文件被 LocalService 读取。
+// 预期：ClientConfig 加载成功，LocalService 配置项生效；MetaService 配置项同样被登记并通过校验。
+TEST_F(TestMmcConfiguration, ClientConfigValidatesMetaServiceItems)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    EXPECT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(std::string(serviceConfig.dataOpType), "host_rdma");
+    EXPECT_EQ(serviceConfig.localDRAMSize, ONE_GB_BYTES);
+    EXPECT_TRUE(clientConfig.IsConfigured("ock.mmc.meta_service.metrics_url"));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用配置文件中出现不属于任何组件的未知配置项（例如拼写错误）。
+// 预期：两个进程均加载失败，未知配置项不会被静默忽略。
+TEST_F(TestMmcConfiguration, SharedConfigRejectsUnknownKey)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.unknwon.key=1\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用配置文件中出现完全由第三方组件（ubsio）解析的配置项。
+// 预期：MetaService 与 LocalService 的 Configuration 层均加载成功并放行该项，该项不进入已配置项；
+//       该键由 ubsio 自身解析配置时校验，不在 Configuration 层的校验范围内。
+TEST_F(TestMmcConfiguration, SharedConfigAllowsExternalUbsioKeys)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ubsio.mem.size_in_gbb=1\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.IsConfigured("ubsio.mem.size_in_gbb"));
+    ClientConfig clientConfig;
+    EXPECT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.IsConfigured("ubsio.mem.size_in_gbb"));
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用配置文件中对端组件的键名拼写错误（dram.szie），由 MetaService 读取。
+// 预期：统一登记后该键不再是“对端前缀内未知项”，MetaService 与 LocalService 均加载失败。
+TEST_F(TestMmcConfiguration, SharedConfigRejectsPeerKeyTypo)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.local_service.dram.szie=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用配置文件中对端组件的配置项取值类型错误。
+// 预期：LocalService 的布尔项在 MetaService 侧、MetaService 的布尔项在 LocalService 侧，均加载失败。
+TEST_F(TestMmcConfiguration, SharedConfigRejectsPeerKeyWrongType)
+{
+    const std::string badLocal = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=maybe\n";
+    const std::string localPath = WriteSharedConfigFile(badLocal);
+    ASSERT_FALSE(localPath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(localPath));
+    std::remove(localPath.c_str());
+
+    const std::string badMeta = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.meta.ha.enable=maybe\n";
+    const std::string metaPath = WriteSharedConfigFile(badMeta);
+    ASSERT_FALSE(metaPath.empty());
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(metaPath));
+    std::remove(metaPath.c_str());
+}
+
+// 场景：共用配置文件中 MetaService 配置项取值超出合法范围（evict_threshold_high 上限 99，文件中写 999）。
+// 预期：类型合法可加载成功，但 ValidateConf 在该项原本的宿主进程与对端进程都报出范围错误。
+TEST_F(TestMmcConfiguration, SharedConfigValidatesPeerKeyRange)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.evict_threshold_high=999\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用配置文件中出现对端组件专属的合法键（MetaService 的 net_pool_base、LocalService 的 storage.size）。
+// 预期：两个进程都能加载成功并登记这些键（不会因未登记被判为无效键）；MetaService 侧 net_pool_base 能生效。
+TEST_F(TestMmcConfiguration, SharedConfigAcceptsPeerOnlyKeys)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.meta_service.net_pool_base=32\n"
+                                                                     "ock.mmc.local_service.storage.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(metaConfig.IsConfigured("ock.mmc.local_service.storage.size"));
+    mmc_meta_service_config_t metaServiceConfig{};
+    metaConfig.GetMetaServiceConfig(metaServiceConfig);
+    EXPECT_EQ(metaServiceConfig.netPoolBase, 32U);
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(clientConfig.IsConfigured("ock.mmc.meta_service.net_pool_base"));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：仅包含 MetaService 配置项的独立配置文件（旧部署方式），不包含 LocalService 的必填项。
+// 预期：MetaService 正常加载；LocalService 因缺少必填项（protocol/dram.size）加载失败，
+//       说明对端组件的必填要求没有被传递到本进程。
+TEST_F(TestMmcConfiguration, StandaloneMetaOnlyConfigKeepsMustKeysPerComponent)
+{
+    const char *metaOnlyContent = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                  "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                  "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                  "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(metaOnlyContent);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+namespace {
+constexpr uint64_t ONE_TB_BYTES = 1024UL * ONE_GB_BYTES;
+constexpr uint64_t SIX_HUNDRED_GB_BYTES = 600UL * ONE_GB_BYTES;
+
+// 分离部署共用的配置文件：dram.size 写独立 LocalService 的真实容量，推理进程靠环境变量覆盖为 0
+const char *STANDALONE_CONFIG_CONTENT = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                        "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                        "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                        "ock.mmc.log_level=info\n"
+                                        "ock.mmc.local_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                        "ock.mmc.local_service.protocol=device_sdma\n"
+                                        "ock.mmc.local_service.dram.size=600GB\n"
+                                        "ock.mmc.local_service.max.dram.size=1024GB\n";
+} // namespace
+
+// 场景：分离部署共用一份配置文件，文件里 dram.size 为独立 LocalService 的 600GB，
+// 推理进程通过 MMC_LOCAL_SERVICE_DRAM_SIZE=0 覆盖自身配置。
+// 预期：环境变量优先于配置文件，localDRAMSize 被覆盖为 0，localMaxDRAMSize 仍为文件中的 1024GB。
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeEnvOverridesConfigFile)
+{
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "0", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, ONE_TB_BYTES);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// 场景：未设置 MMC_LOCAL_SERVICE_DRAM_SIZE（原三文件/双文件部署方式）。
+// 预期：dram.size 完全取配置文件值 600GB，行为与改动前一致。
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeKeepsConfigFileValueWithoutEnv)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, ONE_TB_BYTES);
+    std::remove(filePath.c_str());
+}
+
+// 场景：MMC_LOCAL_SERVICE_DRAM_SIZE 配置了非法值。
+// 预期：不覆盖 dram.size，保留配置文件中的 600GB，加载与初始化均不中断。
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeIgnoresInvalidEnv)
+{
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "not-a-size", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// 场景：启用 SSD 的分离部署共用一份配置文件，推理进程用 MMC_LOCAL_SERVICE_DRAM_SIZE=0 覆盖内存贡献，
+// 文件中的 storage.enabled 仍为 true（为独立 LocalService 打开）。
+// 预期：推理进程的 SSD 开关被收敛为 false，且本地服务配置校验通过，进程可正常启动。
+TEST_F(TestMmcConfiguration, ClientConfigZeroDramEnvDisablesStorage)
+{
+    const std::string content = std::string(STANDALONE_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "0", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_FALSE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_OK);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// 场景：未设置 MMC_LOCAL_SERVICE_DRAM_SIZE，文件中 dram.size 非 0 且开启 SSD。
+// 预期：storage.enabled 保持配置文件中的 true，本地服务配置校验通过。
+TEST_F(TestMmcConfiguration, ClientConfigNonzeroDramKeepsStorageEnabled)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string content = std::string(STANDALONE_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    EXPECT_TRUE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_OK);
+    std::remove(filePath.c_str());
+}
+
+// 场景：配置文件里直接写 dram.size=0 且开启 SSD，未设置覆盖用的环境变量。
+// 预期：不触发环境变量收敛逻辑，保持非法组合并在校验阶段返回 MMC_INVALID_PARAM（存量语义不变）。
+TEST_F(TestMmcConfiguration, ClientConfigZeroDramInFileKeepsStorageAndFailsValidation)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                "ock.mmc.local_service.protocol=device_sdma\n"
+                                "ock.mmc.local_service.dram.size=0\n"
+                                "ock.mmc.local_service.max.dram.size=1024GB\n"
+                                "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_TRUE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_INVALID_PARAM);
+    std::remove(filePath.c_str());
+}
+
+// 场景：共用一份配置文件时，热加载流程需要拿到“属于对端组件”的忽略前缀。
+// 预期：MetaServiceConfig 暴露 local_service 前缀，ClientConfig 暴露 meta 与 zmq 前缀。
+TEST_F(TestMmcConfiguration, ExposesIgnoredConfPrefixes)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+
+    auto hasPrefix = [](const std::vector<std::string> &prefixes, const std::string &target) {
+        for (const auto &prefix : prefixes) {
+            if (prefix == target) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(hasPrefix(metaConfig.GetIgnoredConfPrefixes(), "ock.mmc.local_service."));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(hasPrefix(clientConfig.GetIgnoredConfPrefixes(), "ock.mmc.zmq."));
+
+    std::remove(filePath.c_str());
+}
+
+// 场景：MetaService 配置文件省略可选键 ock.mmc.meta_service_url。
+// 预期：LoadFromFile 返回 true，读取到默认地址 tcp://127.0.0.1:5000，ValidateConf 通过（仅打印回环告警）。
+TEST_F(TestMmcConfiguration, MetaConfigMissingMetaServiceUrlUsesDefault)
+{
+    const std::string filePath = WriteSharedConfigFile("ock.mmc.log_level=info\n");
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), "tcp://127.0.0.1:5000");
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：LocalService/Client 配置文件省略可选键 ock.mmc.meta_service_url。
+// 预期：LoadFromFile 返回 true（本组件的必填项 protocol、dram.size 已配置），ValidateConf 通过。
+TEST_F(TestMmcConfiguration, ClientConfigMissingMetaServiceUrlUsesDefault)
+{
+    const std::string filePath = WriteSharedConfigFile("ock.mmc.local_service.protocol=host_rdma\n"
+                                                       "ock.mmc.local_service.dram.size=1GB\n");
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), "tcp://127.0.0.1:5000");
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：meta_service_url 已配置但缺少 <scheme>:// 前缀（键存在，值格式非法）。
+// 预期：加载阶段通过（键可选，不做存在性要求），ValidateConf 返回格式错误。
+TEST_F(TestMmcConfiguration, MetaServiceUrlInvalidFormatFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=127.0.0.1:5000\n"
+                                "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：meta_service_url 在文件中写为空值（键存在但值为空）。
+// 预期：加载阶段通过，ValidateConf 返回取值错误，显式配置的地址项不允许留空。
+TEST_F(TestMmcConfiguration, MetaServiceUrlEmptyValueFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=\n"
+                                "ock.mmc.local_service.protocol=host_rdma\n"
+                                "ock.mmc.local_service.dram.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：meta_service_url 的端口小于校验下限（1025）。
+// 预期：加载阶段通过，ValidateConf 返回端口越界错误。
+TEST_F(TestMmcConfiguration, MetaServiceUrlPortOutOfRangeFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:80\n"
+                                "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// 场景：meta_service_url 使用合法地址（含域名形式）时不应被新增校验误伤。
+// 预期：加载与 ValidateConf 均通过。
+TEST_F(TestMmcConfiguration, MetaServiceUrlValidDomainPassesValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=tcp://localhost:5000\n"
+                                "ock.mmc.log_level=info\n"
+                                "ock.mmc.local_service.protocol=host_rdma\n"
+                                "ock.mmc.local_service.dram.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
 }
 
 // SimplePerRankCounter 覆盖递增/递减/查询分支

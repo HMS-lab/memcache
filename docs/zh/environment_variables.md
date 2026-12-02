@@ -6,13 +6,20 @@
 
 以下环境变量在程序运行时读取，用于控制运行时行为：
 
+> 融合部署（MetaService 与 LocalService 同机部署）时，`MMC_META_CONFIG_PATH` 与 `MMC_LOCAL_CONFIG_PATH` 可以指向同一份配置文件，各进程会自动忽略属于对方组件的配置项。
+>
+> 分离部署（独立 LocalService 进程 + 推理进程内置 LocalService）时同样可以共用一份配置文件：推理进程额外设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0`，独立 LocalService 进程不设置该变量以沿用文件中的容量。
+>
+> 启用 SSD 缓存（`ock.mmc.local_service.storage.enabled = true`）时同样可以共用单份文件：推理进程设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 后，程序会自动把该进程的 SSD 开关收敛为关闭，无需为推理进程单独准备配置文件。
+
 | 环境变量名 | 默认值 | 说明 |
 |-----------|-------|------|
-| `MMC_META_CONFIG_PATH` | 无（必填） | MetaService 配置文件路径，指向 `mmc-meta.conf`。未设置时 MetaService 无法启动。 |
-| `MMC_LOCAL_CONFIG_PATH` | 无（必填） | LocalService 配置文件路径，指向 `mmc-local.conf`。LocalService 初始化时读取。 |
+| `MMC_META_CONFIG_PATH` | 无（必填） | MetaService 配置文件路径，指向 `mmc.conf`（推荐，融合/分离部署共用）；使用自行拆分的独立配置文件时指向 `mmc-meta.conf`。未设置时 MetaService 无法启动。 |
+| `MMC_LOCAL_CONFIG_PATH` | 无（必填） | LocalService 配置文件路径，指向 `mmc.conf`（推荐，融合/分离部署共用）；使用自行拆分的独立配置文件时指向 `mmc-local.conf`。LocalService 初始化时读取。 |
 | `MMC_LOCAL_SERVICE_BACKEND_ID` | 无 | kv_event 后端标识（如 Pod IP）。配置项 `ock.mmc.local_service.backend_id` 为空时回退到此值。 |
 | `MMC_LOCAL_SERVICE_NODE_LABEL` | 无 | 本地配置的 node_label 为空时使用。最多 63 字节，超长时 LocalService 启动失败。 |
 | `MMC_LOCAL_SERVICE_ROLE` | `writer` | 节点角色：`writer`（P 侧，参与写分布）/ `memory`（D 侧，只做内存）。配置项 `ock.mmc.local_service.role` 未显式配置时回退到此值；仅 `alloc_strategy = local_first` 时有意义。 |
+| `MMC_LOCAL_SERVICE_DRAM_SIZE` | 无 | 覆盖配置项 `ock.mmc.local_service.dram.size`，**优先于配置文件**。分离部署共用一份配置文件时，推理进程设置为 `0` 表示自身不贡献 DRAM，独立 LocalService 进程不设置以沿用文件值。支持 `0`、`0GB`、`600GB` 等格式；非法值会打印错误日志并回退到配置文件值。 |
 | `MMC_ENABLE_PER_RANK_METRICS` | 未设置=关闭 | 开启 per-rank Prometheus 指标，取值 `1`/`true`/`ON`/`on`。仅 MetaService 进程生效。 |
 | `MMC_DEVICE_ID` | 设备总数-1 | Python 示例使用的设备 ID，由 `run_all_examples.sh` 自动选择空闲设备并设置。 |
 
@@ -20,7 +27,7 @@
 
 | 环境变量名 | 默认值 | 说明 |
 |-----------|-------|------|
-| `UBSIO_CONFIG_PATH` | 无 | UBSIO 配置文件的路径。启用 SSD 缓存时，通常需要将其设置为与 MMC_LOCAL_CONFIG_PATH 相同的值，以确保 UBSIO 模块能读取到包含 ubsio.* 配置项的 mmc-local.conf 文件。 |
+| `UBSIO_CONFIG_PATH` | 无 | UBSIO 配置文件的路径。启用 SSD 缓存时无需手动设置：LocalService 初始化 UBSIO 时会用 `MMC_LOCAL_CONFIG_PATH` 的值覆盖该变量（指向 `mmc.conf` 或独立的 LocalService 配置文件），确保 UBSIO 能读取到其中的 `ubsio.*` 配置项。 |
 
 ## HA / K8s 环境变量
 
@@ -65,17 +72,17 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/memfabric_hybrid/set_env.sh
 source /usr/local/memcache_hybrid/set_env.sh
 
-# 设置配置文件路径
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+# 设置配置文件路径（单份 mmc.conf 覆盖 MetaService、LocalService 与 SSD 全部场景）
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
 ```
 
 ### whl 安装后运行前设置
 
 ```bash
 # whl 安装后配置文件位于 site-packages 下
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 ### K8S HA 部署

@@ -21,7 +21,7 @@ Prerequisites:
   - Ascend NPU environment (torch_npu / acl).
   - MetaService flag support: get_key_info defaults to DRAM|AUTO_COPY and
     Query/PrefetchKeys perform SSD->DRAM rewarm (see mmc_meta_manager.cpp).
-  - An SSD pool configured (e.g. mmc-local.conf) for evict-to-SSD + rewarm.
+  - An SSD pool configured (e.g. mmc.conf) for evict-to-SSD + rewarm.
 """
 
 import multiprocessing

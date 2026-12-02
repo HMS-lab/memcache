@@ -223,20 +223,29 @@ PyPI 发布的 `1.3.1` CPython 3.12 AArch64 wheel 中，`memfabric_hybrid` 的�
 
 **步骤一：获取配置文件路径**
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下。
+启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下，提供单份 `mmc.conf`，一份文件即覆盖 MetaService、LocalService 与 SSD 全部场景。
 
 ```bash
 # 获取python路径
 which python
 /usr/local/python3.12.13/bin/python
 # 则配置文件路径为：
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 **步骤二：修改配置文件**
 
-假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改，然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
+假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService。本教程沿用独立的 MetaService / LocalService 配置文件，先各复制一份单文件模板（未使用的配置项会被对应组件忽略），也可以三个进程直接共用单份 `mmc.conf`：
+
+> 注意：若三个进程共用单份 `mmc.conf`，独立 LocalService 的 `dram.size` 会同时作用于推理进程，推理进程必须设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0`（该环境变量优先于配置文件）表示自身不贡献 DRAM；设置后程序会自动关闭该进程的 SSD 开关，只有独立 LocalService 实际初始化 UBSIO。不设置该变量时请保留独立配置文件。
+
+```bash
+cd /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config
+cp mmc.conf mmc-meta.conf
+cp mmc.conf mmc-local.conf
+```
+
+需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改（模板中已有同名配置项时直接替换原值），然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
 
 修改MetaService 配置文件：
 `vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf`

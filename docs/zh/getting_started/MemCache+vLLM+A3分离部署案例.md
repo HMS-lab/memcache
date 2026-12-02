@@ -41,17 +41,7 @@ echo 3 > /proc/sys/vm/drop_caches
 
 假设在上一步中扫描得知环境上至少有600GB可用内存。
 
-首先修改推理进程使用的mmc-local.conf，将ock.mmc.local_service.dram.size修改为0，然后增加配置项 ock.mmc.local_service.max.dram.size = 1024GB
-
-```ini
-# 修改配置
-ock.mmc.local_service.dram.size = 0GB
-
-# 增加配置
-ock.mmc.local_service.max.dram.size = 1024GB
-```
-
-然后复制一份推理进程的配置文件给memcache独立进程使用，假设命名为"mmc-local-standalone.conf"（可以任意命名），并将 ock.mmc.local_service.dram.size 修改为独立进程内存申请量。
+MetaService、memcache独立进程与推理进程共用同一份mmc.conf，在配置文件中将 ock.mmc.local_service.dram.size 设置为独立进程的内存申请量，然后增加配置项 ock.mmc.local_service.max.dram.size = 1024GB
 
 ```ini
 # 修改配置
@@ -60,6 +50,10 @@ ock.mmc.local_service.dram.size = 600GB
 # 增加配置
 ock.mmc.local_service.max.dram.size = 1024GB
 ```
+
+推理进程不再单独准备配置文件，拉起时通过环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献内存（该环境变量优先于配置文件）；memcache独立进程与MetaService不设置该变量，沿用文件中的容量。
+
+> 注意：启用 SSD 缓存（`ock.mmc.local_service.storage.enabled = true`）时也可以共用单份文件。推理进程设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 后，程序会自动关闭该进程的 SSD 开关，只有贡献 DRAM 的独立 LocalService 实际启用 SSD。
 
 ### 3. 准备脚本
 
@@ -88,17 +82,18 @@ if __name__ == "__main__":
 1. 首先按原有方案拉起metaservice。
 
     ```shell
-    export MMC_META_CONFIG_PATH=[mmc-meta.conf PATH]
+    export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf  # 替换为实际路径
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
 2. 然后拉起memcache独立进程。
 
     ```shell
-    export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
+    # 与MetaService、推理进程共用同一份配置文件，不设置MMC_LOCAL_SERVICE_DRAM_SIZE，沿用文件中的容量
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf  # 替换为实际路径
     python3 memcache_standalone.py
     ```
 
     **等待所有节点都启动成功（看到打印"Successfully initialized memcache. "）后再进行下一步**
 
-3. 最后按原有方法拉起推理进程。
+3. 最后按原有方法拉起推理进程，推理进程同样使用 `mmc.conf`，并额外设置环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献内存。

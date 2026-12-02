@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 #include <cctype>
+#include <cstdint>
 
 #include "mmc_lock.h"
 #include "mmc_ref.h"
@@ -120,6 +121,9 @@ public:
     void AddConverter(const std::string &key, const ConverterPtr &converter);
     void AddPathConf(const std::pair<std::string, std::string> &pair, const ValidatorPtr &validator = nullptr,
                      uint32_t flag = CONF_MUST);
+    // 登记属于对端组件、本进程不使用的配置项前缀。融合部署时 MetaService 与 LocalService 共用一份配置文件，
+    // 该前缀仅用于热加载跳过对端键，避免把它们误报为“不能热加载”。
+    void AddIgnoredConfPrefix(const std::string &prefix);
     std::vector<std::string> ValidateConf();
 
     // 该 key 是否被显式设置过（配置文件或 python setup 都会写进 mAllItems；默认值不会）
@@ -150,8 +154,36 @@ public:
 
     bool IsSensitiveConf(const std::string &key) const;
 
+    // 共用一份配置文件时，配置项已由两个进程统一登记并校验；该前缀列表仅用于热加载流程，
+    // 跳过属于对端组件的键，避免把它们误报为“不能热加载”。
+    const std::vector<std::string> &GetIgnoredConfPrefixes() const
+    {
+        return mIgnoredConfPrefixes;
+    }
+
+protected:
+    // 单份配置文件同时承载 MetaService 与 LocalService 的配置项。两个进程都登记两套配置项，
+    // 这样无论哪一侧写错键名、类型还是取值，都会在加载/校验阶段被发现；owner 只决定本组件的
+    // 必填项，避免独立配置文件方式被对端的必填项误伤。
+    void RegisterCommonConfs();
+    void RegisterMetaServiceConfs(bool owner);
+    void RegisterLocalServiceConfs(bool owner);
+
+    static uint32_t MustFlag(bool owner)
+    {
+        return owner ? CONF_MUST : 0U;
+    }
+
+    // 登记完全由第三方组件（如 ubsio）解析的配置项前缀：加载时放行，但不登记、不校验。
+    void AddExternalConfPrefix(const std::string &prefix);
+
 private:
     bool SetWithStrAutoConvert(const std::string &key, const std::string &value);
+
+    bool IsExternalConf(const std::string &key) const;
+
+    // 多机部署漏配 meta_service_url 时会静默使用默认回环地址，加载成功后打印告警提示显式配置
+    void WarnIfMetaServiceUrlLoopback();
 
     void SetValidator(const std::string &key, const ValidatorPtr &validator, uint32_t flag);
 
@@ -177,6 +209,16 @@ private:
 
     virtual void LoadDefault() {}
 
+    // 加载完成、URL 解析之前的归一化钩子：用于把互为别名的配置键收敛到统一来源。
+    virtual void NormalizeConfs() {}
+
+    // 加载完成后实际生效的配置存储地址，仅用于加载日志排查。
+    // MetaService 以 meta_service.config_store_url 为准；LocalService/Client 以归一化后的 local 键为准。
+    virtual std::string GetEffectiveConfigStoreUrl()
+    {
+        return GetString(ConfConstant::OCK_MMC_META_SERVICE_CONFIG_STORE_URL);
+    }
+
     std::string mConfigPath;
 
     std::map<std::string, int32_t> mIntItems;
@@ -198,6 +240,8 @@ private:
     std::vector<std::string> mPathConfs;
     std::vector<std::string> mExceptPrintConfs;
     std::vector<std::string> mInvalidSetConfs;
+    std::vector<std::string> mIgnoredConfPrefixes;
+    std::vector<std::string> mExternalConfPrefixes;
 
     bool mInitialized = false;
     Lock mLock;
@@ -207,131 +251,16 @@ class MetaServiceConfig final : public Configuration {
 public:
     void LoadDefault() override
     {
-        using namespace ConfConstant;
-        AddStrConf(OCK_MMC_META_SERVICE_URL, VNoCheck::Create(), 0);
-        AddStrConf(OCK_MMC_META_SERVICE_CONFIG_STORE_URL, VNoCheck::Create(), 0);
-        AddStrConf(OCK_MMC_META_SERVICE_HTTP_URL, VUrlPort::Create(OCK_MMC_META_SERVICE_HTTP_URL.first), 0);
-        AddUInt64Conf(OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS,
-                      VUInt64Range::Create(OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS,
-                                           MAX_INTERVAL_SECONDS),
-                      0);
-        AddUInt64Conf(OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS,
-                      VUInt64Range::Create(OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS,
-                                           MAX_INTERVAL_SECONDS),
-                      0);
-        AddBoolConf(OCK_MMC_META_HA_ENABLE, VStrEnum::Create(OCK_MMC_META_HA_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_LOG_LEVEL, VStrEnum::Create(OCK_MMC_LOG_LEVEL.first, LOG_LEVEL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_LOG_PATH, VStrLength::Create(OCK_MMC_LOG_PATH.first, PATH_MAX_LEN), 0);
-        AddIntConf(OCK_MMC_LOG_ROTATION_FILE_SIZE,
-                   VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, MIN_LOG_ROTATION_FILE_SIZE,
-                                     MAX_LOG_ROTATION_FILE_SIZE),
-                   0);
-        AddIntConf(OCK_MMC_LOG_ROTATION_FILE_COUNT,
-                   VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, MIN_LOG_ROTATION_FILE_COUNT,
-                                     MAX_LOG_ROTATION_FILE_COUNT),
-                   0);
-        AddStrConf(OCK_MMC_LOG_OUTPUT_TARGET,
-                   VStrEnum::Create(OCK_MMC_LOG_OUTPUT_TARGET.first, LOG_OUTPUT_TARGET_ENUM_STR), 0);
-        AddIntConf(OKC_MMC_EVICT_THRESHOLD_HIGH,
-                   VIntRange::Create(OKC_MMC_EVICT_THRESHOLD_HIGH.first, MIN_EVICT_THRESHOLD, MAX_EVICT_THRESHOLD), 0);
-        AddIntConf(OKC_MMC_EVICT_THRESHOLD_LOW,
-                   VIntRange::Create(OKC_MMC_EVICT_THRESHOLD_LOW.first, MIN_EVICT_THRESHOLD, MAX_EVICT_THRESHOLD - 1),
-                   0);
-        AddIntConf(OKC_MMC_DEFRAG_EVICT_THRESHOLD,
-                   VIntRange::Create(OKC_MMC_DEFRAG_EVICT_THRESHOLD.first, MIN_DEFRAG_EVICT_THRESHOLD,
-                                     MAX_DEFRAG_EVICT_THRESHOLD),
-                   0);
-        AddBoolConf(OCK_MMC_PREFETCH_ENABLED, VStrEnum::Create(OCK_MMC_PREFETCH_ENABLED.first, BOOL_ENUM_STR), 0);
-        AddBoolConf(OCK_MMC_META_SERVICE_ENABLE_MAX_VALUE_MODE,
-                    VStrEnum::Create(OCK_MMC_META_SERVICE_ENABLE_MAX_VALUE_MODE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_ALLOC_STRATEGY, VStrEnum::Create(OCK_MMC_ALLOC_STRATEGY.first, ALLOC_STRATEGY_ENUM_STR), 0);
-        AddIntConf(
-            OCK_MMC_ASYNC_FLUSH_INTERVAL_MS,
-            VIntRange::Create(OCK_MMC_ASYNC_FLUSH_INTERVAL_MS.first, MIN_FLUSH_INTERVAL_MS, MAX_FLUSH_INTERVAL_MS), 0);
-        AddIntConf(
-            OCK_MMC_ASYNC_FLUSH_BATCH_LIMIT,
-            VIntRange::Create(OCK_MMC_ASYNC_FLUSH_BATCH_LIMIT.first, MIN_FLUSH_BATCH_LIMIT, MAX_FLUSH_BATCH_LIMIT), 0);
-        AddIntConf(OCK_MMC_PENDING_WAIT_TIMEOUT_MS,
-                   VIntRange::Create(OCK_MMC_PENDING_WAIT_TIMEOUT_MS.first, MIN_PENDING_WAIT_TIMEOUT_MS,
-                                     MAX_PENDING_WAIT_TIMEOUT_MS),
-                   0);
-        AddIntConf(OCK_MMC_META_LEASE_TTL_MS,
-                   VIntRange::Create(OCK_MMC_META_LEASE_TTL_MS.first, MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS), 0);
-        AddIntConf(
-            OCK_MMC_META_LRU_SHARD_COUNT,
-            VIntRange::Create(OCK_MMC_META_LRU_SHARD_COUNT.first, MIN_META_LRU_SHARD_COUNT, MAX_META_LRU_SHARD_COUNT),
-            0);
-        AddStrConf(OCK_MMC_META_LRU_TYPE, VStrEnum::Create(OCK_MMC_META_LRU_TYPE.first, META_LRU_TYPE_ENUM_STR), 0);
-        AddIntConf(OCK_MMC_META_NET_POOL_BASE,
-                   VIntRange::Create(OCK_MMC_META_NET_POOL_BASE.first, MIN_META_NET_POOL_BASE, MAX_META_NET_POOL_BASE),
-                   0);
-        AddIntConf(
-            OKC_MMC_EVICT_YIELD_INTERVAL,
-            VIntRange::Create(OKC_MMC_EVICT_YIELD_INTERVAL.first, MIN_EVICT_YIELD_INTERVAL, MAX_EVICT_YIELD_INTERVAL),
-            0);
-        AddIntConf(OKC_MMC_EVICT_YIELD_DURATION_US,
-                   VIntRange::Create(OKC_MMC_EVICT_YIELD_DURATION_US.first, MIN_EVICT_YIELD_DURATION_US,
-                                     MAX_EVICT_YIELD_DURATION_US),
-                   0);
+        // 单份配置文件同时包含 MetaService 与 LocalService 的配置项：两套都登记并校验，
+        // 只有 MetaService 自己的配置项参与必填校验（当前没有必填项）。
+        RegisterCommonConfs();
+        RegisterMetaServiceConfs(true);
+        RegisterLocalServiceConfs(false);
 
-        AddBoolConf(OCK_MMC_DYNAMIC_CONFIG_ENABLE, VStrEnum::Create(OCK_MMC_DYNAMIC_CONFIG_ENABLE.first, BOOL_ENUM_STR),
-                    0);
-        AddIntConf(OCK_MMC_DYNAMIC_CONFIG_INTERVAL,
-                   VIntRange::Create(OCK_MMC_DYNAMIC_CONFIG_INTERVAL.first, MIN_DYNAMIC_CONFIG_INTERVAL,
-                                     MAX_DYNAMIC_CONFIG_INTERVAL),
-                   0);
-
-        AddBoolConf(OCK_MMC_TLS_ENABLE, VStrEnum::Create(OCK_MMC_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_TLS_CA_PATH, VStrLength::Create(OCK_MMC_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_KEY_PASS_PATH, VStrLength::Create(OCK_MMC_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_PACKAGE_PATH, VStrLength::Create(OCK_MMC_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_DECRYPTER_PATH, VStrLength::Create(OCK_MMC_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
-
-        AddBoolConf(OCK_MMC_CS_TLS_ENABLE, VStrEnum::Create(OCK_MMC_CS_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CA_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_CS_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_KEY_PASS_PATH,
-                   VStrLength::Create(OCK_MMC_CS_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_PACKAGE_PATH, VStrLength::Create(OCK_MMC_CS_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
-        AddStrConf(OCK_MMC_CS_TLS_DECRYPTER_PATH,
-                   VStrLength::Create(OCK_MMC_CS_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
-
-        AddBoolConf(OCK_MMC_KV_EVENTS_ENABLE, VStrEnum::Create(OCK_MMC_KV_EVENTS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddIntConf(OCK_MMC_KV_EVENTS_TRANSPORT,
-                   VIntRange::Create(OCK_MMC_KV_EVENTS_TRANSPORT.first, 0, KV_EVENT_TRANSPORT_TYPE_COUNT - 1), 0);
-        AddStrConf(OCK_MMC_KV_EVENTS_ENDPOINT, VUrlPort::Create(OCK_MMC_KV_EVENTS_ENDPOINT.first), 0);
-        AddStrConf(OCK_MMC_KV_EVENTS_MODEL_NAME, VNoCheck::Create(), 0);
-        AddStrConf(OCK_MMC_KV_EVENTS_TENANT_ID, VNoCheck::Create(), 0);
-        AddIntConf(OCK_MMC_KV_EVENTS_BLOCK_SIZE, VNoCheck::Create(), 0);
-        AddIntConf(OCK_MMC_KV_EVENTS_QUEUE_CAPACITY, VNoCheck::Create(), 0);
-        AddBoolConf(OCK_MMC_KV_EVENTS_HASH_AS_INT, VStrEnum::Create(OCK_MMC_KV_EVENTS_HASH_AS_INT.first, BOOL_ENUM_STR),
-                    0);
-        AddBoolConf(OCK_MMC_ZMQ_ENABLE_CURVE, VStrEnum::Create(OCK_MMC_ZMQ_ENABLE_CURVE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_ZMQ_PUBLIC_KEY, VStrLength::Create(OCK_MMC_ZMQ_PUBLIC_KEY.first, CURVE_KEY_Z85_LEN), 0);
-        AddStrConf(OCK_MMC_ZMQ_SECRET_KEY, VStrLength::Create(OCK_MMC_ZMQ_SECRET_KEY.first, CURVE_KEY_Z85_LEN),
-                   CONF_SENSITIVE);
-        AddBoolConf(OCK_MMC_METRICS_TLS_ENABLE, VStrEnum::Create(OCK_MMC_METRICS_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_CA_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CA_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
-        AddStrConf(OCK_MMC_METRICS_TLS_CRL_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_CERT_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_KEY_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_KEY_PASS_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_PACKAGE_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_METRICS_TLS_DECRYPTER_PATH,
-                   VStrLength::Create(OCK_MMC_METRICS_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
+        // 热加载时仍需跳过属于对端组件的配置项，避免误报“不能热加载”
+        AddIgnoredConfPrefix("ock.mmc.local_service.");
+        AddIgnoredConfPrefix("ock.mmc.client.");
+        AddIgnoredConfPrefix("ubsio.");
     }
 
     void GetMetaServiceConfig(mmc_meta_service_config_t &config)
@@ -369,9 +298,9 @@ public:
         config.pendingWaitTimeoutMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_PENDING_WAIT_TIMEOUT_MS));
         config.leaseTtlMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_META_LEASE_TTL_MS));
         config.lruShardCount = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_LRU_SHARD_COUNT));
-        config.netPoolBase = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_NET_POOL_BASE));
         config.lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE) == "sharded_lru" ? MMC_META_LRU_TYPE_SHARDED_LRU
                                                                                          : MMC_META_LRU_TYPE_LRU;
+        config.netPoolBase = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_NET_POOL_BASE));
         config.evictYieldInterval = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_INTERVAL));
         config.evictYieldDurationUs = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_DURATION_US));
         config.logRotationFileSize = GetInt(ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;
@@ -408,93 +337,53 @@ class ClientConfig final : public Configuration {
 public:
     void LoadDefault() override
     {
-        using namespace ConfConstant;
-        AddStrConf(OCK_MMC_META_SERVICE_URL, VNoCheck::Create(), 0);
-        AddStrConf(OCK_MMC_META_SERVICE_CONFIG_STORE_URL, VNoCheck::Create(), 0);
-        AddStrConf(OCK_MMC_LOG_LEVEL, VStrEnum::Create(OCK_MMC_LOG_LEVEL.first, LOG_LEVEL_ENUM_STR), 0);
+        // 单份配置文件同时包含 MetaService 与 LocalService 的配置项：两套都登记并校验，
+        // 只有 LocalService/Client 自己的配置项参与必填校验。
+        RegisterCommonConfs();
+        RegisterMetaServiceConfs(false);
+        RegisterLocalServiceConfs(true);
 
-        AddBoolConf(OCK_MMC_TLS_ENABLE, VStrEnum::Create(OCK_MMC_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_TLS_CA_PATH, VStrLength::Create(OCK_MMC_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_KEY_PASS_PATH, VStrLength::Create(OCK_MMC_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_PACKAGE_PATH, VStrLength::Create(OCK_MMC_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_TLS_DECRYPTER_PATH, VStrLength::Create(OCK_MMC_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
+        // 热加载时仍需跳过属于对端组件的配置项，避免误报“不能热加载”
+        AddIgnoredConfPrefix("ock.mmc.meta.");
+        AddIgnoredConfPrefix("ock.mmc.meta_service.metrics");
+        AddIgnoredConfPrefix("ock.mmc.meta_service.lru_");
+        AddIgnoredConfPrefix("ock.mmc.meta_service.alloc.");
+        AddIgnoredConfPrefix("ock.mmc.meta_service.net_pool_base");
+        AddIgnoredConfPrefix("ock.mmc.evict");
+        AddIgnoredConfPrefix("ock.mmc.defrag_");
+        AddIgnoredConfPrefix("ock.mmc.log_path");
+        AddIgnoredConfPrefix("ock.mmc.log_rotation_");
+        AddIgnoredConfPrefix("ock.mmc.log_output_target");
+        AddIgnoredConfPrefix("ock.mmc.metrics.");
+        AddIgnoredConfPrefix("ock.mmc.kv_events.");
+        AddIgnoredConfPrefix("ock.mmc.zmq.");
+        AddIgnoredConfPrefix("ock.mmc.storage.");
+        AddIgnoredConfPrefix("ock.mmc.alloc_strategy");
+        AddIgnoredConfPrefix("ubsio.");
+    }
 
-        AddBoolConf(OCK_MMC_CS_TLS_ENABLE, VStrEnum::Create(OCK_MMC_CS_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CA_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_CS_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_CS_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_KEY_PASS_PATH,
-                   VStrLength::Create(OCK_MMC_CS_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_CS_TLS_PACKAGE_PATH, VStrLength::Create(OCK_MMC_CS_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
-        AddStrConf(OCK_MMC_CS_TLS_DECRYPTER_PATH,
-                   VStrLength::Create(OCK_MMC_CS_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
+    // 两个 config_store_url 键指向同一个配置存储：显式配置了 meta_service.config_store_url 时以它为准，
+    // 同步给本地服务读取的 local_service.config_store_url；未配置时（旧模板或 C/Python Setup 路径）
+    // 保留 local_service.config_store_url 原值，保证存量调用方行为不变。
+    void NormalizeConfs() override
+    {
+        if (!IsConfigured(ConfConstant::OCK_MMC_META_SERVICE_CONFIG_STORE_URL.first)) {
+            return;
+        }
+        const std::string metaStoreUrl = GetString(ConfConstant::OCK_MMC_META_SERVICE_CONFIG_STORE_URL);
+        if (IsConfigured(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT.first) &&
+            GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT) != metaStoreUrl) {
+            MMC_LOG_WARN("both config_store_url keys are set but differ, use "
+                         << ConfConstant::OCK_MMC_META_SERVICE_CONFIG_STORE_URL.first << "=" << metaStoreUrl
+                         << ", ignore " << ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT.first);
+        }
+        Set(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT.first, metaStoreUrl);
+    }
 
-        AddIntConf(OKC_MMC_LOCAL_SERVICE_WORLD_SIZE,
-                   VIntRange::Create(OKC_MMC_LOCAL_SERVICE_WORLD_SIZE.first, MIN_WORLD_SIZE, MAX_WORLD_SIZE), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_BM_IP_PORT, VNoCheck::Create(), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN, VNoCheck::Create(), 0);
-
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_PROTOCOL,
-                   VStrLayeredProtocol::Create(OKC_MMC_LOCAL_SERVICE_PROTOCOL.first, LOCAL_SERVER_PROTOCAL_ENUM_STR),
-                   1);                                                      // REQUIRED
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_DRAM_SIZE, VNoCheck::Create(), 1); // REQUIRED
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE, VNoCheck::Create(), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_HBM_SIZE, VNoCheck::Create(), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE, VNoCheck::Create(), 0);
-
-        // HCOM TLS config
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL, VNoCheck::Create(), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_BACKEND_ID, VNoCheck::Create(), 0);
-        AddStrConf(OKC_MMC_LOCAL_SERVICE_NODE_LABEL,
-                   VStrLength::Create(OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first, PROTOCOL_SIZE - 1), 0);
-        AddStrConf(OCK_MMC_LOCAL_SERVICE_ROLE,
-                   VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_ROLE.first, LOCAL_SERVER_ROLE_ENUM_STR), 0);
-        AddBoolConf(OCK_MMC_HCOM_TLS_ENABLE, VStrEnum::Create(OCK_MMC_HCOM_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-        AddStrConf(OCK_MMC_HCOM_TLS_CA_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_HCOM_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_HCOM_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN),
-                   0);
-        AddStrConf(OCK_MMC_HCOM_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_HCOM_TLS_KEY_PASS_PATH,
-                   VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-        AddStrConf(OCK_MMC_HCOM_TLS_DECRYPTER_PATH,
-                   VStrLength::Create(OCK_MMC_HCOM_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
-
-        AddIntConf(OKC_MMC_CLIENT_RETRY_MILLISECONDS,
-                   VIntRange::Create(OKC_MMC_CLIENT_RETRY_MILLISECONDS.first, MIN_RETRY_MS, MAX_RETRY_MS), 0);
-        AddIntConf(OCK_MMC_CLIENT_TIMEOUT_SECONDS,
-                   VIntRange::Create(OCK_MMC_CLIENT_TIMEOUT_SECONDS.first, MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC), 0);
-        AddIntConf(
-            OCK_MMC_CLIENT_READ_THREAD_POOL_SIZE,
-            VIntRange::Create(OCK_MMC_CLIENT_READ_THREAD_POOL_SIZE.first, MIN_THREAD_POOL_SIZE, MAX_THREAD_POOL_SIZE),
-            0);
-        AddBoolConf(OCK_MMC_CLIENT_AGGREGATE_IO, VStrEnum::Create(OCK_MMC_CLIENT_AGGREGATE_IO.first, BOOL_ENUM_STR), 0);
-        AddIntConf(
-            OCK_MMC_CLIENT_WRITE_THREAD_POOL_SIZE,
-            VIntRange::Create(OCK_MMC_CLIENT_WRITE_THREAD_POOL_SIZE.first, MIN_THREAD_POOL_SIZE, MAX_THREAD_POOL_SIZE),
-            0);
-        AddBoolConf(OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED,
-                    VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED.first, BOOL_ENUM_STR), 0);
-        AddBoolConf(OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT,
-                    VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT.first, BOOL_ENUM_STR), 0);
-        AddIntConf(OCK_MMC_CLIENT_AGGREGATE_NUM,
-                   VIntRange::Create(OCK_MMC_CLIENT_AGGREGATE_NUM.first, 1, MAX_AGGREGATE_NUM), 0);
-        AddStrConf(OCK_MMC_CLIENT_BATCH_CHUNK_SIZE, VNoCheck::Create(), 0);
-        AddIntConf(OCK_MMC_CLIENT_BATCH_CHUNK_COUNT,
-                   VIntRange::Create(OCK_MMC_CLIENT_BATCH_CHUNK_COUNT.first, 1, MAX_BATCH_CHUNK_COUNT), 0);
-
-        AddBoolConf(OCK_MMC_DYNAMIC_CONFIG_ENABLE, VStrEnum::Create(OCK_MMC_DYNAMIC_CONFIG_ENABLE.first, BOOL_ENUM_STR),
-                    0);
-        AddIntConf(OCK_MMC_DYNAMIC_CONFIG_INTERVAL,
-                   VIntRange::Create(OCK_MMC_DYNAMIC_CONFIG_INTERVAL.first, MIN_DYNAMIC_CONFIG_INTERVAL,
-                                     MAX_DYNAMIC_CONFIG_INTERVAL),
-                   0);
+    // 归一化后 local 键已经是实际生效值（meta 键未配置时保留文件原值）。
+    std::string GetEffectiveConfigStoreUrl() override
+    {
+        return GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT);
     }
 
     void GetLocalServiceConfig(mmc_local_service_config_t &config)
@@ -520,11 +409,39 @@ public:
         config.createId = 0;
         SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL), config.dataOpType, PROTOCOL_SIZE);
         config.localDRAMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first, GB_MEM_BYTES);
+        // 分离部署时一份配置文件同时服务“贡献内存的独立 LocalService”和“不贡献内存的推理进程内置
+        // LocalService”，只有 dram.size 需要按进程区分：文件里写本节点真实容量，推理进程用该环境变量覆盖为 0。
+        // 因此这里环境变量优先于配置文件，与 backend_id/role 的 config > env 顺序相反，属于有意为之。
+        // 未设置该变量时保持配置文件值，多文件部署方式行为不变。
+        const std::string envDramSize = SafeGetEnv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+        if (!envDramSize.empty()) {
+            const uint64_t envDramSizeBytes = Configuration::ParseMemSize(envDramSize);
+            if (envDramSizeBytes == UINT64_MAX) {
+                MMC_LOG_ERROR("invalid MMC_LOCAL_SERVICE_DRAM_SIZE <"
+                              << envDramSize << ">, keep " << ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first
+                              << " from config file");
+            } else {
+                MMC_LOG_INFO(ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first
+                             << " is overridden by MMC_LOCAL_SERVICE_DRAM_SIZE, " << config.localDRAMSize << " -> "
+                             << envDramSizeBytes);
+                config.localDRAMSize = envDramSizeBytes;
+            }
+        }
         config.localMaxDRAMSize =
             GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first, config.localDRAMSize);
         config.localHBMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_HBM_SIZE.first, 0);
         config.localMaxHBMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE.first, config.localHBMSize);
         config.storageEnabled = GetBool(ConfConstant::OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED);
+        // 共用一份配置文件时，推理进程用 MMC_LOCAL_SERVICE_DRAM_SIZE=0 声明本进程不贡献内存，SSD 磁盘由
+        // 独立 LocalService 独占，该进程不应再初始化 UBSIO，因此这里直接把开关收敛为关闭。
+        // 仅对“环境变量显式覆盖为 0”生效：配置文件里写 dram.size=0 且开启 SSD 仍按非法配置报错。
+        if (!envDramSize.empty() && config.localDRAMSize == 0) {
+            if (config.storageEnabled) {
+                MMC_LOG_WARN("MMC_LOCAL_SERVICE_DRAM_SIZE=0 disables SSD pooling for this process, ignoring "
+                             << ConfConstant::OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED.first << "=true");
+            }
+            config.storageEnabled = false;
+        }
         // role 取值顺序与 backend_id 完全一致：配置文件显式配了就用配置 > 否则环境变量 > 否则内置默认 writer
         SafeCopy(GetString(ConfConstant::OCK_MMC_LOCAL_SERVICE_ROLE), config.role, PROTOCOL_SIZE);
         if (!IsConfigured(ConfConstant::OCK_MMC_LOCAL_SERVICE_ROLE.first)) {

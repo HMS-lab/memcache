@@ -130,11 +130,13 @@ CONTAINER ID    IMAGE                           COMMAND                   CREATE
 
 ### 2.1 配置文件
 
-先往config目录下拷贝一份配置文件模板（配置文件可以通过安装run包方式获取）：
+先往config目录下拷贝一份配置文件模板（配置文件可以通过安装run包方式获取）。安装包只提供单份 `mmc.conf` 模板，**本方案无法共用单份配置，必须按角色拆成两份**：从模板各复制一份，未使用的配置项会被对应组件忽略：
 
 ```shell
 bash memcache_hybrid-1.3.1_linux_aarch64.run  # 请修改为实际路径和文件名
 cp -rf /usr/local/memcache_hybrid/latest/config/* /home/meta/config
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-meta.conf
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-local.conf
 ```
 
 修改如下配置：

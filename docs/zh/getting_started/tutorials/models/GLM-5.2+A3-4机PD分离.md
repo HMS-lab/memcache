@@ -48,12 +48,14 @@ flowchart TB
 
 | 组件 | 部署位置 | 配置文件 | 关键配置项 |
 | --- | --- | --- | --- |
-| MetaService | P0 节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
-| 独立 LocalService | 每个节点一个进程 | `mmc-local.conf`（拷贝后修改 `dram.size`） | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
-| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| MetaService | P0 节点 | `mmc.conf`（三个组件共用） | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| 独立 LocalService | 每个节点一个进程 | `mmc.conf`（三个组件共用） | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc.conf`（三个组件共用） | `ock.mmc.meta_service_url`、`MMC_LOCAL_SERVICE_DRAM_SIZE = 0` |
 | 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（封装为 `start_proxy.sh` 拉起） | 按高性能服务、1M 长序列服务分别配置 `--prefiller-hosts`、`--decoder-hosts` 等 |
 
-> 说明：客户端侧（vLLM 进程）的 `mmc-local.conf` 中 `ock.mmc.local_service.dram.size` 需显式设置为 `0`：该配置项默认值非 0，不设置会使推理进程额外占用 DRAM。
+> 说明：推理进程（vLLM 内置 LocalService）需要通过环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献 DRAM，该变量优先于配置文件；独立 LocalService 进程不设置该变量，沿用文件中的容量。
+>
+> 启用 SSD 缓存（`ock.mmc.local_service.storage.enabled = true`）时也可以共用单份文件：推理进程设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 后，程序会自动关闭该进程的 SSD 开关，只有贡献 DRAM 的独立 LocalService 实际启用 SSD。
 
 ## 部署准备
 
@@ -162,25 +164,24 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 **步骤一：获取配置文件路径**
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下。
+启动时 MetaService、LocalService 的配置从同一份 `mmc.conf` 导入，默认配置文件在 memcache 的 whl 包 config 目录下。
 
 ```bash
 # 获取python路径
 which python
 /usr/local/python3.12.13/bin/python
-# 则配置文件路径为：
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+# 则配置文件路径为（三个组件共用同一份 mmc.conf）：
+/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 **步骤二：修改配置文件**
 
-假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改，然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
+假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点的配置文件做如下修改并保存为mmc.conf（三个组件共用同一份），然后将mmc.conf拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
 
-**修改MetaService 配置文件：**
+**修改 mmc.conf 中的 MetaService 配置：**
 
 ```bash
-vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
+vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 对如下内容进行修改：
@@ -205,42 +206,32 @@ ock.mmc.log_level = info
 > [!TIP] 注意
 > 以上3处`<P0_node_ip>`需改为启动meta_service服务节点IP地址。
 
-**修改LocalService 配置文件：**
+**推理进程不再单独准备配置文件：**
 
-```bash
-vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
-```
+推理进程内置的 LocalService 与独立 LocalService 共用同一份 `mmc.conf`，改用环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献内存，具体写法见后文 `run_dp_template.sh`。
 
-对如下内容进行修改：
+**追加独立 LocalService 的配置项：**
+
+将如下配置追加到同一个 mmc.conf 中，作为独立 LocalService 的容量：
 
 ```ini
-## Meta service start-up url
-## Keep consistent with the same name configuration in mmc-meta.conf
-ock.mmc.meta_service_url = tcp://<P0_node_ip>:5000
+## Config store url 复用 mmc.conf 公共区的 ock.mmc.meta_service.config_store_url，无需重复配置
 ## 配置为MetaService启动节点IP
-
-## Config store url
-## Keep consistent with the same name configuration in mmc-meta.conf
-ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
-## 配置为MetaService启动节点IP
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
 ## 超节点内sdma传输为A3典型配置，A2设备使用device_rdma
 
 ## DRAM space usage
-ock.mmc.local_service.dram.size = 0GB
-## 由独立进程进行空间占用，此处设置为0GB
+## 独立启动的LocalService提供600GB内存
+ock.mmc.local_service.dram.size = 600GB
 
 ock.mmc.local_service.max.dram.size = 1024GB
 ## 新增配置
 ```
 
 > [!TIP] 注意
-> 以上3处`<P0_node_ip>`需改为启动meta_service服务节点IP地址。
+> `<P0_node_ip>`需改为启动meta_service服务节点IP地址。
 
 ### 所有节点清理缓存空间
 
@@ -262,7 +253,7 @@ echo 3 > /proc/sys/vm/drop_caches
 > 本操作只需在MetaService启动节点上执行，启动一个MetaService服务即可，不需指定具体目录执行。
 
 ```bash
-export MMC_META_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 #启动mmc-meta
 nohup python3 -c "from memcache_hybrid import MetaService; MetaService.main()" >> /data/mmc-log/run_meta_service.log 2>&1 &
 ```
@@ -272,29 +263,12 @@ nohup python3 -c "from memcache_hybrid import MetaService; MetaService.main()" >
 > [!NOTE] 注意
 > 四台节点均执行以下步骤，每台节点拉起一个独立进程。
 
-**步骤一**：复制一份mmc-local配置文件​，用于memcache独立进程启动使用，并修改其申请的内存容量。
-
-```bash
-mkdir -p /data/glm-5.2-start
-cp /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf /data/deploy_glm5.2_dp32tp1/mmc-local.conf
-```
-
-**步骤二**：对拷贝后的mmc-local.conf做出如下修改：
-
-```bash
-vim /data/deploy_glm5.2_dp32tp1/mmc-local.conf
-```
-
-修改配置：
-
-```bash
-ock.mmc.local_service.dram.size = 600GB
-```
+**步骤一**：独立进程​与MetaService、推理进程共用同一份 mmc.conf，不再单独复制配置文件，申请的内存容量由 mmc.conf 中的 `ock.mmc.local_service.dram.size` 决定（本文为 600GB）。
 
 > [!NOTE] 说明
 > 每个节点根据实际情况进行设置，最终可用kv pool空间为4台A3节点设置的dram.size空间总和，如4台节点都设置为600GB，则最终可用池化空间为600GB * 4 = 2400GB。每台节点占用空间可以不同。
 
-**步骤三**：新建独立进程启动脚本。
+**步骤二**：新建独立进程启动脚本。
 
 ```bash
 vim /data/deploy_glm5.2_dp32tp1/memcache.py
@@ -320,10 +294,11 @@ if __name__ == "__main__":
         time.sleep(1)
 ```
 
-**步骤四**：启动独立进程。
+**步骤三**：启动独立进程。
 
 ```bash
-export MMC_LOCAL_CONFIG_PATH=/data/deploy_glm5.2_dp32tp1/mmc-local.conf
+# 与MetaService、推理进程共用同一份配置文件，不设置MMC_LOCAL_SERVICE_DRAM_SIZE，沿用文件中的600GB
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 #启动独立进程
 nohup python3 /data/deploy_glm5.2_dp32tp1/memcache.py >> /data/mmc-log/run_mmc-local.log 2>&1 &
 ```
@@ -473,7 +448,8 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
 vllm serve /data/GLM-5.2-w4a8c8 \
@@ -556,7 +532,8 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
 vllm serve /data/GLM-5.2-w4a8c8 \
@@ -764,7 +741,8 @@ export TASK_QUEUE_ENABLE=1
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 
 vllm serve /data/GLM-5.2-w4a8c8 \
   --seed 1024 \
@@ -853,7 +831,8 @@ export TASK_QUEUE_ENABLE=1
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 
 vllm serve /data/GLM-5.2-w4a8c8 \
   --seed 1024 \
@@ -941,7 +920,8 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export TASK_QUEUE_ENABLE=1
 
 vllm serve /data/GLM-5.2-w4a8c8 \
@@ -1030,7 +1010,8 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 #memcache
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=480
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export TASK_QUEUE_ENABLE=1
 
 vllm serve /data/GLM-5.2-w4a8c8 \

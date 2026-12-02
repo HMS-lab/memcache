@@ -32,7 +32,7 @@
 
 ## 运行时与配置
 
-- 常用配置文件：`config/mmc-meta.conf`、`config/mmc-local.conf`。
+- 常用配置文件：`config/mmc.conf`（MetaService、LocalService 与 SSD 共用单份，覆盖融合/分离部署）；独立配置文件方式仍支持，但仓库不再提供 `mmc-meta.conf` / `mmc-local.conf` 模板。
 - 安装使用文档：`docs/zh/install_whl.md`、`docs/zh/install_run.md`。
 - 配置项说明：`docs/zh/memcache_config.md`。
 - 常见环境变量：`docs/zh/environment_variables.md`。

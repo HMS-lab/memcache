@@ -41,8 +41,8 @@ flowchart TB
 
 | 组件 | 部署位置 | 配置文件 | 关键配置项 |
 | --- | --- | --- | --- |
-| MetaService | 任选一个节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | 所有 P/D 节点，随 vLLM 进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+| MetaService | 任选一个节点 | `mmc.conf`（与 LocalService 共用） | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | 所有 P/D 节点，随 vLLM 进程加载 | `mmc.conf`（与 MetaService 共用） | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
 | 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（vllm-ascend 提供，可封装为 `start_proxy.sh` 拉起） | `--host`、`--port`、`--prefiller-hosts`、`--decoder-hosts` 等按实际 P/D 节点 IP 和端口填写 |
 
 ## 环境说明
@@ -115,38 +115,21 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下（通过 pip show memcache_hybrid 查看具体的路径）。
+启动时MetaService、LocalService的配置由配置文件导入。本方案为融合部署，两个组件共用一份配置文件，通过各自的环境变量指向同一文件即可，进程会自动忽略对方专属的配置项。
 
-#### 3.1 MetaService 配置文件
+#### 3.1 MemCache 配置文件（MetaService 与 LocalService 共用）
 
-任选一个节点作为MetaService启动节点，将ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url中的IP修改为节点IP，保存为mmc-meta.conf。
+任选一个节点作为MetaService启动节点，在每个节点上准备同一份配置文件 `mmc.conf`，将 `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` 中的 IP 修改为 MetaService 启动节点 IP，并根据实际情况配置内存容量。`ock.mmc.local_service.config_store_url` 为兼容别名，仅独立 LocalService 配置文件需要单独维护；共用一份文件时 LocalService 会自动继承 meta 键的值。
 
 ```ini
-## IP 需要修改为启动节点IP
+## 配置为MetaService启动节点IP
 ock.mmc.meta_service_url = tcp://127.0.0.1:5000
 
-## IP 需要修改为启动节点IP
+## 配置为MetaService启动节点IP
 ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
 ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
-## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
-```
-
-#### 3.2 LocalService 配置文件
-
-在每个节点上准备mmc-local.conf配置文件，将ock.mmc.meta_service_url、ock.mmc.local_service.config_store_url中的IP修改为MetaService启动节点IP，并根据实际情况配置内存容量。
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -237,7 +220,7 @@ if __name__ == "__main__":
 
 - nic_name：使用ifconfig查询网卡名称。
 - 权重路径。
-- MMC_LOCAL_CONFIG_PATH：memcache localservice配置文件路径。
+- MMC_LOCAL_CONFIG_PATH：MetaService 与 LocalService 共用的配置文件路径（`mmc.conf`）。
 - kv_port：对于每个实例必须唯一，如30000、30100等。
 
 **P0**
@@ -271,7 +254,7 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export TASK_QUEUE_ENABLE=1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -370,7 +353,7 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export TASK_QUEUE_ENABLE=1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -468,7 +451,7 @@ export HCCL_BUFFSIZE=1024
 
 export ASCEND_RT_VISIBLE_DEVICES=$1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -574,7 +557,7 @@ export HCCL_BUFFSIZE=1024
 
 export ASCEND_RT_VISIBLE_DEVICES=$1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -658,7 +641,7 @@ vllm serve /home/weights/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp \
 
 ```shell
 # 修改为metaservice配置文件路径
-export MMC_META_CONFIG_PATH=/home/hsy/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/home/hsy/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

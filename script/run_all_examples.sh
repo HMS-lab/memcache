@@ -15,8 +15,8 @@
 #   (no mode flag)        Run all three sections
 #
 # Options:
-#   --meta-config PATH    MetaService config path (default: config/mmc-meta.conf)
-#   --local-config PATH   LocalService config path (default: config/mmc-local.conf)
+#   --meta-config PATH    MetaService config path (default: config/mmc.conf)
+#   --local-config PATH   LocalService config path (default: config/mmc.conf)
 #   --example-timeout N   Kill hanging examples after N seconds (default: 180)
 #   --dry-run             Print what would be run without executing
 #   --verbose             Print example stdout/stderr (default: hide, show only pass/fail)
@@ -54,8 +54,8 @@ trap on_exit EXIT
 trace() { DEBUG_LINE="$*"; }
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-META_CONFIG_PATH="$CONFIG_DIR/mmc-meta.conf"
-LOCAL_CONFIG_PATH="$CONFIG_DIR/mmc-local.conf"
+META_CONFIG_PATH="$CONFIG_DIR/mmc.conf"
+LOCAL_CONFIG_PATH="$CONFIG_DIR/mmc.conf"
 EXAMPLE_TIMEOUT=180
 RUN_PYTHON=true
 RUN_CPP=true

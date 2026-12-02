@@ -6,21 +6,21 @@
 ## 一、启动元数据服务
 
 ```shell
-export MMC_META_CONFIG_PATH=${your config path}/mmc-meta.conf;
+export MMC_META_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start_meta.sh
 ```
 
 ## 二、写数据测试
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc-local.conf;
+export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start.sh -t write -p 1 -b 16 -s 1048576 -n 100 -w 10 -d 1 -e memcache -l npu
 ```
 
 ## 三、读数据测试
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc-local.conf;
+export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 -e memcache -l npu
 ```
 

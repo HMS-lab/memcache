@@ -83,6 +83,7 @@ ls /usr/local/memfabric_hybrid/latest/etcd/lib64/libetcd_client_v3.so
 /home/meta/
 ├── bin
 ├── config
+│   ├── mmc.conf
 │   ├── mmc-local.conf
 │   └── mmc-meta.conf
 ├── lib
@@ -95,17 +96,19 @@ ls /usr/local/memfabric_hybrid/latest/etcd/lib64/libetcd_client_v3.so
 
 ### 2.1 配置文件
 
-先往config目录下拷贝一份配置文件模板（配置文件可以通过安装run包方式获取）。
+先往config目录下拷贝一份配置文件模板（配置文件可以通过安装run包方式获取）。安装包只提供单份 `mmc.conf`，若需沿用独立配置文件，可从它各复制一份，未使用的配置项会被对应组件忽略。
 
 ```shell
 bash memfabric_hybrid-1.3.1_linux_aarch64.run  # 请修改为实际路径和文件名
 bash memcache_hybrid-1.3.1_linux_aarch64.run   # 请修改为实际路径和文件名
 cp -rf /usr/local/memcache_hybrid/latest/config/* /home/meta/config
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-meta.conf
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-local.conf
 ```
 
 修改如下配置：
 
-1. **设置etcd后端地址（本方案核心配置）**。将config_store_url从tcp://改为etcd://前缀，指向1.2中部署的etcd服务。主备两个MetaService节点、以及所有LocalService节点的config_store_url必须指向同一个etcd后端。
+1. **设置etcd后端地址（本方案核心配置）**。将config_store_url从tcp://改为etcd://前缀，指向1.2中部署的etcd服务。主备两个MetaService节点、以及所有LocalService节点的config_store_url必须指向同一个etcd后端。共用一份`mmc.conf`时两个键都配置则以`ock.mmc.meta_service.config_store_url`为准（值不一致会打印WARN），LocalService会自动继承；仅在独立LocalService配置文件中才需要单独维护local键。
 
     mmc-meta.conf（MetaService节点上修改）
 
@@ -237,6 +240,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/memfabric_hybrid/set_env.sh
 source /usr/local/memcache_hybrid/set_env.sh
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/home/meta/lib
+export MMC_LOCAL_CONFIG_PATH=/home/meta/config/mmc-local.conf
 python3 /usr/local/memcache_hybrid/latest/aarch64-linux/script/ha/test-mmc-meta-ha.py > /home/meta/logs/mmc-local.log 2>&1 &
 ```
 
@@ -383,7 +387,7 @@ spec:
         # 其余volumes：请根据节点实际环境补全NPU设备等hostPath挂载
 ```
 
-LocalService客户端以Pod方式部署时，参考test/k8s_deploy目录下的local-pods-demo.yaml，仅要求其挂载的mmc-local.conf中config_store_url已按第2章改为etcd://地址。
+LocalService客户端以Pod方式部署时，参考test/k8s_deploy目录下的local-pods-demo.yaml。使用前需按2.1节先将mmc.conf复制为mmc-local.conf（样例挂载的是该文件），并确保其中config_store_url已按第2章改为etcd://地址。
 
 创建并确认：
 

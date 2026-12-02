@@ -97,21 +97,24 @@ source /usr/local/memfabric_hybrid/set_env.sh
 
 ### 启动MetaService
 
+> 配置文件说明：安装目录 `config/` 下提供 `mmc.conf`，一份文件即覆盖 MetaService、LocalService 与 SSD 全部场景（推荐）。仍支持分别配置 MetaService 与 LocalService，但独立模板不再随包提供，需要从 `mmc.conf` 拆出所需配置项自行创建。
+
 MetaService作为独立进程运行，可以在设置配置项之后直接拉起。
 
 **1. 修改配置文件**
 
-安装完成后配置文件位于安装目录下的`memcache_hybrid/latest/config/mmc-meta.conf`。
+安装完成后配置文件位于安装目录下的 `memcache_hybrid/latest/config/` 目录，使用 `mmc.conf` 即可。
 
 **建议将配置文件复制到其他目录再进行修改，防止重新安装后被覆盖**
 
-运行前需要根据 [MetaService配置项](./memcache_config.md) 对配置文件 mmc-meta.conf 进行相关配置。
+运行前需要根据 [MetaService配置项](./memcache_config.md) 对配置文件 mmc.conf 进行相关配置。
 
 **2. 设置配置文件路径**
 
 ```bash
 # 这里使用的是默认安装路径，请修改为实际路径
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+# 使用独立配置文件时改为自行创建的 mmc-meta.conf 路径
 ```
 
 **3. 启动MetaService**
@@ -126,17 +129,18 @@ LocalService作为客户端，以共享库的形式提供API供应用进程调�
 
 **1. 修改配置文件**
 
-安装完成后配置文件位于安装目录下的memcache_hybrid/latest/config/mmc-local.conf
+安装完成后配置文件位于安装目录下的 `memcache_hybrid/latest/config/` 目录，使用 `mmc.conf` 即可
 
 **建议将配置文件复制到其他目录再进行修改，防止重新安装后被覆盖**
 
-运行前需要根据 [LocalService配置项](./memcache_config.md) 对配置文件 mmc-local.conf 进行相关配置
+运行前需要根据 [LocalService配置项](./memcache_config.md) 对配置文件 mmc.conf 进行相关配置
 
 **2. 设置配置文件路径**
 
 ```bash
 # 这里使用的是默认安装路径，请修改为实际路径
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+# 使用独立配置文件时改为自行创建的 mmc-local.conf 路径
 ```
 
 **3. 导入头文件**

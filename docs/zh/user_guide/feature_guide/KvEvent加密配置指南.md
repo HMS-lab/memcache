@@ -43,7 +43,7 @@ python ./test/python/memcache/dev_scripts/kv_event_verify_key_pair.py
 
 ### 方式 A：改配置文件（C++ 跑 meta service 时）
 
-编辑配置文件（如 `config/mmc-meta.conf`），增加：
+编辑配置文件（如 `config/mmc.conf`），增加：
 
 ```ini
 # 打开 KV 事件广播

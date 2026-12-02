@@ -48,12 +48,14 @@ flowchart TB
 
 | 组件 | 部署位置 | 配置文件 | 关键配置项 |
 | --- | --- | --- | --- |
-| MetaService | 任选一个节点 | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| 独立 LocalService | 每个节点一个进程 | `mmc-local-standalone.conf` | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
-| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| MetaService | 任选一个节点 | `mmc.conf`（三个组件共用） | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| 独立 LocalService | 每个节点一个进程 | `mmc.conf`（三个组件共用） | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | 所有节点，随推理进程加载 | `mmc.conf`（三个组件共用） | `ock.mmc.meta_service_url`、`MMC_LOCAL_SERVICE_DRAM_SIZE = 0` |
 | 请求转发代理 | 任一可访问 P/D 节点的机器 | `load_balance_proxy_server_example.py`（vllm-ascend 提供，可封装为 `start_proxy.sh` 拉起） | `--host`、`--port`、`--prefiller-hosts`、`--decoder-hosts` 等按实际 P/D 节点 IP 和端口填写 |
 
-> 说明：客户端侧（vLLM 进程）的 `mmc-local.conf` 中 `ock.mmc.local_service.dram.size` 需显式设置为 `0`：该配置项默认值非 0，不设置会使推理进程额外占用 DRAM。
+> 说明：推理进程（vLLM 内置 LocalService）需要通过环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献 DRAM，该变量优先于配置文件；独立 LocalService 进程不设置该变量，沿用文件中的容量。
+>
+> 启用 SSD 缓存（`ock.mmc.local_service.storage.enabled = true`）时也可以共用单份文件：推理进程设置 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 后，程序会自动关闭该进程的 SSD 开关，只有贡献 DRAM 的独立 LocalService 实际启用 SSD。
 
 ## 测试结果总结
 
@@ -139,7 +141,7 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下 （通过 pip show memcache_hybrid 查看具体的路径）
+启动时 MetaService、LocalService 的配置从同一份 `mmc.conf` 导入，默认配置文件在 memcache 的 whl 包 config 目录下（通过 pip show memcache_hybrid 查看具体的路径）。
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -150,7 +152,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService负�
 
 #### 准备 MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf
+任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc.conf（三个组件共用同一份）。
 
 ```ini
 ## IP 需要修改为MetaService启动节点IP
@@ -166,30 +168,11 @@ ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
 ock.mmc.log_level = info
 ```
 
-#### 准备不提供内存的 LocalService 配置文件
+#### 推理进程不再单独准备配置文件
 
-将如下配置中的IP替换为MetaService节点IP，在每个节点上保存为mmc-local.conf
+推理进程内置的 LocalService 与独立 LocalService 共用 `mmc.conf`，改用环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献内存，具体写法见后文 `run_dp_template.sh`。
 
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
-## 超节点内sdma传输为A3典型配置
-ock.mmc.local_service.protocol = device_sdma
-
-## 跟随推理进程启动的LocalService不申请内存
-ock.mmc.local_service.dram.size = 0GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
-```
-
-#### 准备提供内存的 LocalService 配置文件
+#### 追加独立 LocalService 的配置项
 
 运行[mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py)脚本扫描可用的物理内存：
 
@@ -210,17 +193,10 @@ echo 3 > /proc/sys/vm/drop_caches
 
 如仍然较少，可能是内存碎片导致的，需要重启环境恢复。若为 A3 地址交集导致的可用内存不足（例如 2T 内存仅约 680GB），请参阅[《MemCache 扩大 A3 可用内存空间》](../../../user_guide/deployment_guide/MemCache扩大A3可用内存空间.md)升级 BIOS 扩大可用内存。
 
-假设在上一步中扫描得知环境上至少有600GB可用内存，将如下配置中IP替换为MetaService节点IP，在每个节点上保存为mmc-local-standalone.conf。
+假设在上一步中扫描得知环境上至少有600GB可用内存，将如下配置中IP替换为MetaService节点IP，并追加到同一个 `mmc.conf` 中，作为独立 LocalService 的容量。
 
 ```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
+## Config store url 复用 mmc.conf 公共区的 ock.mmc.meta_service.config_store_url，无需重复配置
 
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma
@@ -375,7 +351,8 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -467,7 +444,8 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -562,7 +540,8 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -655,7 +634,8 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -724,8 +704,10 @@ vllm serve /home/weights/GLM5.1-W8A8 \
 1. 添加环境变量。
 
     ```shell
-    # 导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+    # 导入MemCache LocalService配置文件路径（whl包默认路径，三个组件共用同一份）
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+    # 推理进程内置的LocalService不贡献内存，覆盖配置文件中的容量
+    export MMC_LOCAL_SERVICE_DRAM_SIZE=0
     # 设置Python哈希函数随机种子，保证不同实例接收相同请求后生成相同key
     export PYTHONHASHSEED=0
     ```
@@ -750,8 +732,9 @@ node_p1_ip=141.61.39.235
 node_d0_ip=141.61.39.237
 node_d1_ip=141.61.39.238
 
+# 8000 已用于 MetaService 的 metrics_url，这里换用 8010，避免同节点端口冲突
 python load_balance_proxy_server_example.py \
-    --port 8000 \
+    --port 8010 \
     --host 0.0.0.0 \
     --prefiller-hosts \
         $node_p0_ip \
@@ -780,7 +763,8 @@ python load_balance_proxy_server_example.py \
 在之前选定的节点拉起MetaService元数据管理服务：
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
+# 导入MemCache配置文件路径（与LocalService共用同一份）
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 
@@ -809,7 +793,8 @@ if __name__ == "__main__":
 在每个节点通过如下命令拉起MemCache独立进程：
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
+# 与MetaService、推理进程共用同一份配置文件，不设置MMC_LOCAL_SERVICE_DRAM_SIZE，沿用文件中的600GB
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 memcache_standalone.py
 ```
 

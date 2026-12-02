@@ -122,24 +122,29 @@ Required-by:
 > [!NOTE] 说明
 >
 > - 1.0.x 版本安装目录下不带配置文件，需要从[代码仓](https://gitcode.com/Ascend/memcache/tree/v1.0.0/config)获取。
-> - 1.2.X 及以上版本 whl 包已默认编译带上 ubsio 盘管理功能，config 目录下包含 mmc-meta.conf、mmc-local.conf 和 ubsio.conf。
+> - 1.2.X 及以上版本 whl 包已默认编译带上 ubsio 盘管理功能，config 目录下包含 mmc.conf（一份文件即覆盖 MetaService、LocalService 与 SSD 全部场景），启用 SSD 时 UBSIO 直接读取该文件中的 ubsio.* 配置项。
 
-软件运行时，配置文件 mmc-meta.conf（用于设置MetaService参数）、mmc-local.conf（用于设置LocalService参数）和 ubsio.conf（UBSIO/SSD 盘管理配置）可以位于任意目录。
+软件运行时，配置文件 mmc.conf（MetaService 与 LocalService 共用，覆盖融合部署、分离部署与 SSD 全部场景）可以位于任意目录。仍支持分别设置 MetaService 与 LocalService 参数，但独立模板不再随包提供，需要从 mmc.conf 拆出所需配置项自行创建。
 
-**建议将这三个配置文件复制到其他目录（比如/usr/local）再进行修改，防止重新安装后被覆盖**
+**建议将配置文件复制到其他目录（比如/usr/local）再进行修改，防止重新安装后被覆盖**
 
-运行前可以根据 [配置项说明](./memcache_config.md) 对配置文件 mmc-meta.conf 和 mmc-local.conf 进行相关配置。
+运行前可以根据 [配置项说明](./memcache_config.md) 对配置文件进行相关配置。
 
 **2. 设置环境变量**
 
 通过环境变量来设置配置文件的路径。
 
-- 三个配置文件可以放在任意路径，这里以默认安装路径为例，请修改为实际路径。
+- 配置文件可以放在任意路径，这里以默认安装路径为例，请修改为实际路径。
 - whl 包已默认编译带上 ubsio 盘管理功能，如启用 SSD 需修改配置文件并设置此环境变量，详见 SSD 使用文档。
 
 ```bash
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+# 方式一：共用单份配置文件（推荐）
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+
+# 方式二：沿用独立的配置文件（模板不再随包提供，需自行从 mmc.conf 拆分）
+export MMC_META_CONFIG_PATH=/usr/local/memcache/mmc-meta.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache/mmc-local.conf
 ```
 
 **3. 启动MetaService**

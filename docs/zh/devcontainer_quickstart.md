@@ -100,8 +100,8 @@ bash script/build_and_pack_run.sh --build_mode DEBUG --incremental
 | *(无)* | — | Python + C++ 全量运行 |
 | `--python` | — | 仅运行 Python 例子 |
 | `--cpp` | — | 仅运行 C++ 例子（自动构建+安装运行包） |
-| `--meta-config` | `config/mmc-meta.conf` | MetaService 配置文件路径 |
-| `--local-config` | `config/mmc-local.conf` | LocalService 配置文件路径 |
+| `--meta-config` | `config/mmc.conf` | MetaService 配置文件路径 |
+| `--local-config` | `config/mmc.conf` | LocalService 配置文件路径 |
 | `--run-bench` | off | 运行性能基准测试 |
 | `--example-timeout` | 180s | 单用例超时秒数 |
 | `--dry-run` | off | 只打印不执行 |
@@ -143,8 +143,8 @@ bash script/run_all_examples.sh --verbose
 
 ```bash
 # 方式一：先启动 MetaService，再运行
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()" &
 
 python3 example/python/test_mmc_demo.py
@@ -163,8 +163,8 @@ source /usr/local/memfabric_hybrid/set_env.sh
 
 cd example/cpp
 mkdir -p build && cmake -B build && make -C build
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 ./build/memcache_cpp_test
 ```
 
@@ -172,11 +172,11 @@ export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
 
 ```bash
 # 先启动 MetaService
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
 bash example/benchmark/bench_start_meta.sh
 
 # 写数据测试
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 bash example/benchmark/bench_start.sh -t write -p 1 -b 16 -s 1048576 -n 100 -d 1 -e memcache -l npu
 
 # 读数据测试
@@ -211,4 +211,4 @@ bash script/run_all_examples.sh --python
 
 **Q：需要修改 MetaService 或 LocalService 配置**
 
-编辑 `config/mmc-meta.conf` 和 `config/mmc-local.conf`，或通过 `--meta-config` / `--local-config` 指定自定义路径。
+编辑 `config/mmc.conf`（一份文件覆盖全部场景），或通过 `--meta-config` / `--local-config` 指定自定义路径。

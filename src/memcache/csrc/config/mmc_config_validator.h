@@ -454,20 +454,20 @@ private:
 
 // 通用 URL 端口校验：scheme 不限（tcp/http/https/etcd/...），中间部分（userinfo、host、IPv6 方括号）不解析，
 // 只按字符串取最后一个 ':' 之后的端口数字并检查是否落在 [minPort, maxPort] 内；端口后允许跟路径/参数。
-// 允许配置为空（表示该项未启用），是否必填由各配置项自己标记决定。
+// allowEmpty 为 true 时允许配置为空（表示该项未启用）；不允许留空的地址项（必填或显式配置后不得为空）传 false。
 class VUrlPort : public Validator {
 public:
     static constexpr uint32_t kDefaultMinPort = 1025;
     static constexpr uint32_t kDefaultMaxPort = 65535;
 
     static ValidatorPtr Create(const std::string &name = "", uint32_t minPort = kDefaultMinPort,
-                               uint32_t maxPort = kDefaultMaxPort)
+                               uint32_t maxPort = kDefaultMaxPort, bool allowEmpty = true)
     {
-        return {new (std::nothrow) VUrlPort(name, minPort, maxPort)};
+        return {new (std::nothrow) VUrlPort(name, minPort, maxPort, allowEmpty)};
     }
 
-    VUrlPort(const std::string &name, uint32_t minPort, uint32_t maxPort)
-        : Validator(name), mMinPort(minPort), mMaxPort(maxPort)
+    VUrlPort(const std::string &name, uint32_t minPort, uint32_t maxPort, bool allowEmpty = true)
+        : Validator(name), mMinPort(minPort), mMaxPort(maxPort), mAllowEmpty(allowEmpty)
     {}
 
     ~VUrlPort() override = default;
@@ -483,7 +483,11 @@ public:
         constexpr size_t kSchemeSuffixLen = 3;
 
         if (value.empty()) {
-            return true;
+            if (mAllowEmpty) {
+                return true;
+            }
+            mErrMsg = "Invalid value for <" + mName + ">, it must not be empty.";
+            return false;
         }
 
         const size_t schemePos = value.find(kSchemeSuffix);
@@ -527,6 +531,7 @@ public:
 private:
     uint32_t mMinPort = kDefaultMinPort;
     uint32_t mMaxPort = kDefaultMaxPort;
+    bool mAllowEmpty = true;
 };
 } // namespace mmc
 } // namespace ock

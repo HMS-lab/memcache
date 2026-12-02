@@ -1,5 +1,6 @@
 # MetaService 主备Pod定义（与lease相同命名空间）
 # 修改本文档命令中xxxxxxxx为自己的目录或者正确的ip
+# 前置条件：宿主机 /home/meta/config/mmc-meta.conf 需按部署文档 2.1 节从安装包 mmc.conf 复制生成（安装包只提供 mmc.conf）。
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
