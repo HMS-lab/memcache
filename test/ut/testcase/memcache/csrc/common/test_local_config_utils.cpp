@@ -132,6 +132,7 @@ TEST_F(TestLocalConfigUtils, LocalConfigToStringReturnsExpectedFormat)
                                  "  config_store_url: tcp://10.0.0.2:6000\n"
                                  "  backend_id: 10.0.0.99\n"
                                  "  node_label: \n"
+                                 "  deployment_mode: \n"
                                  "  role: writer\n"
                                  "  log_level: debug\n"
                                  "  world_size: 8\n"

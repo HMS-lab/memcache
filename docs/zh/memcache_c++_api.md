@@ -23,6 +23,7 @@ C++语言接口功能齐全，基于面向对象设计，提供统一的 `Object
 - `hcom_url`：HCOM 服务地址。
 - `dram_size` / `hbm_size`：本地服务 DRAM / HBM 容量。
 - `max_dram_size` / `max_hbm_size`：所有本地进程可使用的 DRAM / HBM 总上限。
+- `deployment_mode`：部署模式，融合部署`in_process`(默认)、独立部署`standalone`。
 
 #### create_default_local_config
 

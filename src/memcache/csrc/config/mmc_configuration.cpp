@@ -67,6 +67,9 @@ bool Configuration::Setup(const local_config *config)
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_BACKEND_ID.first, config->backend_id);
     const std::string nodeLabel(config->node_label, strnlen(config->node_label, sizeof(config->node_label)));
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first, nodeLabel);
+    const std::string deploymentMode(config->deployment_mode,
+                                     strnlen(config->deployment_mode, sizeof(config->deployment_mode)));
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE.first, deploymentMode);
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOG_LEVEL.first, config->log_level);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE.first, config->world_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL.first, config->protocol);
@@ -593,6 +596,8 @@ void Configuration::RegisterLocalServiceConfs(bool owner)
                VStrLength::Create(OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first, PROTOCOL_SIZE - 1), 0);
     AddStrConf(OCK_MMC_LOCAL_SERVICE_ROLE,
                VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_ROLE.first, LOCAL_SERVER_ROLE_ENUM_STR), 0);
+    AddStrConf(OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE,
+               VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE.first, LOCAL_DEPLOYMENT_MODE_ENUM_STR), 0);
     AddBoolConf(OCK_MMC_HCOM_TLS_ENABLE, VStrEnum::Create(OCK_MMC_HCOM_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
     AddStrConf(OCK_MMC_HCOM_TLS_CA_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
     AddStrConf(OCK_MMC_HCOM_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <utility>
 #include <vector>
@@ -55,6 +56,7 @@ constexpr int32_t LOG_OUTPUT_TARGET_BOTH = 2;
 const std::string LOCAL_SERVER_PROTOCAL_ENUM_STR =
     "host_rdma||host_urma||host_tcp||device_rdma||device_urma||device_sdma||host_shm";
 const std::string LOCAL_SERVER_ROLE_ENUM_STR = "writer||memory";
+const std::string LOCAL_DEPLOYMENT_MODE_ENUM_STR = "in_process||standalone";
 const std::string ALLOC_STRATEGY_ENUM_STR = "random||arrange||local_first";
 
 // 定义单位与字节的转换关系
@@ -407,7 +409,14 @@ public:
             }
         }
         config.createId = 0;
-        SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL), config.dataOpType, PROTOCOL_SIZE);
+        // 独立部署模式自动拼接 host_shm 前缀：用户只需配第二层协议（如 device_rdma），显式配了完整格式（host_shm:xxx）保持不变。
+        std::string deploymentMode = GetString(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE);
+        std::string protocol = GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL);
+        if (deploymentMode == "standalone" && protocol.find("host_shm") != 0) {
+            protocol = "host_shm:" + protocol;
+            MMC_LOG_INFO("standalone deployment_mode detected, auto-prefix host_shm, resolved protocol: " << protocol);
+        }
+        SafeCopy(protocol, config.dataOpType, PROTOCOL_SIZE);
         config.localDRAMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first, GB_MEM_BYTES);
         // 分离部署时一份配置文件同时服务“贡献内存的独立 LocalService”和“不贡献内存的推理进程内置
         // LocalService”，只有 dram.size 需要按进程区分：文件里写本节点真实容量，推理进程用该环境变量覆盖为 0。
@@ -454,7 +463,6 @@ public:
         if (GetBool(ConfConstant::OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT)) {
             config.flags |= SMEM_BM_FLAG_DRAM_BEST_EFFORT;
         }
-        auto protocol = std::string(config.dataOpType);
         std::string logLevelStr = GetString(ConfConstant::OCK_MMC_LOG_LEVEL);
         StringToUpper(logLevelStr);
         config.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
@@ -482,7 +490,12 @@ public:
         StringToUpper(logLevelStr);
         config.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
         GetAccTlsConfig(config.tlsConfig);
-        SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL), config.dataOpType, PROTOCOL_SIZE);
+        std::string deploymentMode = GetString(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE);
+        std::string protocol = GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL);
+        if (deploymentMode == "standalone" && protocol.find("host_shm") != 0) {
+            protocol = "host_shm:" + protocol;
+        }
+        SafeCopy(protocol, config.dataOpType, PROTOCOL_SIZE);
         SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT), config.configStoreURL, DISCOVERY_URL_SIZE);
         GetConfigStoreTlsConfig(config.configStoreTlsConfig);
         config.worldSize = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE));

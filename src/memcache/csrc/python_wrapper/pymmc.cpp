@@ -250,6 +250,15 @@ void DefineMmcStructModule(py::module_ &m)
              for example host_shm:device_rdma and host_shm:device_rdma:device_urma.
          )pbdoc")
             .def_property(
+                "deployment_mode", [](const local_config &cfg) { return std::string(cfg.deployment_mode); },
+                [](local_config &cfg, const std::string &value) {
+                    SafeCopy(value, cfg.deployment_mode, sizeof(cfg.deployment_mode));
+                },
+                R"pbdoc(
+             Deployment mode options:'in_process': Proxy and memory provider run in the same process,
+             'standalone': Proxy and memory provider run in separate processes.
+         )pbdoc")
+            .def_property(
                 "tag", [](const local_config &cfg) { return std::string(cfg.tag); },
                 [](local_config &cfg, const std::string &value) { SafeCopy(value, cfg.tag, sizeof(cfg.tag)); },
                 R"pbdoc(

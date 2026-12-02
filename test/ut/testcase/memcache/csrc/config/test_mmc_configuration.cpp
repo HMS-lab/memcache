@@ -53,6 +53,7 @@ static local_config CreateLocalConfigWithCurrentDefaults()
     SafeCopy("tcp://127.0.0.1:5000", config.meta_service_url, sizeof(config.meta_service_url));
     SafeCopy("tcp://127.0.0.1:6000", config.config_store_url, sizeof(config.config_store_url));
     SafeCopy("", config.backend_id, sizeof(config.backend_id));
+    SafeCopy("in_process", config.deployment_mode, sizeof(config.deployment_mode));
     SafeCopy("info", config.log_level, sizeof(config.log_level));
     config.world_size = 256UL;
     SafeCopy("host_rdma", config.protocol, sizeof(config.protocol));
@@ -92,6 +93,42 @@ TEST_F(TestMmcConfiguration, NodeLabelBoundaries)
     const auto &key = ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first;
     EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, prefix + "y"));
     EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, std::string("a\0b", 3)));
+}
+
+// 独立部署启动差异：standalone 时协议自动补 host_shm 前缀（LocalService 与 Client 两侧一致）；
+// 显式配置 host_shm:xxx 或 in_process 模式保持原始协议不变。
+TEST_F(TestMmcConfiguration, StandaloneDeploymentPrefixedProtocol)
+{
+    auto config = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("device_rdma", config.protocol, sizeof(config.protocol));
+    SafeCopy("standalone", config.deployment_mode, sizeof(config.deployment_mode));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.Setup(&config));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_STREQ(serviceConfig.dataOpType, "host_shm:device_rdma");
+
+    mmc_client_config_t clientConfigRes{};
+    clientConfig.GetClientConfig(clientConfigRes);
+    EXPECT_STREQ(clientConfigRes.dataOpType, "host_shm:device_rdma");
+
+    auto explicitConfig = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("host_shm:device_rdma", explicitConfig.protocol, sizeof(explicitConfig.protocol));
+    SafeCopy("standalone", explicitConfig.deployment_mode, sizeof(explicitConfig.deployment_mode));
+    ClientConfig explicitClientConfig;
+    ASSERT_TRUE(explicitClientConfig.Setup(&explicitConfig));
+    mmc_local_service_config_t explicitServiceConfig{};
+    explicitClientConfig.GetLocalServiceConfig(explicitServiceConfig);
+    EXPECT_STREQ(explicitServiceConfig.dataOpType, "host_shm:device_rdma");
+
+    auto inProcessConfig = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("device_rdma", inProcessConfig.protocol, sizeof(inProcessConfig.protocol));
+    ClientConfig inProcessClientConfig;
+    ASSERT_TRUE(inProcessClientConfig.Setup(&inProcessConfig));
+    mmc_local_service_config_t inProcessServiceConfig{};
+    inProcessClientConfig.GetLocalServiceConfig(inProcessServiceConfig);
+    EXPECT_STREQ(inProcessServiceConfig.dataOpType, "device_rdma");
 }
 
 TEST_F(TestMmcConfiguration, ValidateTLSConfigTest)

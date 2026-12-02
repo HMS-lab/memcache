@@ -140,6 +140,9 @@ typedef struct {
     // several ranks. Supply a NUL-terminated string of at most PROTOCOL_SIZE - 1 bytes.
     // An empty label falls back to MMC_LOCAL_SERVICE_NODE_LABEL.
     char node_label[PROTOCOL_SIZE];
+
+    // Deployment mode: "in_process"(default), "standalone"
+    char deployment_mode[PROTOCOL_SIZE];
 } local_config;
 
 /**
