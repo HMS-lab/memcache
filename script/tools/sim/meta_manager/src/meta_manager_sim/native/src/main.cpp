@@ -13,16 +13,17 @@ using ock::mmc::Json;
 using ock::mmc::Manager;
 
 namespace {
-constexpr size_t kReadFieldCount = 2;
-constexpr size_t kReadKeyIndex = 0;
+constexpr size_t kReadFieldCount = 3;
+constexpr size_t kReadModelIndex = 0;
 constexpr size_t kReadSizeIndex = 1;
+constexpr size_t kReadNativeKeyIndex = 2;
 } // namespace
 
 int main()
 {
     std::unique_ptr<Manager> manager;
     std::string line;
-    std::string key;
+    std::string nativeKey;
     uint64_t readIndex = 0;
     uint64_t size = 0;
 
@@ -43,15 +44,15 @@ int main()
                 } else if (!manager) {
                     throw std::runtime_error("Initialize first");
                 } else if (operation == "read") {
-                    // Each read is a [key, size] pair supplied by Python
                     for (const auto &read : request.at("reads")) {
-                        if (!read.is_array() || read.size() != kReadFieldCount || !read[kReadKeyIndex].is_string() ||
-                            !read[kReadSizeIndex].is_number_unsigned()) {
-                            throw std::runtime_error("Expected [key, positive size]");
+                        if (!read.is_array() || read.size() != kReadFieldCount || !read[kReadModelIndex].is_string() ||
+                            !read[kReadSizeIndex].is_number_unsigned() || !read[kReadNativeKeyIndex].is_string()) {
+                            throw std::runtime_error("Expected [model, positive size, native key]");
                         }
-                        key = read[kReadKeyIndex].get<std::string>();
+                        const auto &model = read[kReadModelIndex].get_ref<const std::string &>();
                         size = read[kReadSizeIndex].get<uint64_t>();
-                        manager->Access(key, size);
+                        nativeKey = read[kReadNativeKeyIndex].get<std::string>();
+                        manager->Access(nativeKey, size, model);
                         ++readIndex;
                     }
                     reply = manager->Progress();
@@ -80,7 +81,7 @@ int main()
         std::cout << Json{{"ok", false},
                           {"error", error.what()},
                           {"read_index", readIndex},
-                          {"key", key},
+                          {"key", nativeKey},
                           {"size_bytes", size}}
                          .dump()
                   << std::endl;

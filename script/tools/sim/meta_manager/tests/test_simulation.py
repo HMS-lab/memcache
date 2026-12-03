@@ -2,15 +2,13 @@
 # Licensed under Mulan PSL v2. See the repository LICENSE file.
 
 import os
-import subprocess
 from collections.abc import Iterator
-from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
 import pytest
 from pandas import DataFrame, isna
-from pytest import CaptureFixture, MonkeyPatch, TempPathFactory
+from pytest import CaptureFixture, MonkeyPatch
 
 import meta_manager_sim.simulation as simulation
 from meta_manager_sim.config import MetaManagerConfig, RunConfig
@@ -20,60 +18,15 @@ from meta_manager_sim.simulation import _simulate_reads
 
 pytestmark = pytest.mark.native
 BLOCK_SIZE = 4096
-ROOT = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(scope="module")
-def native_key_tool(tmp_path_factory: TempPathFactory) -> Path:
-    executable = tmp_path_factory.mktemp("native-key") / "native_key_test"
-    subprocess.run(
-        [
-            "c++",
-            "-std=c++17",
-            "-I",
-            str(ROOT / "src/meta_manager_sim/native/src"),
-            str(ROOT / "tests/native_key_test.cpp"),
-            "-lcrypto",
-            "-o",
-            str(executable),
-        ],
-        check=True,
-        timeout=30,
-    )
-    return executable
-
-
-@pytest.mark.parametrize(
-    "key,model,prefix",
-    [
-        ("example-model:12", "example-model", "example_model_12_tp_0_pp_0"),
-        ("example_model:12", "example_model", "example_model_12_tp_0_pp_0"),
-        ("org:model:1", "org:model", "org:model_1_tp_0_pp_0"),
-        ("bare", "", "_bare_tp_0_pp_0"),
-        ("módèl-模型:42", "módèl-模型", "módèl_模型_42_tp_0_pp_0"),
-    ],
-)
-def test_native_key_matches_python_format(
-    native_key_tool: Path, key: str, model: str, prefix: str
-) -> None:
-    result = subprocess.run(
-        [native_key_tool, key],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    expected = f"{prefix}_{sha256(prefix.encode('utf-8')).hexdigest()}"
-    assert result.stdout.splitlines() == [model, expected]
 
 
 @pytest.fixture(scope="module")
 def measured_metrics() -> dict[str, DataFrame]:
     reads = [
-        ("org:model:1", 1),
-        ("org:model:1", 1),
-        ("org:model:2", 8192),
-        ("org:model:2", 8192),
+        ("org:model-v2:1", 1),
+        ("org:model_v2:1", 1),
+        ("org:model-v2:2", 8192),
+        ("org:model-v2:2", 8192),
         ("other:1", 131072),
         ("other:1", 131072),
         ("third:1", 4096),
@@ -113,13 +66,21 @@ def test_read_outcomes_and_samples(
     assert (memory["rss_bytes"] > 0).all()
 
 
+# Two model labels that share a native key keep separate summary rows
 def test_prefix_size_and_timing_breakdowns(
     measured_metrics: dict[str, DataFrame], capsys: CaptureFixture[str]
 ) -> None:
     summary = measured_metrics["summary"].iloc[0]
     prefixes = measured_metrics["prefixes"]
-    assert set(prefixes.index) == {"org:model", "other", "third", ""}
-    assert prefixes.at["org:model", "hit_rate"] == 0.5
+    assert set(prefixes.index) == {
+        "org:model-v2",
+        "org:model_v2",
+        "other",
+        "third",
+        "",
+    }
+    assert prefixes.at["org:model-v2", "hit_rate"] == pytest.approx(1 / 3)
+    assert prefixes.at["org:model_v2", "hits"] == 1
     assert prefixes.at["other", "alloc_fail"] == 2
     assert prefixes.at["", "hits"] == 1
     for field in (
@@ -151,9 +112,10 @@ def test_prefix_size_and_timing_breakdowns(
     render_summary(measured_metrics)
     output = capsys.readouterr().out
     assert "33.33%" in output
-    assert "org:model" in output
+    assert "org:model-v2" in output and "org:model_v2" in output
 
 
+# Only detailed replies include timings, and each covers one read
 @pytest.mark.parametrize("detailed", [False, True])
 def test_latency_replies_are_optional_and_drained_per_read(
     detailed: bool,
@@ -164,11 +126,11 @@ def test_latency_replies_are_optional_and_drained_per_read(
     )
     reads = [
         (
-            ("model:1", BLOCK_SIZE),
+            ("model", BLOCK_SIZE, "native-key"),
             {"lookup", "alloc", "write_finish", "evict_check"},
         ),
-        (("model:1", BLOCK_SIZE), {"lookup", "read_finish"}),
-        (("model:large", 131072), {"lookup", "alloc"}),
+        (("model", BLOCK_SIZE, "native-key"), {"lookup", "read_finish"}),
+        (("model", 131072, "large-native-key"), {"lookup", "alloc"}),
     ]
     with NativeProcess(profile=False) as process:
         simulation._initialize_manager(process, config)

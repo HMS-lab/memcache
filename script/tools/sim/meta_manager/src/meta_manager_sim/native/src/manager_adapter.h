@@ -22,7 +22,7 @@ public:
     explicit Manager(const Json &config, bool detailedStats);
     ~Manager();
 
-    void Access(const std::string &key, uint64_t size);
+    void Access(const std::string &nativeKey, uint64_t size, const std::string &model);
 
     Json Progress() const;
     Json TakeLatencies();

@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "mmc_msg_client_meta.h"
-#include "native_key.h"
 #include "ptracer.h"
 #include "standalone_services.h"
 
@@ -130,13 +129,12 @@ void Manager::Close()
 
 // Sequential block access and lease completion
 
-void Manager::Access(const std::string &key, uint64_t size)
+void Manager::Access(const std::string &nativeKey, uint64_t size, const std::string &model)
 {
-    if (key.empty() || size == 0 || size > UINT64_MAX - kPoolBase) {
+    if (nativeKey.empty() || size == 0 || size > UINT64_MAX - kPoolBase) {
         throw std::runtime_error("Invalid key/size");
     }
 
-    const auto [model, nativeKey] = TranslateKey(key);
     MmcMemMetaDesc descriptor;
     auto id = NextId();
     auto before = Clock::now();

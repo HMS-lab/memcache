@@ -27,13 +27,12 @@ src/meta_manager_sim/
     sequential_workload.py      Consecutive keys with one fixed block size
     trace_workload.py           Trace reads with per-model block sizes
     tools/                      Random generator and JSONL trace reader
-  simulation.py                 Replay, measurement history and report windows
+  simulation.py                 Replay, native key translation and reporting
   metrics/                      RSS reading, summaries and plot export
   native/
     build.py                    Incremental standalone CMake build
     native_process.py           Process lifecycle, JSONL IPC and Heaptrack
     src/                        Command loop, manager adapter and local shim
-      native_key.h              Native key formatting and SHA-256
       standalone_services.cpp   Offline KV event and network functions
 examples/                       Bash examples and bundled trace input
 tools/heap_sources.py            Heaptrack peak-memory totals by source location
@@ -54,12 +53,12 @@ defaults can differ from CLI defaults.
   conversation-line component. Seed random workload generation.
 - Sequential workloads read `sequential:0`, `sequential:1`, etc. once each,
   using the same configured byte size for every block.
-- Send workload keys unchanged from Python. The C++ adapter splits at the
-  last colon, derives the model for statistics and translates the key to
-  `MODEL_BLOCK_tp_0_pp_0_HASH` for all MetaManager calls and lease completion.
-  Normalize model-name hyphens to underscores, then compute SHA-256 of
-  `MODEL_BLOCK_tp_0_pp_0` using OpenSSL. Keep native normalization and hashing
-  unchanged; unprefixed workload keys use an empty statistics prefix.
+- Translate workload keys in `simulation.py` before sending reads. Split at
+  the last colon and retain the original model label for prefix statistics.
+  Replace hyphens in the model with underscores, build `MODEL_BLOCK_tp_0_pp_0`,
+  and append `_` plus the lowercase SHA-256 hex digest of its UTF-8 bytes.
+  An unprefixed workload key uses an empty model label. Keep the native key
+  bytes stable for MetaManager calls and lease completion.
 - MetaManager owns placement, alignment, residency and eviction. Resolve reads
   through native `Get`; a hit completes its read lease, and a miss attempts one
   `Alloc`. Use one DRAM backing blob and native random placement without
@@ -74,9 +73,10 @@ defaults can differ from CLI defaults.
   event runtime counts removals at `OnMetaRemoved` after the allocator release.
 - Keep the Python/C++ JSONL fields synchronized. `init` takes `config` and
   `detailed_stats`, returning flat `pid`, `progress`, `pools` and `details`
-  fields. `read` takes `reads=[(key, size)]`, returning counters and, only with
-  detailed stats, `latencies` mapping operation names to lists of nanoseconds.
-  Model parsing belongs to C++, so do not add a separate model IPC field.
+  fields. `read` takes `reads=[(model, size_bytes, native_key)]`, returning
+  counters and, only with detailed stats, `latencies` mapping operation names
+  to lists of nanoseconds. C++ uses the key directly and groups detailed
+  counters by the original model label.
   `snapshot` returns final state, and `stop` shuts down the manager. There is
   no version field or simulator batch-size setting. Snapshot details contain
   prefix and allocation counters, without latency history.
@@ -191,8 +191,7 @@ python -c 'from meta_manager_sim.native.build import build_native; print(build_n
 
 Use this local standalone target, not the repository's full service build.
 The simulator requires the surrounding MemCache checkout, Linux procfs, a
-C++17 compiler, Make/Ninja and OpenSSL development headers/libraries
-(`libssl-dev` on Debian/Ubuntu); it needs no running MetaService or NPU stack.
+C++17 compiler and Make/Ninja. It needs no running MetaService or NPU stack.
 
 ## Formatting
 
@@ -249,12 +248,13 @@ Keep coverage focused:
   aggregation and percentiles from individual latency samples, display
   formatting, public interval printers and the actual coordinates exported in
   plots
+- `test_native_key.py`: exact native key bytes and original model labels for
+  namespaced, bare and Unicode keys
 - `test_simulation.py`: real hits/misses, allocation failures, prefix/size
   breakdowns, per-read timing replies and buffer clearing, disabled timing
   collection, deferred interval reports, partial and exact windows, complete
   measurement history including step zero, unequal pools, both eviction
-  policies, empty workloads and cleanup after an input failure; a small C++
-  harness checks native key conversion against the previous Python format
+  policies, empty workloads and cleanup after an input failure
 - `test_examples.py`: all three Bash examples, trace line selection and plot
   export; all three entrypoints and the Heaptrack tool support help without
   external tools

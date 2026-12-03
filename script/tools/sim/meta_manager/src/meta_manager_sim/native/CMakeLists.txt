@@ -7,7 +7,6 @@ project(meta_manager_sim LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(Python3 COMPONENTS Interpreter)
 find_package(Threads)
 
@@ -58,7 +57,6 @@ target_include_directories(meta_manager_sim_native PRIVATE
 )
 
 target_link_libraries(meta_manager_sim_native PRIVATE
-    OpenSSL::Crypto
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )

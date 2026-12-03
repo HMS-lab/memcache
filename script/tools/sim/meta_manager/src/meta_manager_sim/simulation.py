@@ -3,6 +3,7 @@
 
 from collections.abc import Iterable
 from dataclasses import asdict
+from hashlib import sha256
 from typing import cast
 
 from pandas import DataFrame
@@ -39,6 +40,16 @@ def _initialize_manager(
     )
 
 
+def _translate_key(key: str) -> tuple[str, str]:
+    model, _, block_id = key.rpartition(":")
+
+    # Note: Match the native format byte for byte to preserve shard placement
+    prefix = f"{model.replace('-', '_')}_{block_id}_tp_0_pp_0"
+    digest = sha256(prefix.encode("utf-8")).hexdigest()
+
+    return model, f"{prefix}_{digest}"
+
+
 def _request_reads(
     process: NativeProcess,
     reads: Iterable[tuple[str, int]],
@@ -63,8 +74,9 @@ def _request_reads(
     # Record starting RSS before consuming the workload
     _sample(cast(dict[str, object], snapshot_init["progress"]))
 
-    for reads_completed, read in enumerate(reads, start=1):
-        progress = process.request("read", reads=[read])
+    for reads_completed, (key, size) in enumerate(reads, start=1):
+        model, native_key = _translate_key(key)
+        progress = process.request("read", reads=[(model, size, native_key)])
 
         # Note: Hits and misses produce different sets of timings,
         # so keep one dictionary per read to slice by read count
