@@ -181,7 +181,7 @@ virtual int GetInto(const std::string &key, void *buffer, size_t size, const int
 
 **参数**
 
-- `key`：数据键（长度 < 256字节）。
+- `key`：数据键（长度 <= 256 字节）。
 - `buffer`：目标内存地址。
 - `size`：缓冲区容量。
 - `direct`：数据流向。
@@ -204,7 +204,7 @@ virtual int PutFrom(const std::string &key, void *buffer, size_t size, const int
 
 **参数**
 
-- `key`：数据键（长度 < 256字节）。
+- `key`：数据键（长度 <= 256 字节）。
 - `buffer`：目标内存地址。
 - `size`：缓冲区容量。
 - `direct`：数据流向。
@@ -261,7 +261,7 @@ virtual int IsExist(const std::string &key) = 0;
 
 **参数**
 
-`key`：数据键（长度 < 256字节）。
+`key`：数据键（长度 <= 256 字节）。
 
 **返回值**
 
@@ -281,7 +281,7 @@ virtual KeyInfo GetKeyInfo(const std::string &key, uint32_t flag = 0) = 0;
 
 **参数**
 
-- `key`：数据的键，长度小于256字节。
+- `key`：数据的键，长度 <= 256 字节。
 - `flag`：查询标志，默认值为 `0`。
 
 **返回值**
@@ -314,7 +314,7 @@ virtual std::vector<int> BatchGetInto(const std::vector<std::string> &keys, cons
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `buffers`：目标内存地址列表，必须与keys一一对应。
 - `sizes`：缓冲区容量列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -337,7 +337,7 @@ virtual std::vector<int> BatchPutFrom(const std::vector<std::string> &keys, cons
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `buffers`：目标内存地址列表，必须与keys一一对应。
 - `sizes`：缓冲区容量列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -413,7 +413,7 @@ virtual std::vector<int> BatchIsExist(const std::vector<std::string> &keys) = 0;
 
 **参数**
 
-`keys`：数据键列表（每个键长度 < 256字节）。
+`keys`：数据键列表（每个键长度 <= 256 字节）。
 
 **返回值**
 
@@ -433,7 +433,7 @@ virtual std::vector<KeyInfo> BatchGetKeyInfo(const std::vector<std::string> &key
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `flag`：查询标志，默认值为 `0`。
 
 **返回值**
@@ -459,7 +459,7 @@ virtual int PrefetchKeys(std::vector<std::string> keys, uint8_t srcMedia = MMC_M
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `srcMedia`：源介质类型（`MMC_MEDIA_HBM`=0/`MMC_MEDIA_DRAM`=1/`MMC_MEDIA_SSD`=2），默认 `MMC_MEDIA_SSD`，预留参数。
 - `dstMedia`：目标介质类型，默认 `MMC_MEDIA_DRAM`，预留参数。
 - `flags`：预留标志，必须为 `0`。
@@ -482,7 +482,7 @@ virtual int EvictKeys(std::vector<std::string> keys, uint8_t srcMedia = MMC_MEDI
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `srcMedia`：源介质类型（`MMC_MEDIA_HBM`=0/`MMC_MEDIA_DRAM`=1/`MMC_MEDIA_SSD`=2），默认 `MMC_MEDIA_DRAM`，预留参数。
 - `dstMedia`：目标介质类型，默认 `MMC_MEDIA_SSD`，预留参数。
 - `flags`：预留标志，必须为 `0`。
@@ -504,7 +504,7 @@ virtual std::vector<int> BatchAddLease(const std::vector<std::string> &keys, uin
 
 **参数**
 
-- `keys`：要增加读租约的 key 列表（每个键长度 < 256字节），不能为空。
+- `keys`：要增加读租约的 key 列表（每个键长度 <= 256 字节），不能为空。
 - `leaseTtlMs`：要增加的租约时间，单位为毫秒，默认为 `0`。为 `0` 时使用 meta 侧配置项 `ock.mmc.meta.lease_ttl_ms`。
 
 **返回值**
@@ -532,7 +532,7 @@ virtual int BatchRemoveLease(const std::vector<std::string> &keys) = 0;
 
 **参数**
 
-`keys`：要移除读租约的 key 列表（每个键长度 < 256字节），不能为空。
+`keys`：要移除读租约的 key 列表（每个键长度 <= 256 字节），不能为空。
 
 **返回值**
 
@@ -611,7 +611,7 @@ virtual std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
 
 **参数**
 
-- `keys`：已写入完成的键列表，每个键长度小于256字节。
+- `keys`：已写入完成的键列表，每个键长度 <= 256 字节。
 - `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，MetaService 会移除该 blob）。
 
 **返回值**
@@ -640,7 +640,7 @@ virtual int PutFromLayers(const std::string &key, const std::vector<void *> &buf
 
 **参数**
 
-- `key`：数据键（长度 < 256字节）。
+- `key`：数据键（长度 <= 256 字节）。
 - `buffers`：多层内存地址列表。
 - `sizes`：每层缓冲区容量大小列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -664,7 +664,7 @@ virtual int GetIntoLayers(const std::string &key, const std::vector<void *> &buf
 
 **参数**
 
-- `key`：数据键（长度 < 256字节）。
+- `key`：数据键（长度 <= 256 字节）。
 - `buffers`：多层内存地址列表。
 - `sizes`：每层缓冲区容量大小列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -689,7 +689,7 @@ virtual std::vector<int> BatchPutFromLayers(const std::vector<std::string> &keys
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `buffers`：多层内存地址列表，必须与keys一一对应。
 - `sizes`：每层缓冲区容量大小列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -714,7 +714,7 @@ virtual std::vector<int> BatchGetIntoLayers(const std::vector<std::string> &keys
 
 **参数**
 
-- `keys`：数据键列表（每个键长度 < 256字节）。
+- `keys`：数据键列表（每个键长度 <= 256 字节）。
 - `buffers`：多层内存地址列表，必须与keys一一对应。
 - `sizes`：每层缓冲区容量大小列表，必须与buffers长度一致。
 - `direct`：数据流向。
@@ -812,6 +812,6 @@ virtual int GetLocalServiceId(uint32_t &localServiceId) = 0;
 
 ## 注意事项
 
-- 所有键的长度必须小于256字节。
+- 所有键必须非空且长度 <= 256 字节。
 - 支持同步和异步两种操作模式。
 - 批量操作可以提高处理效率。

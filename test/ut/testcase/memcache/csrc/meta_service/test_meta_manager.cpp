@@ -2778,6 +2778,87 @@ TEST_F(TestMmcMetaManager, BackupReadLeaseReleaseHandlesConcurrentRemoval)
     manager->Stop();
 }
 
+class FinalizeBlobsTest : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        constexpr uint64_t kBaseAddress = SIZE_32K;
+        const MmcLocation location{kRank, MEDIA_DRAM};
+        allocator_ = MmcMakeRef<MmcGlobalAllocator>();
+        ASSERT_EQ(allocator_->Mount(location, {kBaseAddress, SIZE_32K}), MMC_OK);
+        ASSERT_EQ(allocator_->Start(location), MMC_OK);
+    }
+
+    static constexpr uint32_t kRank = 0;
+    static constexpr uint32_t kBlobCount = 1;
+    const AllocOptions options_{SIZE_32K, kBlobCount, MEDIA_DRAM, {kRank}, ALLOC_FORCE_BY_RANK};
+    MmcGlobalAllocatorPtr allocator_;
+};
+
+// A failed rewarm releases its write lease, then finalization frees the REMOVING blob without errors.
+TEST_F(FinalizeBlobsTest, FreesRewarmBlobAfterWriteFailureWithoutErrors)
+{
+    const std::string key = "finalize_failed_rewarm";
+    std::vector<MmcMemBlobPtr> allocated;
+    ASSERT_EQ(allocator_->Alloc(options_, allocated), MMC_OK);
+    ASSERT_EQ(allocated.size(), kBlobCount);
+    const auto &blob = allocated.front();
+    ASSERT_EQ(blob->State(), ALLOCATED);
+    EXPECT_EQ(allocator_->GetFreeSpace(MEDIA_DRAM), 0U);
+
+    MmcMemObjMeta object;
+    std::unique_lock<std::mutex> guard(object.Mutex());
+    ASSERT_EQ(object.AddBlob(blob), MMC_OK);
+    ASSERT_EQ(blob->UpdateState(key, kRank, 0, MMC_ALLOCATED_OK), MMC_OK);
+    ASSERT_TRUE(blob->HasLease(kRank, 0));
+    ASSERT_EQ(blob->UpdateState(key, kRank, 0, MMC_WRITE_FAIL), MMC_OK);
+    ASSERT_EQ(blob->State(), REMOVING);
+    EXPECT_EQ(blob->UseCount(), 0U);
+    auto detached = object.DetachBlobs();
+    guard.unlock();
+    ASSERT_EQ(detached.size(), kBlobCount);
+
+    auto &metrics = MmcMetaMetricManager::GetInstance();
+    const auto rewarmBytesBefore = metrics.GetSnapshot().rewarmBytesCurrent;
+    blob->SetRewarmOrigin();
+    metrics.IncrementRewarmBytesCurrent(blob->Size(), kRank);
+    EXPECT_EQ(metrics.GetSnapshot().rewarmBytesCurrent, rewarmBytesBefore + blob->Size());
+
+    testing::internal::CaptureStdout();
+    object.FinalizeBlobs(key, allocator_, detached, false);
+    const auto output = testing::internal::GetCapturedStdout();
+
+    EXPECT_EQ(output.find("is not in the stateTransTable!"), std::string::npos) << output;
+    EXPECT_EQ(output.find("remove op, meta update failed:"), std::string::npos) << output;
+    EXPECT_EQ(blob->State(), REMOVING);
+    EXPECT_EQ(metrics.GetSnapshot().rewarmBytesCurrent, rewarmBytesBefore);
+    EXPECT_EQ(allocator_->GetFreeSpace(MEDIA_DRAM), SIZE_32K);
+}
+
+// Finalization transitions both READABLE and ALLOCATED blobs to REMOVING and returns their space.
+TEST_F(FinalizeBlobsTest, TransitionsAndFreesReadableAndAllocatedBlobs)
+{
+    const std::string key = "finalize_active_blob";
+    MmcMemObjMeta object;
+    for (const auto state : {READABLE, ALLOCATED}) {
+        SCOPED_TRACE(state);
+        std::vector<MmcMemBlobPtr> blobs;
+        ASSERT_EQ(allocator_->Alloc(options_, blobs), MMC_OK);
+        ASSERT_EQ(blobs.size(), kBlobCount);
+        const auto &blob = blobs.front();
+        if (state == READABLE) {
+            ASSERT_EQ(blob->UpdateState(MMC_WRITE_OK), MMC_OK);
+        }
+        ASSERT_EQ(blob->State(), state);
+        EXPECT_EQ(allocator_->GetFreeSpace(MEDIA_DRAM), 0U);
+
+        object.FinalizeBlobs(key, allocator_, blobs, false);
+
+        EXPECT_EQ(blob->State(), REMOVING);
+        EXPECT_EQ(allocator_->GetFreeSpace(MEDIA_DRAM), SIZE_32K);
+    }
+}
+
 // PromoteKey on non-existent key returns MMC_UNMATCHED_KEY
 TEST_F(TestMmcMetaManager, PromoteKey_NonExistentKey_ReturnsUnmatchedKey)
 {

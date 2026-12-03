@@ -233,7 +233,7 @@ int32_t mmcc_put(const char *key, mmc_buffer *buf, mmc_put_options options, uint
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`：数据的键，长度 <= 256 字节。
 - `buf`：要放入的数据缓冲区。
 - `options`：放置操作的选项。
 - `flags`：可选标志，保留字段。
@@ -255,7 +255,7 @@ int32_t mmcc_get(const char *key, mmc_buffer *buf, uint32_t flags);
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`：数据的键，长度 <= 256 字节。
 - `buf`：存储获取数据的缓冲区。
 - `flags`：可选标志，保留字段。
 
@@ -276,7 +276,7 @@ int32_t mmcc_query(const char *key, mmc_data_info *info, uint32_t flags);
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`：数据的键，长度 <= 256 字节。
 - `info`：存储数据信息的结构体。
 - `flags`：可选标志，保留字段。
 
@@ -332,7 +332,7 @@ key 在内存层（HBM/DRAM）存在可读副本，或仅存于 SSD，均判定�
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`：数据的键，长度 <= 256 字节。
 - `flags`：可选标志，保留字段。
 
 **返回值**
@@ -353,7 +353,7 @@ int32_t mmcc_batch_query(const char **keys, size_t keys_count, mmc_data_info *in
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `info`：输出的键的 Blob 信息。
 - `flags`：操作标志。
@@ -375,7 +375,7 @@ int32_t mmcc_batch_add_lease(const char **keys, uint32_t keys_count, uint64_t le
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `lease_ttl_ms`：要增加的租约时间，单位为毫秒；为 `0` 时使用 MetaService 配置的默认租期。
 - `results`：每个增加租约操作的结果，`0` 表示成功，其他值表示失败。
@@ -397,7 +397,7 @@ int32_t mmcc_batch_remove_lease(const char **keys, uint32_t keys_count);
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 
 **返回值**
@@ -418,7 +418,7 @@ int32_t mmcc_batch_malloc(const char **keys, uint32_t keys_count, const size_t *
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `sizes`：每个 key 对应的 GVA blob 大小。
 - `options`：申请 GVA blob 的选项。
@@ -478,7 +478,7 @@ int32_t mmcc_batch_write_finish(const char **keys, uint32_t keys_count,
 
 **参数**
 
-- `keys`：已写入完成的键列表，每个键长度小于256个字节。
+- `keys`：已写入完成的键列表，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，MetaService 会移除该 blob）。
 - `outResults`：与 `keys` 等长的输出数组，每个元素为 MetaService 对该键的实际更新结果。
@@ -532,7 +532,7 @@ int32_t mmcc_batch_exist(const char **keys, uint32_t keys_count, int32_t *exist_
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `exist_results`：输出的存在状态数组，由调用方分配，长度不小于 `keys_count`；每个元素取值如下：
     - `MMC_OK`（`0`）：存在
@@ -558,7 +558,7 @@ int32_t mmcc_prefetch_keys(const char **keys, uint32_t keys_count, uint16_t src_
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `src_media`：源介质类型（`MMC_MEDIA_HBM`/`MMC_MEDIA_DRAM`/`MMC_MEDIA_SSD`），默认行为传 `MMC_MEDIA_SSD`，预留参数。
 - `dst_media`：目标介质类型，默认行为传 `MMC_MEDIA_DRAM`，预留参数。
@@ -582,7 +582,7 @@ int32_t mmcc_evict_keys(const char **keys, uint32_t keys_count, uint16_t src_med
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`：数据键数组，每个键长度 <= 256 字节。
 - `keys_count`：键的数量。
 - `src_media`：源介质类型（`MMC_MEDIA_HBM`/`MMC_MEDIA_DRAM`/`MMC_MEDIA_SSD`），默认行为传 `MMC_MEDIA_DRAM`，预留参数。
 - `dst_media`：目标介质类型，默认行为传 `MMC_MEDIA_SSD`，预留参数。
@@ -606,7 +606,7 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
 
 **参数**
 
-- `keys`：数据对象的键数组，每个键长度小于256个字节。
+- `keys`：数据对象的键数组，每个键长度 <= 256 字节。
 - `keys_count`：数组中键的数量。
 - `bufs`：要放入的数据缓冲区数组。
 - `options`：批量放置操作的选项。
@@ -630,7 +630,7 @@ int32_t mmcc_batch_get(const char **keys, uint32_t keys_count, mmc_buffer *bufs,
 
 **参数**
 
-- `keys`：数据对象的键数组，每个键长度小于256个字节。
+- `keys`：数据对象的键数组，每个键长度 <= 256 字节。
 - `keys_count`：数组中键的数量。
 - `bufs`：存储检索数据的数据缓冲区数组。
 - `flags`：可选标志，保留字段。
@@ -864,5 +864,5 @@ TLS配置结构体，包含以下字段：
 ## 注意事项
 
 - 推荐调用顺序：`mmc_setup` -> `mmc_init` -> 数据读写接口 -> `mmc_uninit`。
-- 所有键的长度必须小于256字节。
+- 所有键必须非空且长度 <= 256 字节。
 - 批量操作可以提高处理效率。
