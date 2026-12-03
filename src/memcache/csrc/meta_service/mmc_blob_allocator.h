@@ -55,10 +55,33 @@ public:
     ~MmcBlobAllocator() override = default;
 
     static MmcRef<MmcBlobAllocator> Create(const MmcLocation &loc, const MmcLocalMemlInitInfo &info,
-                                           bool enableMaxValueMode, std::atomic<uint64_t> *maxAlignedSize);
+                                           bool enableMaxValueMode, std::atomic<uint64_t> *maxAlignedSize,
+                                           bool enableSlabMode = false);
 
     virtual bool CanAlloc(uint64_t blobSize);
+    virtual bool IsFragmentedFor(uint64_t alignedSize)
+    {
+        return GetMaxContiguousFreeSize() < alignedSize;
+    }
     virtual MmcMemBlobPtr Alloc(uint64_t blobSize);
+    // Każda pozycja odpowiada jednemu żądaniu. nullptr oznacza błąd tej pozycji.
+    virtual std::vector<MmcMemBlobPtr> AllocBatch(const std::vector<uint64_t> &sizes)
+    {
+        std::vector<MmcMemBlobPtr> result(sizes.size());
+        try {
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                result[i] = Alloc(sizes[i]);
+            }
+        } catch (...) {
+            for (const auto &blob : result) {
+                if (blob != nullptr) {
+                    Release(blob);
+                }
+            }
+            throw;
+        }
+        return result;
+    }
     virtual Result Release(const MmcMemBlobPtr &blob);
     virtual Result BuildFromBlobs(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList);
 
@@ -81,7 +104,7 @@ public:
         started_ = true;
         spinlock_.unlock();
     }
-    void Stop()
+    virtual void Stop()
     {
         spinlock_.lock();
         started_ = false;
@@ -89,19 +112,22 @@ public:
     }
     bool CanUnmount()
     {
-        return allocatedSize_ == 0;
+        return __atomic_load_n(&allocatedSize_, __ATOMIC_RELAXED) == 0;
     }
 
     std::pair<uint64_t, uint64_t> GetUsageInfo()
     {
-        return std::make_pair(capacity_, allocatedSize_);
+        uint64_t alloc = __atomic_load_n(&allocatedSize_, __ATOMIC_RELAXED);
+        return std::make_pair(capacity_, alloc);
     }
 
     // 实时内部碎片 = 已切块总量 (含对齐/max模式放大) - 活跃blob逻辑请求字节之和
-    uint64_t GetFragmentationBytes() const
+    virtual uint64_t GetFragmentationBytes() const
     {
         spinlock_.lock();
-        uint64_t internalFragBytes = allocatedSize_ - requestedSize_;
+        uint64_t alloc = __atomic_load_n(&allocatedSize_, __ATOMIC_RELAXED);
+        uint64_t req = __atomic_load_n(&requestedSize_, __ATOMIC_RELAXED);
+        uint64_t internalFragBytes = (alloc >= req) ? (alloc - req) : 0;
         spinlock_.unlock();
         return internalFragBytes;
     }
@@ -113,7 +139,7 @@ public:
         info["medium"] = MediumTypeToString(mediaType_);
         info["bmAddr"] = bmAddr_;
         info["capacity"] = capacity_;
-        info["allocatedSize"] = allocatedSize_;
+        info["allocatedSize"] = __atomic_load_n(&allocatedSize_, __ATOMIC_RELAXED);
         info["fragmentationBytes"] = GetFragmentationBytes();
         return info;
     }
@@ -130,7 +156,7 @@ protected:
     std::map<uint64_t, uint64_t> addressTree_;
     std::set<SpaceRange, RangeSizeFirst> sizeTree_;
 
-    volatile bool started_ = false;
+    std::atomic<bool> started_ = false;
     uint64_t allocatedSize_ = 0;
     uint64_t requestedSize_ = 0; // 活跃blob逻辑请求字节之和 (Alloc增/Release减/恢复回填)，用于实时内部碎片统计
     bool enableMaxValueMode_ = false;
@@ -138,13 +164,6 @@ protected:
 
     mutable Spinlock spinlock_; // mutable：const 查询接口 (GetInfo/GetFragmentationBytes) 内部加锁
 };
-
-inline MmcRef<MmcBlobAllocator> MmcBlobAllocator::Create(const MmcLocation &loc, const MmcLocalMemlInitInfo &info,
-                                                         bool enableMaxValueMode, std::atomic<uint64_t> *maxAlignedSize)
-{
-    return MmcMakeRef<MmcBlobAllocator>(loc.rank_, loc.mediaType_, info.bmAddr_, info.capacity_, enableMaxValueMode,
-                                        maxAlignedSize);
-}
 
 using MmcBlobAllocatorPtr = MmcRef<MmcBlobAllocator>;
 
