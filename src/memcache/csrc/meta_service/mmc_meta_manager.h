@@ -482,8 +482,9 @@ public:
     /**
      * @brief Clean SSD blobs of a rank from the meta container
      * @param rank [in] rank whose SSD blobs should be removed
+     * @param deadRank [in] skip lease waits when cleaning up a disconnected rank
      */
-    Result CleanSsdBlobs(uint32_t rank);
+    Result CleanSsdBlobs(uint32_t rank, bool deadRank = false);
 
     /**
      * @brief Get all segment info: rank, medium, size, used size...

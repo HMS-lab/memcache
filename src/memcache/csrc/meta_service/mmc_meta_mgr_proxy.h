@@ -164,9 +164,9 @@ public:
         return ret;
     }
 
-    Result CleanSsdBlobs(uint32_t rank)
+    Result CleanSsdBlobs(uint32_t rank, bool deadRank = false)
     {
-        return metaMangerPtr_->CleanSsdBlobs(rank);
+        return metaMangerPtr_->CleanSsdBlobs(rank, deadRank);
     }
 
     // rank registry：LocalService 注册的 rank 描述（node_label / backend_id / 介质 / storage）

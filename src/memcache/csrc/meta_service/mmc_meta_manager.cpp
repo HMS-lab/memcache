@@ -2409,15 +2409,14 @@ Result MmcMetaManager::BatchLookupStorage(const std::vector<std::string> &keys, 
     return MMC_OK;
 }
 
-Result MmcMetaManager::CleanSsdBlobs(uint32_t rank)
+Result MmcMetaManager::CleanSsdBlobs(uint32_t rank, bool deadRank)
 {
-    // 未注册 storage 的 rank 不可能持有 SSD blob；RemoveBlobs 内部是 EraseIf 全表扫描，
-    // key 规模大时单次可达数十秒，这里必须短路，否则 0G rank 断链也会扫全表。
+    // 未注册 storage 的 rank 不持有 SSD blob，跳过 EraseIf 全表扫描。
     if (!IsSsdAvailable(rank)) {
         MMC_LOG_DEBUG("CleanSsdBlobs skip, rank=" << rank << " has no SSD registered");
         return MMC_OK;
     }
-    return RemoveBlobs(rank, MEDIA_SSD);
+    return deadRank ? RemoveBlobsForDeadRank(rank, MEDIA_SSD) : RemoveBlobs(rank, MEDIA_SSD);
 }
 
 nlohmann::json MmcMetaManager::GetAllSegmentInfo() const

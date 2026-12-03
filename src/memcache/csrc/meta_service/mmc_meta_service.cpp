@@ -355,10 +355,8 @@ Result MmcMetaService::ClearResource(uint32_t rank)
     // SSD 数据由 UBS IO 管理，未注册为 allocator segment；断链时需单独清理容器中的 SSD blob。
     // 必须在下面的 media 反注册之前执行：Unmount 成功时会移除 rank 的存储记录，
     // 若放在之后，CleanSsdBlobs 里的 IsSsdAvailable 恒为 false，SSD blob 元数据将永久残留。
-    // 注意：CleanSsdBlobs 内部会调用 RemoveBlobs -> EraseIf 做全表扫描，key 规模大时非常慢，
-    // 其内部已按 rank 是否注册过 storage 短路：未开 SSD 时这里几乎是零开销。
     if (metaMgrProxy_ != nullptr) {
-        Result ret = metaMgrProxy_->CleanSsdBlobs(rank);
+        Result ret = metaMgrProxy_->CleanSsdBlobs(rank, true);
         if (ret != MMC_OK) {
             MMC_LOG_WARN("Clean SSD blobs failed for rank=" << rank << ", ret=" << ret);
         }
