@@ -243,6 +243,7 @@ struct MmcMetaMetricSnapshot {
     uint64_t unmountFailureCount{0};
     // internal global counters
     uint64_t evictCount{0};              // total eviction operations
+    uint64_t leaseWaitTimeoutCount{0};   // removals that waited until an active lease timed out
     uint64_t rewarmCount{0};             // total rewarm operations (SSD->DRAM)
     uint64_t rewarmFailCount{0};         // failed rewarm operations
     uint64_t getHitDramCount{0};         // Get requests served from DRAM
@@ -308,6 +309,10 @@ public:
     void IncrementEvictCounter()
     {
         evictCounter_++;
+    }
+    void IncrementLeaseWaitTimeoutCounter()
+    {
+        leaseWaitTimeoutCounter_++;
     }
     void IncrementLocalFirstFallbackCounter()
     {
@@ -503,6 +508,7 @@ private:
     prometheus::simpleapi::counter_metric_t unmountSuccessCounter_;
     prometheus::simpleapi::counter_metric_t unmountFailureCounter_;
     prometheus::simpleapi::counter_metric_t evictCounter_;
+    prometheus::simpleapi::counter_metric_t leaseWaitTimeoutCounter_;
     prometheus::simpleapi::counter_metric_t rewarmCounter_;
     prometheus::simpleapi::counter_metric_t rewarmFailCounter_;
     prometheus::simpleapi::counter_metric_t getHitDramCounter_;

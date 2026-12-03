@@ -52,6 +52,35 @@ struct MmcMetaChangeCallbacks {
     ClearedCallback cleared;
 };
 
+struct CapacityEvictionStats {
+    uint64_t attemptCount{0};
+    uint64_t lockTimeoutCount{0};
+    uint64_t prefixCandidatePopCount{0};
+    uint64_t prefixHeapInspectionCount{0};
+    uint64_t prefixCandidateInvalidCount{0};
+    uint64_t prefixCandidateRequeueCount{0};
+    uint64_t prefixReleaseAttemptCount{0};
+    uint64_t prefixReleaseSuccessCount{0};
+    uint64_t lruReleaseAttemptCount{0};
+    uint64_t lruReleaseSuccessCount{0};
+    uint64_t missingKeyCount{0};
+    uint64_t rankMediaMismatchCount{0};
+    uint64_t activeWriteLeaseCount{0};
+    uint64_t activeReadLeaseCount{0};
+    uint64_t blobReleaseFailureCount{0};
+    uint64_t successfulReleaseCount{0};
+    uint64_t otherErrorCount{0};
+    uint64_t totalDurationUs{0};
+    uint64_t prefixDurationUs{0};
+    uint64_t lruDurationUs{0};
+    uint64_t heapPopDurationUs{0};
+    uint64_t candidateValidationDurationUs{0};
+    uint64_t candidateRequeueDurationUs{0};
+    uint64_t forceReleaseDurationUs{0};
+    uint64_t evictionCallbackCount{0};
+    uint64_t evictionCallbackDurationUs{0};
+};
+
 struct MmcMemMetaDesc {
     uint16_t prot_{0};
     uint8_t priority_{0};
@@ -271,6 +300,8 @@ public:
     {
         return prefixTreeIndex_.GetStats();
     }
+
+    CapacityEvictionStats GetCapacityEvictionStats() const;
 
     // Actual Remove outcome, allowing REST and other callers to count real behavior rather than infer from request
     // flags.
@@ -616,8 +647,8 @@ private:
 
     // 同步执行删除列表（FreeBlobs + removed 回调）。仅在异步入队失败时兜底调用，
     // 契约：调用方必须已持有 meta->Mutex()
-    void DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
-                       bool triggerSsdPreFree);
+    Result DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
+                         bool triggerSsdPreFree);
 
     // 发布 KV 事件。内部自行加 changeCallbacks_.mutex 并判空，调用方不得再持有该锁。
     // 契约：不要在持有 meta->Mutex() 时调用（外部回调可能阻塞）。
@@ -667,9 +698,21 @@ private:
      * @param key         [in] 待释放的 key
      * @param media       [in] 源介质类型
      * @param targetRanks [in] 目标 rank 列表（碎片化 rank），仅释放这些 rank 上的 blob
-     * @return true 表示已成功释放；key 不存在、目标 rank 无可释放 READABLE blob 或有活跃租约时返回 false
+     * @return Detailed release result used by capacity-eviction diagnostics and fallback decisions.
      */
-    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks);
+    enum class ForceReleaseResult : uint8_t {
+        SUCCESS = 0,
+        MISSING_KEY,
+        RANK_MEDIA_MISMATCH,
+        ACTIVE_WRITE_LEASE,
+        ACTIVE_READ_LEASE,
+        BLOB_RELEASE_FAILURE,
+        OTHER_ERROR,
+    };
+
+    ForceReleaseResult ForceReleaseKey(const std::string &key, MediaType media,
+                                       const std::vector<uint32_t> &targetRanks);
+    void RecordForceReleaseResult(ForceReleaseResult result);
 
     /**
      * @brief 单个介质上的碎片整理式淘汰（异步任务内执行）：对同步检测传入的
@@ -737,7 +780,8 @@ private:
     // Capacity exhaustion at the lowest mounted tier cannot be recovered by asynchronous move-down eviction before
     // the current allocation returns. Release eligible cache entries synchronously and retry this single allocation.
     // Fragmentation and multi-tier move-down continue to use their existing paths.
-    Result AllocWithCapacityEvict(const AllocOptions &allocOpt, MediaType media, Result originRet,
+    Result AllocWithCapacityEvict(const AllocOptions &allocOpt, MediaType media,
+                                  const std::vector<uint32_t> &targetRanks, Result originRet,
                                   std::vector<MmcMemBlobPtr> &blobs);
 
     EvictResult EvictRemoveSrc(const std::string &key, const MmcMemObjMetaPtr &objMeta,
@@ -880,6 +924,32 @@ private:
     MmcGlobalAllocatorPtr globalAllocator_;
     PrefixTreeIndex prefixTreeIndex_;
     mutable std::atomic<uint64_t> prefixTreeMetricUpdateCount_{0};
+    std::atomic<uint64_t> capacityEvictionAttemptCount_{0};
+    std::atomic<uint64_t> capacityEvictionLockTimeoutCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidatePopCount_{0};
+    std::atomic<uint64_t> capacityPrefixHeapInspectionCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidateInvalidCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidateRequeueCount_{0};
+    std::atomic<uint64_t> capacityPrefixReleaseAttemptCount_{0};
+    std::atomic<uint64_t> capacityPrefixReleaseSuccessCount_{0};
+    std::atomic<uint64_t> capacityLruReleaseAttemptCount_{0};
+    std::atomic<uint64_t> capacityLruReleaseSuccessCount_{0};
+    std::atomic<uint64_t> forceReleaseMissingKeyCount_{0};
+    std::atomic<uint64_t> forceReleaseRankMediaMismatchCount_{0};
+    std::atomic<uint64_t> forceReleaseActiveWriteLeaseCount_{0};
+    std::atomic<uint64_t> forceReleaseActiveReadLeaseCount_{0};
+    std::atomic<uint64_t> forceReleaseBlobFailureCount_{0};
+    std::atomic<uint64_t> forceReleaseSuccessCount_{0};
+    std::atomic<uint64_t> forceReleaseOtherErrorCount_{0};
+    std::atomic<uint64_t> capacityEvictionTotalDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictionPrefixDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictionLruDurationUs_{0};
+    std::atomic<uint64_t> capacityHeapPopDurationUs_{0};
+    std::atomic<uint64_t> capacityCandidateValidationDurationUs_{0};
+    std::atomic<uint64_t> capacityCandidateRequeueDurationUs_{0};
+    std::atomic<uint64_t> capacityForceReleaseDurationUs_{0};
+    std::atomic<uint64_t> evictionCallbackCount_{0};
+    std::atomic<uint64_t> evictionCallbackDurationUs_{0};
     // Associates the PrefixTreeIndex generation with the exact metadata object. This prevents a delayed removal for an
     // old object from deleting a recreated key's index node.
     mutable std::mutex prefixTreeRegistrationMutex_;

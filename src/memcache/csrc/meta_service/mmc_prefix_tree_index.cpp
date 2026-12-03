@@ -218,19 +218,24 @@ Result PrefixTreeIndex::RemoveIfGeneration(const std::string &key, uint64_t gene
     return MMC_OK;
 }
 
-bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate)
+bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate, size_t maxHeapPops, size_t *heapPops)
 {
     candidate = {};
-    while (true) {
+    size_t inspected = 0;
+    while (inspected < maxHeapPops) {
         HeapEntry entry;
         {
             std::lock_guard<std::mutex> lock(heapMutex_);
             if (heap_.empty()) {
+                if (heapPops != nullptr) {
+                    *heapPops = inspected;
+                }
                 return false;
             }
             entry = heap_.top();
             heap_.pop();
             heapPopCount_.fetch_add(1, std::memory_order_relaxed);
+            ++inspected;
         }
 
         PrefixTreeCandidate refreshedCandidate;
@@ -265,8 +270,15 @@ bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate)
             continue;
         }
         leafCandidateCount_.fetch_add(1, std::memory_order_relaxed);
+        if (heapPops != nullptr) {
+            *heapPops = inspected;
+        }
         return true;
     }
+    if (heapPops != nullptr) {
+        *heapPops = inspected;
+    }
+    return false;
 }
 
 void PrefixTreeIndex::RequeueCandidate(const PrefixTreeCandidate &candidate)

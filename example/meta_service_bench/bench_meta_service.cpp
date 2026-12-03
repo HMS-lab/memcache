@@ -381,6 +381,7 @@ struct ProcessResult {
 struct MetaServiceMetricsResult {
     int valid;
     uint64_t evictCount;
+    uint64_t leaseWaitTimeoutCount;
     uint64_t prefixTreeNodeCount;
     uint64_t prefixTreeOrphanCount;
     uint64_t prefixTreeStaleHeapPopCount;
@@ -394,6 +395,7 @@ struct MetaServiceMetricsResult {
     uint64_t prefixEvictionAttemptCount;
     uint64_t prefixEvictionSuccessCount;
     uint64_t prefixEvictionLruFallbackCount;
+    CapacityEvictionStats capacityEviction;
 };
 
 inline double NowUs();
@@ -730,7 +732,8 @@ void PrintDirectMetaServiceMetrics(const MetaServiceMetricsResult &metrics)
         return;
     }
     std::cout << "\n========== MetaService Metrics (direct final snapshot) ==========\n"
-              << "Eviction: operations=" << metrics.evictCount << "\n"
+              << "Eviction: operations=" << metrics.evictCount
+              << ", lease_wait_timeouts=" << metrics.leaseWaitTimeoutCount << "\n"
               << "Prefix tree: nodes=" << metrics.prefixTreeNodeCount << ", orphans="
               << metrics.prefixTreeOrphanCount << ", stale_heap_pops=" << metrics.prefixTreeStaleHeapPopCount
               << " (invalid=" << metrics.prefixTreeStaleHeapInvalidationCount
@@ -742,7 +745,33 @@ void PrintDirectMetaServiceMetrics(const MetaServiceMetricsResult &metrics)
               << ", leaf_candidates=" << metrics.prefixTreeLeafCandidateCount << "\n"
               << "Prefix eviction: attempts=" << metrics.prefixEvictionAttemptCount
               << ", successes=" << metrics.prefixEvictionSuccessCount
-              << ", lru_fallbacks=" << metrics.prefixEvictionLruFallbackCount << "\n";
+              << ", lru_fallbacks=" << metrics.prefixEvictionLruFallbackCount << "\n"
+              << "Capacity eviction: attempts=" << metrics.capacityEviction.attemptCount
+              << ", lock_timeouts=" << metrics.capacityEviction.lockTimeoutCount
+              << ", prefix_popped=" << metrics.capacityEviction.prefixCandidatePopCount
+              << ", prefix_heap_inspections=" << metrics.capacityEviction.prefixHeapInspectionCount
+              << ", prefix_invalid=" << metrics.capacityEviction.prefixCandidateInvalidCount
+              << ", prefix_requeued=" << metrics.capacityEviction.prefixCandidateRequeueCount
+              << ", prefix_release_attempts=" << metrics.capacityEviction.prefixReleaseAttemptCount
+              << ", prefix_release_successes=" << metrics.capacityEviction.prefixReleaseSuccessCount
+              << ", lru_release_attempts=" << metrics.capacityEviction.lruReleaseAttemptCount
+              << ", lru_release_successes=" << metrics.capacityEviction.lruReleaseSuccessCount << "\n"
+              << "Force release: missing=" << metrics.capacityEviction.missingKeyCount
+              << ", rank_media_mismatch=" << metrics.capacityEviction.rankMediaMismatchCount
+              << ", active_write_lease=" << metrics.capacityEviction.activeWriteLeaseCount
+              << ", active_read_lease=" << metrics.capacityEviction.activeReadLeaseCount
+              << ", blob_release_failure=" << metrics.capacityEviction.blobReleaseFailureCount
+              << ", success=" << metrics.capacityEviction.successfulReleaseCount
+              << ", other_error=" << metrics.capacityEviction.otherErrorCount << "\n"
+              << "Capacity eviction time(us): total=" << metrics.capacityEviction.totalDurationUs
+              << ", prefix=" << metrics.capacityEviction.prefixDurationUs
+              << ", lru=" << metrics.capacityEviction.lruDurationUs
+              << ", heap_pop=" << metrics.capacityEviction.heapPopDurationUs
+              << ", validation=" << metrics.capacityEviction.candidateValidationDurationUs
+              << ", requeue=" << metrics.capacityEviction.candidateRequeueDurationUs
+              << ", force_release=" << metrics.capacityEviction.forceReleaseDurationUs << "\n"
+              << "Eviction callback: count=" << metrics.capacityEviction.evictionCallbackCount
+              << ", time_us=" << metrics.capacityEviction.evictionCallbackDurationUs << "\n";
 }
 
 Result RegisterMockBm(MetaNetClient &client, uint32_t rank, uint64_t gva, uint64_t capacity)
@@ -1360,6 +1389,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
             const MmcMetaMetricSnapshot metrics = MmcMetaMetricManager::GetInstance().GetSnapshot();
             const PrefixTreeIndexStats prefixStats = metaMgrProxy->GetMetaManager()->GetPrefixTreeIndexStats();
             metricsResult->evictCount = metrics.evictCount;
+            metricsResult->leaseWaitTimeoutCount = metrics.leaseWaitTimeoutCount;
             metricsResult->prefixTreeNodeCount = prefixStats.nodeCount;
             metricsResult->prefixTreeOrphanCount = prefixStats.orphanCount;
             metricsResult->prefixTreeStaleHeapPopCount = prefixStats.staleHeapPopCount;
@@ -1373,6 +1403,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
             metricsResult->prefixEvictionAttemptCount = metrics.prefixEvictionAttemptCount;
             metricsResult->prefixEvictionSuccessCount = metrics.prefixEvictionSuccessCount;
             metricsResult->prefixEvictionLruFallbackCount = metrics.prefixEvictionLruFallbackCount;
+            metricsResult->capacityEviction = metaMgrProxy->GetMetaManager()->GetCapacityEvictionStats();
             metricsResult->valid = 1;
         }
     }

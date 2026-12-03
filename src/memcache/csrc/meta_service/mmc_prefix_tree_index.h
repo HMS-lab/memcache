@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <limits>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -94,7 +95,9 @@ public:
     // Returns the globally oldest ready candidate leaf after validating its lazy-heap generation and access sequence.
     // No index lock is held when this method returns, so callers must validate the real metadata before acting on the
     // candidate.
-    bool PopLeafCandidate(PrefixTreeCandidate &candidate);
+    bool PopLeafCandidate(PrefixTreeCandidate &candidate,
+                          size_t maxHeapPops = std::numeric_limits<size_t>::max(),
+                          size_t *heapPops = nullptr);
 
     // Requeues a candidate that was not evicted after an external metadata/lease validation. The entry is restored only
     // if it still represents the same ready leaf.

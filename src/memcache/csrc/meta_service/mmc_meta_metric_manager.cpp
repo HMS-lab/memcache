@@ -107,6 +107,8 @@ MmcMetaMetricManager::MmcMetaMetricManager()
       unmountSuccessCounter_("memcache_unmount_successes_total", "Total number of Unmount successes"),
       unmountFailureCounter_("memcache_unmount_failures_total", "Total number of Unmount failures"),
       evictCounter_("memcache_evict_operations_total", "Total number of eviction operations"),
+      leaseWaitTimeoutCounter_("memcache_lease_wait_timeouts_total",
+                               "Total number of removals that waited until a lease timed out"),
       rewarmCounter_("memcache_rewarm_total", "Total number of SSD->DRAM rewarm operations"),
       rewarmFailCounter_("memcache_rewarm_failed_total", "Total number of failed SSD->DRAM rewarm operations"),
       getHitDramCounter_("memcache_get_hits_dram_total", "Total number of Get hits served from DRAM"),
@@ -193,6 +195,7 @@ MmcMetaMetricSnapshot MmcMetaMetricManager::GetSnapshot() const
     snapshot.unmountSuccessCount = static_cast<uint64_t>(unmountSuccessCounter_.value());
     snapshot.unmountFailureCount = static_cast<uint64_t>(unmountFailureCounter_.value());
     snapshot.evictCount = static_cast<uint64_t>(evictCounter_.value());
+    snapshot.leaseWaitTimeoutCount = static_cast<uint64_t>(leaseWaitTimeoutCounter_.value());
     snapshot.rewarmCount = static_cast<uint64_t>(rewarmCounter_.value());
     snapshot.rewarmFailCount = static_cast<uint64_t>(rewarmFailCounter_.value());
     snapshot.getHitDramCount = static_cast<uint64_t>(getHitDramCounter_.value());

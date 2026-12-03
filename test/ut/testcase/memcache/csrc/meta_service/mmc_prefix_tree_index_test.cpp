@@ -193,6 +193,29 @@ TEST(MmcPrefixTreeIndexTest, RefreshesQueuedLeafAfterTouchWithoutAccumulatingSta
     EXPECT_EQ(stats.heapPopCount, 2U);
 }
 
+TEST(MmcPrefixTreeIndexTest, BoundsHeapRefreshWorkWhenRequested)
+{
+    constexpr size_t nodeCount = 32U;
+    constexpr size_t heapPopLimit = 8U;
+    PrefixTreeIndex index;
+    uint64_t generation = 0;
+    for (size_t nodeIndex = 0; nodeIndex < nodeCount; ++nodeIndex) {
+        const std::string key = "bounded_leaf_" + std::to_string(nodeIndex);
+        RegisterNode(index, key, "");
+        ASSERT_EQ(index.MarkReady(key, generation), MMC_OK);
+    }
+    for (size_t nodeIndex = 0; nodeIndex < nodeCount; ++nodeIndex) {
+        const std::string key = "bounded_leaf_" + std::to_string(nodeIndex);
+        ASSERT_EQ(index.Touch(key), MMC_OK);
+    }
+
+    PrefixTreeCandidate candidate;
+    size_t heapPops = 0;
+    EXPECT_FALSE(index.PopLeafCandidate(candidate, heapPopLimit, &heapPops));
+    EXPECT_EQ(heapPops, heapPopLimit);
+    EXPECT_EQ(index.GetStats().heapPopCount, heapPopLimit);
+}
+
 TEST(MmcPrefixTreeIndexTest, UpdatesChildHintWhenChildIsRemoved)
 {
     PrefixTreeIndex index;
