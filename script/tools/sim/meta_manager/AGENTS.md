@@ -34,6 +34,7 @@ src/meta_manager_sim/
     native_process.py           Process lifecycle, JSONL IPC and Heaptrack
     src/                        Command loop, manager adapter and local shim
       native_key.h              Native key formatting and SHA-256
+      standalone_services.cpp   Offline KV event and network functions
 examples/                       Bash examples and bundled trace input
 tools/heap_sources.py            Heaptrack peak-memory totals by source location
 tests/                          Pytest unit and native integration tests
@@ -66,10 +67,11 @@ defaults can differ from CLI defaults.
   Do not maintain a separate Python cache or estimate native allocation sizes.
 - Complete read/write leases with the original operation ID and the location
   returned by C++. After each successful allocation/write, call the eviction
-  check exactly once and wait for native completion, including removal callbacks.
+  check exactly once and wait for native completion, including queued blob releases.
   Pass watermarks unchanged; never force occupancy below the low watermark.
   Preserve the completion check: eviction must be idle and `alloc_ok` must equal
-  cached keys plus completed removal callbacks in this one-blob model.
+  cached keys plus completed removals in this one-blob model. The offline KV
+  event runtime counts removals at `OnMetaRemoved` after the allocator release.
 - Keep the Python/C++ JSONL fields synchronized. `init` takes `config` and
   `detailed_stats`, returning flat `pid`, `progress`, `pools` and `details`
   fields. `read` takes `reads=[(key, size)]`, returning counters and, only with
@@ -102,7 +104,7 @@ defaults can differ from CLI defaults.
 - `lookup` timings cover all reads and `alloc` covers every miss, including
   failed allocations. `read_finish` covers hits, `write_finish` covers
   successful allocations and `evict_check` includes waiting for eviction and
-  removal callbacks. Do not replace these native timings with IPC round trips.
+  blob releases. Do not replace these native timings with IPC round trips.
 - Measure RSS from the actual C++ PID, including under Heaptrack. RSS covers
   the whole worker process, including runtime and adapter overhead. Keep only
   read counts, RSS and cached-key counts in memory samples; timing breakdowns

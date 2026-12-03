@@ -12,6 +12,7 @@
 #include "mmc_msg_client_meta.h"
 #include "native_key.h"
 #include "ptracer.h"
+#include "standalone_services.h"
 
 extern "C" {
 ptracer g_mmc_tracer{};
@@ -98,11 +99,6 @@ Manager::Manager(const Json &config, bool detailedStats) : detailedStats_(detail
                                           policy == "lru" ? MetaLruType::LRU : MetaLruType::SHARDED_LRU);
     Check(manager_->Start(), "Start");
 
-    // Note: Native removal callbacks can run on the manager's own threads
-    MmcMetaChangeCallbacks callbacks;
-    callbacks.removed = [this](const std::string &, uint32_t, uint16_t) { ++evictedKeys_; };
-    manager_->SetChangeCallbacks(callbacks);
-
     uint32_t rank = 0;
     for (const auto &group : config.at("pools")) {
         const auto count = group.at("count").get<uint32_t>();
@@ -166,7 +162,7 @@ void Manager::Access(const std::string &key, uint64_t size)
     if (result == MMC_OK) {
         CompleteLease(nativeKey, size, id, descriptor, true, before);
         reserved = descriptor.blobs_.front().allocSize_;
-    } else if (result != MMC_ERROR) {
+    } else if (result != MMC_ERROR && result != MMC_NOT_ENOUGH_MEMORY) {
         Check(result, "Alloc");
     }
 
@@ -221,9 +217,9 @@ void Manager::CompleteLease(const std::string &key, uint64_t size, uint64_t id, 
 void Manager::WaitForCompletion()
 {
     const auto deadline = Clock::now() + kCompletionTimeout;
-    // Note: The eviction task can finish before its removal callbacks complete
+    // Note: The eviction task can finish while blob releases are still queued
     while (manager_->IsEvictRunning() ||
-           counters_.at("alloc_ok").get<uint64_t>() != CachedKeyCount() + evictedKeys_.load()) {
+           counters_.at("alloc_ok").get<uint64_t>() != CachedKeyCount() + CompletedRemovalCount()) {
         if (Clock::now() >= deadline) {
             throw std::runtime_error("Native cleanup timed out");
         }
@@ -242,7 +238,7 @@ Json Manager::Progress() const
 {
     auto progress = counters_;
     progress["cached_keys"] = CachedKeyCount();
-    progress["evicted"] = evictedKeys_.load();
+    progress["evicted"] = CompletedRemovalCount();
     return progress;
 }
 

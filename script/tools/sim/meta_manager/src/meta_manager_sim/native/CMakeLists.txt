@@ -27,6 +27,7 @@ set(MEMCACHE_SRC "${REPO_ROOT}/src/memcache/csrc")
 add_executable(meta_manager_sim_native
     src/main.cpp
     src/manager_adapter.cpp
+    src/standalone_services.cpp
     "${MEMCACHE_SRC}/meta_service/mmc_meta_manager.cpp"
     "${MEMCACHE_SRC}/meta_service/mmc_meta_container_sharded_lru.cpp"
     "${MEMCACHE_SRC}/meta_service/mmc_blob_allocator.cpp"
@@ -37,12 +38,14 @@ add_executable(meta_manager_sim_native
     "${MEMCACHE_SRC}/entities/mmc_blob_state.cpp"
     "${MEMCACHE_SRC}/entities/mmc_meta_lease_manager.cpp"
     "${MEMCACHE_SRC}/common/mmc_last_error.cpp"
+    "${MEMCACHE_SRC}/common/mmc_locality_distribution.cpp"
 )
 
 target_include_directories(meta_manager_sim_native PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/standalone"
     "${JSON_HEADERS}"
     "${REPO_ROOT}/src/memcache/include"
+    "${MEMCACHE_SRC}"
     "${MEMCACHE_SRC}/common"
     "${MEMCACHE_SRC}/config"
     "${MEMCACHE_SRC}/entities"

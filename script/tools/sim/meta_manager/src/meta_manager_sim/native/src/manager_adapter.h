@@ -4,7 +4,6 @@
 #ifndef META_MANAGER_SIM_MANAGER_ADAPTER_H
 #define META_MANAGER_SIM_MANAGER_ADAPTER_H
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +44,6 @@ private:
 
     MmcMetaManagerPtr manager_;
     std::set<uint32_t> poolRanks_;
-    std::atomic<uint64_t> evictedKeys_{0};
     uint64_t issuedIds_ = 0;
     bool detailedStats_;
 
