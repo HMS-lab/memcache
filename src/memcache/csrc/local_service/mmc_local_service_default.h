@@ -143,6 +143,8 @@ private:
     const int32_t blobRebuildSendMaxCount = 10240;
 
     std::string ResolveBackendId();
+    // config priority, the secondary environment variable MMC_LOCAL_SERVICE_NODE_LABEL is empty for none (the rank does not belong to any label)
+    Result ResolveNodeLabel();
     MmcThreadPoolPtr ubsioEventPool_;
 
     // Dynamic config polling

@@ -43,11 +43,14 @@ public:
     virtual Result EraseIfEmpty(const Key &key, std::function<bool(const Value &)> isEmptyFunc) = 0;
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
-    // EraseIf 并行执行所用线程池，由 meta manager 在启动时注入；未注入时退化为串行。
-    virtual void SetEraseIfPool(MmcThreadPoolPtr pool)
+    // Card class parallel pool (ShardLruPool): EraseIf / IterateIf shared and injected by meta manager on start-up;
+    // When not injected, both degrade into symbiosis.
+    virtual void SetShardLruPool(MmcThreadPoolPtr pool)
     {
         (void)pool;
     }
+    // Note: After the injection of the thread pool, each shard goes through the same time, trackFunc will be called together.
+    // The incoming lmbda needs to lock itself if you change the sharing status (reading snapshots only to determine natural safety).
     virtual void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
                            std::map<Key, Value> &matchedValues) = 0;
     virtual void GetAllKeys(std::vector<Key> &keys) = 0;
@@ -55,6 +58,9 @@ public:
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
     virtual std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
     virtual Result Promote(const Key &key) = 0;
+    // Batch raising of cold heat: A batch of keyes with a lock to replace the O(N) sublock application/release from key Promote.
+    // Batch scenes such as exist/Query (e. g. batch_is_exist) first collect the hit key and then call this interface.
+    virtual Result BatchPromote(const std::vector<Key> &keys) = 0;
     virtual Result Demote(const Key &key) = 0;
     // Identity-checked variant for callers holding a Value from Get. Update LRU only if key still maps to expected,
     // so deletion and recreation after Get cannot apply the old object's lazy/parked state to a new object (ABA).

@@ -2,7 +2,7 @@
 
 ## C接口列表
 
-C语言接口功能齐全，包含metaservice/localservice服务启停接口，客户端初始化和反初始化接口，数据操作接口和日志设置接口。
+The C language interface is fully functional and includes the metaservice/localservice service launch interface, the client initialization and anti-initialization interface, the data operations interface and the log setting interface.
 
 ### 1. 服务启动停止接口
 
@@ -88,7 +88,8 @@ int32_t mmc_setup(const local_config *config);
 
 Node-affinity fields in `local_config`:
 
-  - `backend_id`: kv_event backend identifier (for example, Pod IP); falls back to `MMC_LOCAL_SERVICE_BACKEND_ID` when empty.
+  - `backend_id`: kv_event backend identification (e. g. Pod IP), retreating from space to environment variable `MMC_LOCAL_SERVICE_BACKEND_ID`.
+  - `node_label`: Drain node label, up to 63 bytes, ending with NUL. Empty value back to `MMC_LOCAL_SERVICE_NODE_LABEL`.
   - `role`: Node role: `writer` (P side, default) / `memory` (D side, provides memory only). An empty value leaves configuration precedence unchanged: `ock.mmc.local_service.role` > `MMC_LOCAL_SERVICE_ROLE` > `writer`.
 
 **返回值**
@@ -142,7 +143,7 @@ int32_t mmcc_init(mmc_client_config_t *config);
 
 **参数**
 
-`config`：客户端配置信息
+`config`: Client profile information.
 
 **返回值**
 
@@ -169,7 +170,7 @@ int32_t mmcc_register_buffer(uint64_t addr, uint64_t size);
 
 **功能**
 
-将指定地址和大小的内存缓冲区注册到BM中，以加速device rdma操作。
+Register the specified address and size of the memory buffer into the BM to speed up the device RDMA operation.
 
 **参数**
 
@@ -327,6 +328,8 @@ int32_t mmcc_exist(const char *key, uint32_t flags);
 
 判断指定 key 是否存在于分布式内存缓存中。
 
+A key exists if it has a readable replica in HBM or DRAM, or exists only in SSD. Metadata alone does not make a key readable. If prefetching is enabled and the key exists only in SSD, this call schedules an asynchronous prefetch from SSD to DRAM. Prefetching does not change the return value.
+
 **参数**
 
 - `key`：数据的键，长度小于256个字节。
@@ -334,8 +337,9 @@ int32_t mmcc_exist(const char *key, uint32_t flags);
 
 **返回值**
 
-- `0`：成功
-- 其他：失败
+- `MMC_OK` (`0`): key exists.
+- `MMC_UNMATCHED_KEY` (`-3102`): key does not exist (normal result, not error).
+- Other: Failed, e. g. `MMC_INVALID_PARAM` (`-3000`, key empty, excessive or pointer empty), `MMC_CLIENT_NOT_INIT` (`-3019`).
 
 #### mmcc_batch_query
 
@@ -431,7 +435,7 @@ int32_t mmcc_batch_malloc(const char **keys, uint32_t keys_count, const size_t *
 
 ```c
 int32_t mmcc_batch_copy(const uint64_t *gvas, void **buffers, const size_t *sizes,
-                        uint32_t count, int32_t direct, uint32_t flag = 0);
+                        uint32_t count, int32_t direct, uint32_t flag);
 ```
 
 **功能**
@@ -464,20 +468,20 @@ int32_t mmcc_batch_write_finish(const char **keys, uint32_t keys_count,
 
 **功能**
 
-显式通知 meta service 给定 key 的写入已完成。
+The writing of the visible notification MetaService given key has been completed.
 
 > [!NOTE] 说明
 >
-> - 调用方在 `mmcc_batch_copy` 写方向完成后必须调用此接口，meta service 才会将对应 blob 从 `ALLOCATED` 翻转为 `READABLE`，此后其他进程才能通过 `mmcc_query` / `mmcc_batch_copy` 读方向读到数据。
+> - The caller must call this interface after the `mmcc_batch_copy` writing direction has been completed, so that MetaService will translate the corresponding blob from `ALLOCATED` to `READABLE`, and then other processes will be able to read the data in the `mmcc_query`/ `mmcc_batch_copy` reading direction.
 > - 对于已处于 `READABLE` 的 key，再次调用为幂等并直接返回成功。
 > - 对未分配过的 key 返回 `MMC_UNMATCHED_KEY`。
 
-**参数**:
+**参数**
 
-- `keys`：已写入完成的键列表，每个键长度小于 256 个字节。
+- `keys`: A list of completed keys with a length of less than 256 bytes per key.
 - `keys_count`：键的数量。
-- `writeResults`：与 `keys` 等长的每键写入结果，`0` 表示成功（对应 `MMC_WRITE_OK`，blob 翻为 `READABLE`），非 `0` 表示失败（对应 `MMC_WRITE_FAIL`，meta service 会移除该 blob）。
-- `outResults`：与 `keys` 等长的输出数组，每个元素为 meta service 对该键的实际更新结果。
+- `writeResults`: with `keys` Each key of the same length writes the result.`0` Expression of success (reciprocal) `MMC_WRITE_OK`,blob flipped `READABLE`No, I'm not. `0` Expression of failure (reciprocal) `MMC_WRITE_FAIL`，MetaService The blob is to be removed.
+- `outResults`: An output array of the same length as `keys`, each element being the actual update of the key by MetaService.
 
 **返回值**
 
@@ -524,19 +528,22 @@ int32_t mmcc_batch_exist(const char **keys, uint32_t keys_count, int32_t *exist_
 
 **功能**
 
-判断多个键是否存在于 BM 中。
+Batch to determine whether multiple keys exist in a distributed memory cache, and the existential determination calibration corresponds to `mmcc_exist`.
 
 **参数**
 
 - `keys`：数据键数组，每个键长度小于256个字节。
 - `keys_count`：键的数量。
-- `exist_results`：BM 中键的存在状态列表。
+- `exist_results`: The output's existential array, distributed by the caller, is not less than `keys_count` in length; the values for each element are as follows:
+    - `MMC_OK` (`0`): Existence
+    - `MMC_UNMATCHED_KEY` (`-3102`): does not exist
+    - `MMC_INVALID_PARAM` (`-3000`): Corrupt key is illegal (empty or excessive)
 - `flags`：可选标志，保留字段。
 
 **返回值**
 
-- `0`：成功
-- 其他：失败
+- `MMC_OK` (`0`): Requests processed successfully and key-by-key status available at `exist_results`
+- Other: Failed, e. g. `MMC_INVALID_PARAM` (`-3000`), `MMC_CLIENT_NOT_INIT` (`-3019`)
 
 #### mmcc_prefetch_keys
 
@@ -590,7 +597,7 @@ int32_t mmcc_evict_keys(const char **keys, uint32_t keys_count, uint16_t src_med
 
 ```c
 int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer *bufs,
-                       mmc_put_options& options, uint32_t flags, int *results);
+                       mmc_put_options options, uint32_t flags, int *results);
 ```
 
 **功能**
@@ -672,7 +679,7 @@ int32_t mmc_set_log_level(int level);
 
 设置日志打印级别。
 
-**参数**
+**Parameters**
 
 `level`：日志级别。
 
@@ -709,10 +716,10 @@ int32_t mmc_set_log_level(int level);
 
 - `discoveryURL`：发现服务URL。
 - `rankId`：Rank ID。
-- `rpcRetryTimeOut`：rpc重试超时时间。
+- `rpcRetryTimeOut`: RPC retry timeout.
 - `timeOut`：超时时间。
 - `readThreadPoolNum`：读线程池线程数。
-- `aggregateIO`：是否聚合IO，默认false。
+- `aggregateIO`: Whether or not to aggregate IO, default true.
 - `writeThreadPoolNum`：写线程池线程数。
 - `logLevel`：日志级别。
 - `logFunc`：外部日志函数。
@@ -723,7 +730,7 @@ int32_t mmc_set_log_level(int level);
 
 ### ReplicateConfig
 
-客户端配置结构体，包含以下字段：
+Copy configuration structure with the following fields:
 
 - `replicaNum`：副本数，最大为8，默认为1。
 - `preferredLocalServiceIDs`：强制分配的实例id列表，列表大小必须小于或等于replicaNum。
@@ -734,7 +741,7 @@ int32_t mmc_set_log_level(int level);
 
 - `discoveryURL`：发现服务URL。
 - `configStoreURL`：config store URL。
-- `httpURL`：http服务URL。
+- `httpURL`: HTTP service URL.
 - `haEnable`：是否使能高可用。
 - `logLevel`：日志级别。
 - `logPath`：日志文件保存路径。
@@ -760,6 +767,7 @@ int32_t mmc_set_log_level(int level);
 - `bmIpPort`：BM IP端口。
 - `bmHcomUrl`：BM HCOM URL。
 - `backendId`：kv_event的后端标识（如Pod IP）；为空时回退到环境变量`MMC_LOCAL_SERVICE_BACKEND_ID`。
+- `nodeLabel`: Drain node labels, up to 63 bytes, end with NUL. Effective configuration and environmental variables are empty, and the rank does not participate in tag matching.
 - `createId`：创建ID。
 - `dataOpType`：数据操作类型。
 - `localDRAMSize`：本地DRAM大小。
@@ -771,7 +779,7 @@ int32_t mmc_set_log_level(int level);
 - `accTlsConfig`：本地服务的TLS配置。
 - `logLevel`：日志级别。
 - `logFunc`：外部日志函数。
-- `hcomTlsConfig`：本地服务的TLS配置。
+- `hcomTlsConfig`: HCOM's TLS configuration.
 - `configStoreTlsConfig`：config store的TLS配置。
 - `dynamicConfigEnable`：是否开启动态配置。
 - `dynamicConfigInterval`：动态配置的刷新间隔（秒）。
@@ -856,5 +864,5 @@ TLS配置结构体，包含以下字段：
 ## 注意事项
 
 - 推荐调用顺序：`mmc_setup` -> `mmc_init` -> 数据读写接口 -> `mmc_uninit`。
-- 所有键的长度必须小于256个字节。
+- The length of all keys shall be less than 256 bytes.
 - 批量操作可以提高处理效率。

@@ -12,6 +12,7 @@
 #include "mmc_meta_container_sharded_lru.cpp"
 #include "mmc_mem_obj_meta.h"
 #include "mmc_meta_container.h"
+#include "mmc_thread_pool.h"
 #include "gtest/gtest.h"
 
 #include <algorithm>
@@ -82,6 +83,33 @@ TEST_F(TestMmcMetaContainerShardedLRU, GetAllKeysAndIterateIf)
     container->IterateIf([valueThreshold](const std::string &, const int &value) { return value >= valueThreshold; },
                          matched);
     EXPECT_EQ(matched.size(), static_cast<size_t>(keyCount - valueThreshold / valueStep));
+}
+
+// Parallel IterateIf: Merge independent output results for each shell after the injection thread pool, semantics consistent with string
+TEST_F(TestMmcMetaContainerShardedLRU, IterateIfParallelMatchesSerial)
+{
+    constexpr int keyCount = 200;
+    constexpr int valueThreshold = 100;
+    for (int i = 0; i < keyCount; ++i) {
+        container->Insert(std::string("pk") + std::to_string(i), i);
+    }
+    auto matchFunc = [valueThreshold](const std::string &, const int &value) { return value >= valueThreshold; };
+
+    std::map<std::string, int> serial;
+    container->IterateIf(matchFunc, serial);
+
+    auto pool = MmcMakeRef<MmcThreadPool>("iter_pool", 8);
+    ASSERT_NE(pool, nullptr);
+    ASSERT_EQ(pool->Start(), MMC_OK);
+    container->SetShardLruPool(pool);
+
+    std::map<std::string, int> parallel;
+    container->IterateIf(matchFunc, parallel);
+    container->SetShardLruPool(nullptr);
+    pool->Destroy();
+
+    EXPECT_EQ(parallel.size(), serial.size());
+    EXPECT_TRUE(parallel == serial);
 }
 
 TEST_F(TestMmcMetaContainerShardedLRU, EraseIf)

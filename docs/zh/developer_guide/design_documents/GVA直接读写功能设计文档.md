@@ -17,15 +17,15 @@
 
 ---
 
-# 1. 概述
+## 1. Overview
 
-## 1.1 简介
+### 1.1 Profile
 
 本提案面向推理框架在长序列场景下的 Prefix Cache Layerwise 分层保存与加载需求，提供基于全局虚拟地址（Global Virtual Address，GVA）的批量直接读写能力。缓存生产侧批量为对象分配 GVA，按层或分段将本地 HBM/Host DRAM 数据写入全局内存，并在所有写拷贝完成后显式发布写结果；缓存消费侧主动建立读租约，在租约有效期内按层、多次从 GVA 加载数据，读取完成后显式释放租约。
 
 该方案将 Prefix Cache 元数据控制面与数据传输面解耦：写侧由同一 Client 生命周期完成 GVA 分配、数据写入和写完成发布；读侧允许元数据编排进程查询 GVA，再由数据拷贝进程建立自己的读租约并执行读取。读取进程在一次租约内可以执行多次分层读取，避免普通 `get` 模型在每层或每个分段读取时重复访问 MetaService，从而降低控制面 RPC 开销和分层加载等待时间。
 
-## 1.2 动机
+### 1.2 Motive
 
 Prefix Cache 可能由多个模型层、缓存块或业务分段组成。为支持计算与缓存传输流水化，调用方需要在完整对象创建后逐层或分段保存数据，并在命中后逐层或分段加载，而不必等待整个对象一次性传输。以分层或分段数量为 `N` 表示，普通 `get` 模型可能在每次加载时重复执行元数据查询、租约建立和数据读取，控制面 RPC 数量随 `N` 增长。
 
@@ -39,7 +39,7 @@ GVA 直接读写方案将流程拆分为：
 
 如果不提供本特性，Prefix Cache 分层加载只能继续使用普通接口，或者在缺少生命周期保护的情况下直接使用 GVA。前者会带来重复 RPC 和更高的分层加载等待时间，后者存在对象被删除、淘汰或租约过期后继续访问失效 GVA 的可靠性风险。
 
-## 1.3 目标
+### 1.3 target
 
 **目标：**
 
@@ -63,14 +63,14 @@ GVA 直接读写方案将流程拆分为：
 - 不保证批量操作具备事务原子性，单个 key 失败不会回滚其他 key。
 - 不替代已有元数据查询接口，本提案定义六个 GVA 直接读写相关 Python 接口，并复用 `batch_get_key_info` 完成读取侧地址查询。
 
-# 2. 用例分析（需求分析）
+## 2. Case analysis (needs analysis)
 
 | 用例 | 优先级 | 功能与性能目标 | 备注 |
 | --- | --- | --- | --- |
-| 批量创建 key 并分配 gva | P0 | 一次批量调用为多个 key 创建对象并返回等长 GVA 列表；失败项以 `0` 标识 | 缓存生产侧的数据写入进程调用 `batch_alloc` |
-| gva分层写入 | P0 | 按层或分段写入 GVA 子区间；数据拷贝与对象可见性发布相互解耦 | 数据写入进程调用写方向 `batch_copy` / `batch_copy_layers` |
+| Batch creation of key and distribution of GVA | P0 | A batch call to create multiple key objects and return a long GVA list; failed items are marked as `0` | Cache production side data writing process call `batch_alloc` |
+| GVA Layer Writing | P0 | Writing GVA subsystems by layer or segment; data copying and object visibility release decoupling | Data writing process call writing direction `batch_copy`/ `batch_copy_layers` |
 | 写完成发布 | P0 | 所有写拷贝和设备 stream 完成后，按 key 发布写结果；成功项转为可读，失败项进入清理流程 | 数据写入进程调用 `batch_write_finish` |
-| gva分层读出 | P0 | 一次租约覆盖多次分层读取；读路径元数据 RPC 数量不随分层数量线性增长 | 数据读取进程依次调用 `batch_add_lease`、读方向 `batch_copy` / `batch_copy_layers` |
+| GVA tieredly read | P0 | One lease covers multiple layers of reading; read path metadata RPC numbers do not increase linearly with layers | Data reading process calls `batch_add_lease` in turn, reading direction `batch_copy`/ `batch_copy_layers` |
 | 读租约释放 | P0 | 最后一层或最后一个分段读取完成后释放一个 Meta 租约引用；引用归零后本地状态由周期任务惰性清理 | 每次成功的 `batch_add_lease` 应与一次 `batch_remove_lease` 配对 |
 | 同一 key 重复加租约 | P1 | 每次成功调用生成新的操作标识并增加一个租约引用，允许同一 Client 内的并发读取任务独立释放 | tracker 以 `operateId` 队列保存引用关系 |
 | 多读取方并发加载 | P0 | 不同读取进程分别建立租约并并发读取同一可读对象；删除或淘汰等待活动租约释放或过期 | 每个读取进程独立维护 tracker 和租约 |
@@ -78,9 +78,9 @@ GVA 直接读写方案将流程拆分为：
 | 读取进程异常或超时回收 | P1 | 未显式释放时由 MetaService TTL 回收远端租约；Client 周期任务仅惰性删除本地过期 tracker | 周期清理不额外发送 `READ_FINISH` |
 | 批量部分失败 | P0 | 分配、写完成和加租约保留逐 key 结果；直接拷贝和释放租约只返回整批结果 | 调用方按接口返回粒度过滤成功项，不能假设全部接口都返回逐 key 错误码 |
 
-# 3. 方案设计
+## 3. Programme design
 
-## 3.1 总体方案
+### 3.1 master scheme
 
 本方案由 Prefix Cache 调用层、MemCache Client 控制层、进程内 GVA tracker、MetaService 和 BM 数据面组成。写侧的分配、写拷贝与写完成通知依赖分配进程建立的可写 tracker，应在同一进程和同一 Client 生命周期内完成；读侧允许元数据查询与实际拷贝分进程部署，进程间只传递 key、GVA、大小和分层布局，不共享 tracker。
 
@@ -227,7 +227,7 @@ stateDiagram-v2
 
 Meta 状态和 Client tracker 状态是两个不同维度：Meta 状态负责全局对象生命周期和租约集合，tracker 负责当前进程是否有权按 GVA 读写、对应的 GVA 范围以及尚未释放的 `operateId` 队列。TTL 到期由 MetaService 回收远端租约，Client 周期任务独立清理本地过期或引用归零的记录；任何跨进程调用设计都不能假设 tracker 自动共享。
 
-## 3.2 技术选型
+### 3.2 Technical Selection
 
 | 方案 | 优点 | 缺点 | 决策 |
 | --- | --- | --- | --- |
@@ -241,7 +241,7 @@ Meta 状态和 Client tracker 状态是两个不同维度：Meta 状态负责全
 | 跨进程共享 tracker | 元数据编排与数据拷贝进程可直接共享状态 | 需要共享内存、跨进程锁、崩溃恢复和版本兼容 | 不选择，保持 tracker 进程内所有权 |
 | `batch_copy_layers` 在绑定层展开 | 不新增底层数据面协议，复用 `BatchCopy` | 要求每个对象的各层或分段在 GVA 中连续布局 | 选择 |
 
-## 3.3 功能与性能设计
+### 3.3 function and performance design
 
 **批量分配与写入完成：**
 
@@ -303,7 +303,7 @@ flowchart LR
 
 并发支持不等同于允许同一 GVA 重叠区间无序读写。对象一旦通过写完成通知发布为 `READABLE`，写路径不再修改该对象；调用方仍需保证写完成通知发生在所有写任务真正完成之后。
 
-## 3.4 安全隐私与DFX设计
+### 3.4 Safe Privacy and DFX Design
 
 **安全设计：**
 
@@ -354,9 +354,9 @@ flowchart LR
 
 Python 测试依赖 NPU、MetaService 或 mock server；环境未准备时不得将其默认视为已通过。
 
-## 3.5 编程与调用设计
+### 3.5 programming and call design
 
-### 3.5.1 编程模型基本设计
+#### Basic design for 3.5.1 programming model
 
 **开发环境设计：**
 
@@ -385,9 +385,9 @@ Python 测试依赖 NPU、MetaService 或 mock server；环境未准备时不得
 - 单个读租约释放后，若同一 key 仍有其他租约引用，则由仍持有租约的任务继续读取；最后一个引用释放后调用方立即停止访问，完成惰性清理后再次读取返回本地状态错误。
 - TTL 到期且未主动释放时，MetaService 能回收远端租约，Client 周期任务能独立清理本地 tracker。
 
-### 3.5.2 接口定义与设计
+#### 3.5.2 interface definition and design
 
-#### 3.5.2.1 batch_alloc
+##### 3.5.2.1 batch_alloc
 
 **接口描述：** 批量创建 Prefix Cache key、申请全局内存并返回每个对象的起始 GVA，为后续分层写入提供稳定的地址空间。
 
@@ -401,7 +401,7 @@ gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
 
 | 参数名称 | 输入/输出 | 类型 | 描述 | 取值范围 |
 | --- | --- | --- | --- | --- |
-| `keys` | 输入 | `List[str]` | 待创建的 Prefix Cache key 列表 | 非空；单个 key 长度 1～256 |
+| `keys` | Input | `List[str]` | Prefix Cache key list to be created | non-empty;single key length 1 to 256 bytes |
 | `sizes` | 输入 | `List[int]` | 每个 key 对应的完整 Prefix Cache 对象大小 | 与 `keys` 等长；每项大于 0 |
 | `media` | 输入 | `int` | 期望的目标存储介质；当前实现未将其传入最终分配选项 | `0`：HBM；`1`：DRAM；默认 `1`，当前版本不能依赖该参数选定介质 |
 | `leaseTtlMs` | 输入 | `int` | 首次创建 blob 时使用的写租约 TTL，单位毫秒 | `0` 使用 MetaService 默认值；大于 `0` 使用指定值；重复分配沿用已有 blob 的默认 TTL |
@@ -418,7 +418,7 @@ gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
 
 **变更说明：** Python 接口当前签名已增加可选参数 `leaseTtlMs`；底层复用批量 GVA 分配能力。
 
-#### 3.5.2.2 batch_copy
+##### 3.5.2.2 batch_copy
 
 **接口描述：** 批量在 GVA 与一维本地 buffer 列表之间执行直接数据拷贝；调用方可显式传入各层或分段的 GVA 子区间，实现 Prefix Cache 分层保存和加载。
 
@@ -449,7 +449,7 @@ result = store.batch_copy(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY_G2L)
 
 **变更说明：** 本次新增 Python GVA 批量直接拷贝接口。
 
-#### 3.5.2.3 batch_copy_layers
+##### 3.5.2.3 batch_copy_layers
 
 **接口描述：** 接收按 Prefix Cache 对象、按层或分段组织的二维 buffer 和 size，将其展开为连续 GVA 子区间后执行批量拷贝。
 
@@ -480,7 +480,7 @@ result = store.batch_copy_layers(gva_ptrs, buffer_ptrs, sizes, direct=SMEMB_COPY
 
 **变更说明：** 本次新增 Python Prefix Cache 分层拷贝便捷接口，底层复用 `BatchCopy`，不新增 BM 协议。
 
-#### 3.5.2.4 batch_write_finish
+##### 3.5.2.4 batch_write_finish
 
 **接口描述：** 在一个或多个 key 的全部写拷贝完成后，显式向 MetaService 提交逐 key 写结果。成功项从 `ALLOCATED` 发布为 `READABLE`，失败项触发 `MMC_WRITE_FAIL` 并进入清理流程。
 
@@ -513,7 +513,7 @@ results = store.batch_write_finish(keys, res)
 
 **变更说明：** 新增 Python 显式写完成接口，将数据传输和对象可见性发布解耦，支持 Layerwise 并发写任务完成后统一发布。
 
-#### 3.5.2.5 batch_add_lease
+##### 3.5.2.5 batch_add_lease
 
 **接口描述：** 数据读取进程在分层加载前批量增加读租约，并将 MetaService 返回的 blob 信息及本次操作标识登记到当前进程 tracker。一次成功加租约可以覆盖同一读取任务后续的多次 GVA 读取；重复调用会增加独立租约引用。
 
@@ -527,7 +527,7 @@ results = store.batch_add_lease(keys, leaseTtlMs=0)
 
 | 参数名称 | 输入/输出 | 类型 | 描述 | 取值范围 |
 | --- | --- | --- | --- | --- |
-| `keys` | 输入 | `List[str]` | 待读取的 Prefix Cache key | 非空；单个 key 长度 1～256 |
+| `keys` | Input | `List[str]` | Prefix Cache key to read | non-empty;single key length 1 to 256 bytes|
 | `leaseTtlMs` | 输入 | `int` | 本次读租约 TTL，单位毫秒 | `0` 使用 MetaService 默认值；大于 0 使用指定值 |
 
 **返回参数：**
@@ -542,7 +542,7 @@ results = store.batch_add_lease(keys, leaseTtlMs=0)
 
 **变更说明：** 本次新增 Python 显式批量读租约接口。
 
-#### 3.5.2.6 batch_remove_lease
+##### 3.5.2.6 batch_remove_lease
 
 **接口描述：** 数据读取进程完成本次 Prefix Cache 分层读取后，按 key 释放一个读租约引用。接口异步触发 MetaService 租约移除，本地 tracker 在引用归零或 TTL 到期后由周期任务惰性清理。
 
@@ -572,7 +572,7 @@ result = store.batch_remove_lease(keys)
 
 **变更说明：** 本次新增 Python 显式批量释放读租约接口。
 
-### 3.5.3 编程手册设计
+#### 3.5.3 Programming Manual Design
 
 本特性应更新已有文档，而不是新建独立用户手册：
 
@@ -580,7 +580,7 @@ result = store.batch_remove_lease(keys)
 - 更新 `doc/memcache_c++_api.md`，同步底层 `BatchMalloc`、`BatchCopy`、`BatchWriteFinish`、`BatchAddLease` 和 `BatchRemoveLease` 能力。
 - 更新 `doc/memcache_c_api.md`，同步对应 C API。
 
-# 4. 缺点和风险
+## 4. Disadvantages and risks
 
 | 风险 | 影响 | 应对措施 |
 | --- | --- | --- |
@@ -605,21 +605,21 @@ result = store.batch_remove_lease(keys)
 | `batch_copy_layers` 连续布局限制 | 无法表达 padding 或离散 offset | 使用 `batch_copy` 显式传入每层或每段 GVA |
 | 并发写重叠区间 | 相同 GVA 区间数据结果不确定 | 上层保证写区间不重叠或明确排序，发布后禁止继续写入 |
 
-# 5. 现有技术
+## 5. Existing technologies
 
 | 项目/社区 | 设计 | 本项目借鉴 | 差异 |
 | --- | --- | --- | --- |
 | vLLM KVConnector | KVConnector 提供 `start_load_kv`、`wait_for_layer_load`、`save_kv_layer` 和 `wait_for_save` 等 Worker 侧接口；开启 `use_layerwise` 后，可在 forward 前启动异步加载、在 Attention 层等待当前层数据，并将当前层保存与模型计算流水化。 | 将元数据编排与实际数据传输解耦；按模型层触发保存和加载，使缓存传输能够与逐层计算形成流水。 | vLLM 的方案属于推理框架内部 KVConnector 生命周期，直接嵌入 forward/Attention 执行点；本项目提供适配 vLLM Ascend 的 GVA 批量直接读写、显式写完成和读租约能力，由上层框架决定分层布局与调用时机，并支持一次租约内多次读取不同 GVA 子区间。 |
 
-# 6. 未解决问题
+## 6. Unsolved
 
 - [ ] 补充普通分层 `get` 与 GVA 直读的性能基线。
 
 ---
 
-附录
+## Appendix
 
-* **参考资料链接。**
+* **Reference links**
 
 - `doc/memcache_python_api.md`
 - `doc/memcache_c++_api.md`
@@ -636,7 +636,7 @@ result = store.batch_remove_lease(keys)
 - `src/memcache/include/mmc_client.h`
 - `example/python/test_mmc_batch_alloc_copy_finish.py`
 
-* **术语表。**
+* **Glossary**
 
 | 术语 | 说明 |
 | --- | --- |
@@ -654,6 +654,6 @@ result = store.batch_remove_lease(keys)
 | Tracker | Client 进程内维护 key、GVA 区间、状态、租约截止时间和 `operateId` 队列的索引 |
 | BM | MemFabric 数据拷贝和全局内存访问组件 |
 
-* **文档更新计划。**
+* **Document Update Scheme**
 
 1. 同步维护 Python、C++、C API 中六个相关接口的签名、返回语义和调用顺序。

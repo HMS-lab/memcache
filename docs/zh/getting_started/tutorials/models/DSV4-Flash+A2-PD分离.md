@@ -2,9 +2,48 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+4 A2 nodes divided by 2P2D, adopted**Integrated deployment**: LocalService loads and contributes to DRAM with the vLLM process, connects all nodes to the same MetaService, and uses `device_rdma` protocols for inter-node pooling; requests to forward proxy distribution to P/ D nodes upon request.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P Node (P0, P1, A2)"]
+        VP["vLLM Prefill Process<br/>Internal LocalService（device_rdma）<br/>dram.size = 50 GB/cal"]:::vllm
+    end
+    subgraph D["D Nodes (D0, D1, A2)"]
+        VD["vLLM Decode process <br/> built into LocalService (device_rdma) <br/>dram.size = 50GB/card"]:::vllm
+    end
+    M["MetaService process <br/> deployed at any node"]:::meta
+    X["Request to forward agent <br/>Q1QX"]:::proxy
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["Integration deployment (per card process) <br/> vLLM process embedded LocalService contribution memory <br/>Q3QX = contribution per process (per card)"]:::vllm
+        LG2["MetaService"]:::meta
+        LG3["Request forwarding proxy"]:::proxy
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | All P/ D nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+| Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
 ## 环境说明
 
@@ -49,7 +88,7 @@ docker pull quay.io/ascend/vllm-ascend:v0.23.0
 
 ### 2. 安装MemCache
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+MemCache and its companions have been installed in the official vllm-ascend mirror, and the available versions can be consulted in the following ways:
 
 ```shell
 pip list | grep mem
@@ -62,7 +101,7 @@ pip install memfabric_hybrid==1.3.1 --force-reinstall --no-deps
 pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 ```
 
-如果因网络原因无法在线安装，可以在 [PyPI · The Python Package Index](https://pypi.org/) 下载安装包离线安装。
+If it's not possible to install online for network reasons, it can [PyPI·The Python Package Index](https://pypi.org/) Download and install packages offline.
 
 下载链接：
 
@@ -76,11 +115,11 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下 （通过 pip show memcache_hybrid 查看具体的路径）
+The configuration of MetaService, LocalService at startup is imported from the respective configuration file, the default configuration file is in the memcache whl package config directory (by pip show) memcache_hybrid View the specific path.
 
 #### 3.1 MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url中的IP修改为节点IP，保存为mmc-meta.conf
+Select any node to start the node as MetaService, and change the IP from the lock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url to the IP of the node and save it as mmc-meta.conf.
 
 ```ini
 ## IP 需要修改为启动节点IP
@@ -100,7 +139,7 @@ ock.mmc.log_level = info
 
 #### 3.2 LocalService 配置文件
 
-在每个节点上准备mmc-local.conf配置文件，将ock.mmc.meta_service_url、ock.mmc.local_service.config_store_url中的IP修改为MetaService启动节点IP，并根据实际情况配置内存容量
+Prepare an mmc-local.conf configuration file at each node to modify the IP in lock. mmc.meta_service_url, ock.mmc.local_service.config_store_url to the MetaService startup node IP and configure memory capacity according to the actual situation.
 
 ```ini
 ## 配置为MetaService启动节点IP
@@ -111,9 +150,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
  ## 卡侧ROCE网络传输为A2典型配置
 ock.mmc.local_service.protocol = device_rdma
@@ -126,7 +162,7 @@ ock.mmc.local_service.dram.size = 50GB
 
 ### 4. 准备推理服务相关脚本
 
-#### 4.1 在每个节点准备脚本`launch_online_dp.py`
+#### 4.1 prepare scripts for each node
 
 ```python
 import argparse
@@ -195,16 +231,16 @@ if __name__ == "__main__":
         process.join()
 ```
 
-#### 4.2 在每个节点上准备脚本`run_dp_template.sh`
+#### 4.2 prepare scripts on each node run_dp_template.sh
 
 需要修改的点包括：
 
-- nic_name：使用ifconfig查询网卡名称
-- 权重路径
-- MMC_LOCAL_CONFIG_PATH：memcache localservice配置文件路径
+- nic_name: Use ifconfig to search for card names.
+- Weight path.
+- MMC_LOCAL_CONFIG_PATH: mapcache localservice profile path.
 - kv_port：对于每个实例必须唯一，如30000、30100等。
 
-##### P0
+**P0**
 
 ```shell
 unset ftp_proxy
@@ -303,7 +339,7 @@ vllm serve /home/weights/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp \
     }'
 ```
 
-##### P1
+**P1**
 
 ```shell
 unset ftp_proxy
@@ -402,7 +438,7 @@ vllm serve /home/weights/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp \
     }'
 ```
 
-##### D0
+**D0**
 
 ```shell
 unset ftp_proxy
@@ -508,7 +544,7 @@ vllm serve /home/weights/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp \
     }'
 ```
 
-##### D1
+**D1**
 
 ```shell
 unset ftp_proxy
@@ -618,7 +654,7 @@ vllm serve /home/weights/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp \
 
 #### 5.1 拉起MetaService元数据管理服务
 
-在前面选中的MetaService启动节点通过如下脚本拉起MetaService元数据管理服务
+The previously selected MetaService startup node pulls up the MetaService metadata management service through the following script.
 
 ```shell
 # 修改为metaservice配置文件路径
@@ -628,9 +664,9 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.2 拉起VLLM推理服务
 
-##### P0、P1
+**P0、P1**
 
-`--dp-address` 设置为每个实例所在节点的IP地址
+`--dp-address` sets the IP address for each instance at the node.
 
 ```shell
 python launch_online_dp.py --dp-size 2 --tp-size 4 --dp-size-local 2 --dp-rank-start 0 --dp-address <p_node_0_ip> --dp-rpc-port 12321 --vllm-start-port 7100
@@ -638,11 +674,10 @@ python launch_online_dp.py --dp-size 2 --tp-size 4 --dp-size-local 2 --dp-rank-s
 python launch_online_dp.py --dp-size 2 --tp-size 4 --dp-size-local 2 --dp-rank-start 0 --dp-address <p_node_1_ip> --dp-rpc-port 12321 --vllm-start-port 7100
 ```
 
-##### D0、D1
+**D0、D1**
 
-`--dp-address` 设置为主D节点（D0）的IP地址
-
-`--dp-rank-start` 从0开始每节点递增 `--dp-size-local`数量
+- `--dp-address` is set to the IP address of the main D-node (D0).
+- `--dp-rank-start` is incremental from 0 to `--dp-size-local` per node.
 
 ```shell
 python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-start 0 --dp-address <d_node_0_ip> --dp-rpc-port 12321 --vllm-start-port 7100
@@ -654,8 +689,8 @@ python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 8 --dp-rank-
 
 vllm-ascend提供了两种具有不同请求路由行为的代理实现：
 
-- **`load_balance_proxy_layerwise_server_example.py`**：请求首先路由到 D 节点，然后 D 节点根据需要转发到 P 节点。此代理设计用于与 MooncakeLayerwiseConnector 配合使用。[load_balance_proxy_layerwise_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
-- **`load_balance_proxy_server_example.py`**：请求首先被路由到P节点，然后由P节点转发到D节点进行后续处理。该代理专为与MooncakeConnector配合使用而设计。[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+- [load_balance_proxy_layerwise_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py): Requests go to a decode node first, which forwards them to a prefill node as needed. Use this proxy with MooncakeLayerwiseConnector.
+- [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py): Requests go to a prefill node first, which forwards them to a decode node for further processing. Use this proxy with MooncakeConnector.
 
 在任意节点拉起如下脚本：
 
@@ -680,13 +715,13 @@ python3 load_balance_proxy_server_example.py \
 
 ## 测试方法
 
-安装ais_bench_benchmark
+Install ais_bench_benchmark.
 
 ```shell
 pip3 install ais_bench_benchmark[full]
 ```
 
-克隆 [rayn-zzz/aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix) 仓库并按照README说明配置config.py
+Cloning [rayn-zzz/aisbench_auto_tools_prefix](https://github.com/rayn-zzz/aisbench_auto_tools_prefix) Repository and configuration according to README description config.py.
 
 测试命令参考：
 

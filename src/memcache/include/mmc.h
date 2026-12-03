@@ -136,6 +136,11 @@ typedef struct {
     // Dynamic config: enable periodic polling of config file for URL changes
     bool dynamic_config_enable;
     uint32_t dynamic_config_interval; // polling interval in seconds
+
+    // Node label used by drain jobs. One label usually maps to one machine/pod group and may cover
+    // several ranks. Supply a NUL-terminated string of at most PROTOCOL_SIZE - 1 bytes.
+    // An empty label falls back to MMC_LOCAL_SERVICE_NODE_LABEL.
+    char node_label[PROTOCOL_SIZE];
 } local_config;
 
 /**

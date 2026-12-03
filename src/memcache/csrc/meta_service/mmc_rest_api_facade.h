@@ -93,6 +93,14 @@ public:
     Result BuildSegmentRemaining(nlohmann::json &result) const;
 
     Result BuildMetricsSummary(bool serviceReady, std::string &result) const;
+
+    // Drag job: Step forward to empty all HBM/DRAM copies under node_label, return to task uid
+    Result DrainJob(const std::string &nodeLabel, const std::vector<std::string> &targetNodeLabels,
+                    uint32_t maxConcurrency, nlohmann::json &result);
+    // Query drain job: draw uuid precise query (no return MMC_UNMATCHED_KEY found) when you are not empty, return all when you are empty
+    Result QueryDrainJob(const std::string &drainId, nlohmann::json &result) const;
+    // Cancel the job: Only cancel the sign and return it immediately (validation), with the result that Query turns to cancelled
+    Result CancelDrainJob(const std::string &drainId, nlohmann::json &result) const;
     Result BuildPrometheusMetrics(bool serviceReady, std::string &result) const;
 
     Result GetPtracerText(std::string &result) const;

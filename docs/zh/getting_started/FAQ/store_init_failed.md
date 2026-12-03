@@ -4,7 +4,7 @@
 
 During store initialization, HCOM fails to obtain a GID and logs the following errors:
 
-```ini
+```output
 ERROR [HCOM rdma_device_helper.cpp:322] Failed to get proper gid by address for ip 127.0.0.1
 ERROR [HCOM net_rdma_driver.cpp:188] Failed to get device by ip
 ERROR [HCOM net_rdma_driver.cpp:60] RDMA failed to create ctx
@@ -29,8 +29,8 @@ ERROR [952-952][MMC mmc.cpp:70 mmc_init] failed to create or start local service
 
 ## Root Cause
 
-`ock.mmc.local_service.protocol` is set to `host_rdma` in `mmc-local.conf`, but the IP address in `ock.mmc.local_service.hcom_url` is incorrect.
+The problem is that the mmc-local.conf configuration file sets lock. mmc.local_service.protocol to host_rdma, but does not correctly set the IP address in lock. mmc.local_service.hcom_url.
 
 ## Solution
 
-Run `show_gids` to find the RDMA NIC IP address and set it in `ock.mmc.local_service.hcom_url`.
+The IP address of the RDMA web card needs to be checked in the environment for show_gids and placed in the lock. mmc.local_service.hcom_url.

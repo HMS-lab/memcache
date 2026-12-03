@@ -2,7 +2,7 @@
 
 ## 1. 功能介绍
 
-MemCache 的客户端 Metric 拉取功能是一种可观测性增强特性，允许每个 client 在运行时统计自身的运行指标（如带宽、UBS IO 等），并由 meta service 周期性收集与聚合，从而在 meta 端统一呈现"按 client / rank 维度的集群级视图"。该功能默认启用，无需配置开关。
+The MemCache client Metric puller is an observable enhancement that allows each clit to measure its own performance indicators (e. g. bandwidth, UBS IO, etc.) while running, and collects and aggregates by the meta service cycle, so that the " cluster view by clint/ rank dimension " is presented uniformly at the meta end. The function is enabled by default without the need to configure a switch.
 
 ### 1.1 需求背景
 
@@ -30,7 +30,7 @@ MemCache 的客户端 Metric 拉取功能是一种可观测性增强特性，允
 
 ### 2.1 现状分析
 
-当前 MemCache 的 metric 体系完全位于 meta 端，是"被动统计"模式：
+The current metric system for MemCache is at the end of the meta and is a passive statistical mode:
 
 - meta 端有完整的 `MmcMetaMetricManager` 单例（70+ counter + per-rank 分组），但所有计数器在 meta 处理 client 请求时递增
 - client 端**没有任何 metric 收集器**，本地带宽、UBS IO 等指标对 meta 不可见
@@ -40,7 +40,7 @@ MemCache 的客户端 Metric 拉取功能是一种可观测性增强特性，允
 
 ### 2.2 方案选型
 
-基于"client 不监听端口"的架构约束，对三种候选方案对比如下：
+Based on the “clint unheard port” structural constraints, the three options are as follows:
 
 | 方案 | 传输方向 | client 改动 | meta 改动 | 扩展性 | 压力模型 | 推荐度 |
 |------|----------|-------------|-----------|--------|----------|--------|
@@ -226,7 +226,7 @@ struct ClientMetricSnapshot {
 - **序列化直接**：`NetMsgPacker` 对 POD 结构直接 memcpy，无 type/labels/unit 元数据开销
 - **维度用字段名表达**：`putOps`/`getOps`/`deleteOps` 天然区分 op 维度，`hbmCapacity`/`dramCapacity`/`ssdCapacity` 天然区分 medium 维度，无需 labels 概念
 - **meta 端输出显式**：facade 针对每个 data struct 写明确的 Prometheus 输出代码，metric name 与 label 在代码中定义，可读性强
-- **场景匹配**：MemCache 的 metric 是预定义业务指标（带宽、ubsIo、未来 cache_hit 等，预计个位数），不是用户运行时动态注册，强类型 schema 比"通用容器 + 运行时拼 key"更合适
+- **Scene Match**: MemCache metric is a predefined operational indicator (bandwidth, ubsIo, future cache_hit, etc., expected digits) which is not a user-run dynamic registration, strong type schema is more appropriate than "general packaging + run-time key"
 
 **扩展性 trade-off**：新增 collector 需在 `ClientMetricSnapshot` 与 `StatsReportRequest` 加字段（协议版本递增），变更显式可审查；这是有意为之的约束——指标增删本就需要业务定义、文档同步、测试，协议变更的代价在可接受范围。
 
@@ -667,7 +667,7 @@ void UbsIoCollector::Reset()
 若 client 未启用 UBS IO（`storageEnabled = false`），`GetResourceInfo` 可能返回失败或全 0。处理策略：
 
 - 接口失败时 `out.ubsIo` 保持默认 0（不抛异常，不影响其他 collector）
-- meta 端看到 `diskCap == 0 && memCap == 0` 可识别为"该 client 未启用 SSD"，**不视为 stale**（stale 仅由 `lastUpdateMs` 判断）
+- The meta-end saw `diskCap == 0 && memCap == 0` to be recognised as "the clit is not enabled SSD"**Not considered sale**(stale only determined by `lastUpdateMs`)
 
 ### 5.6 数据流
 
@@ -744,7 +744,7 @@ sequenceDiagram
 首期不实现，但保留接口：
 
 - `ML_STATS_REPORT_QUERY_REQ = 26`：meta 主动触发单 client 立即上报（用于排障），届时需 client 端注册反向 handler，或开启 `startListener`
-- 首期延迟分布以 client 预算 P50/P90/P99 直接以 `BandwidthMetricData` 的 `latencyPxx` 字段上报；若后续需要服务端 PromQL 动态算分位数，可在对应 data struct 追加 histogram bucket 字段（POD 数组，packer 直接支持）
+- The delayed distribution for the first period is reported directly in the Clit budget P50/P90/P99 as `latencyPxx` field for `BandwidthMetricData`; if follow-up service PromQL dynamical score is required, histogram boxet fields can be added to the corresponding data profile (POD array, packer direct support)
 
 ## 7. 实施步骤
 
@@ -812,10 +812,10 @@ sequenceDiagram
 
 ## 11. 注意事项
 
-1. **传输方向说明**：用户原始表述为"meta 定时拉取"，本方案基于 client 不监听端口的架构约束，采用"client 周期 Push + meta 读时 stale 判断"的等价实现，调度语义仍由 meta 主导
+1. **Transfer Direction Statement**: The original user expression is "meta tick-up" and this program is based on the structure constraints of the client that do not listen to the port, using the equivalent of the "clint cycle Push + meta read by status judgement ", which continues to be dominated by meta
 2. **功能默认启用**：不新增配置项开关，client 启动后自动注册并周期上报；如需临时关闭，可通过修改代码常量并重新编译实现
 3. **间隔与阈值**：上报间隔 30s、stale 阈值 90s 均为代码常量，调整需改源码并重新构建；stale 判断在读时惰性计算，检测周期由外部 Prometheus scrape 间隔决定
-4. **时间戳归属**：`StatsReportRequest` 与 `ClientMetricSnapshot` 均不含时间戳；`lastUpdateMs` 由 meta 端 `Update()` 时用本机时钟写入，stale 判断与"最后更新时间"展示都基于 meta 时钟——避免不同 client 机器时钟差异（NTP 偏差、VM 时钟漂移）导致 stale 误判或 Prometheus 时间序列错位
+4. **Time stamp attribution**`StatsReportRequest` and `ClientMetricSnapshot` do not contain timetamps; `lastUpdateMs` is written by its own clock at the meta end `Update()`, and stale judge and "last update time" displays are based on meta clocks - avoiding differences (NTP deviations, VM clock drift) between machine clocks leading to stale miscalculation or Prometheus time series errors
 5. **依赖管理**：本方案不引入新的外部依赖，prometheus-cpp、acc_links 等均已在仓库中使用
 6. **文档同步**：REST 端点变更需同步 `doc/memcache_restful_api.md`；安全相关（零新增端口）需评估 `doc/SECURITYNOTE.md`
 7. **命名规范**：新增 C/C++ 代码遵守 `doc/c_cpp_naming.md`，文件 `snake_case`、类 `UpperCamelCase`、成员变量 `_` 结尾
@@ -835,4 +835,4 @@ sequenceDiagram
 
 ## 13. 总结
 
-MemCache 客户端 Metric 拉取方案采用"client 周期 Push 上报 + meta 读时 stale 判断"的混合模式，在 client 不监听端口的现有架构约束下，实现了"meta 定时收集各 client metric"的等价语义。方案复用现有 TCP RPC 通道与 `MmcPeriodicTask` 调度器，零新增端口、零新增配置项，功能默认启用；stale 判断借 Prometheus scrape 周期在读时惰性计算，省去独立后台任务，时间戳统一由 meta 本机时钟写入，规避 client 机器时钟差异。BandwidthMetric 通过独立的 `MmcBandwidthSampler` 模块在 `BatchGet`/`BatchPut` 埋点采集字节/耗时/分位数；UbsIoMetric 基于 UBS IO 库计划新增的 `UbsiogetResourceInfo` 接口（落地前需先在 `DlUbsioApi`+`MmcUbsIoProxy` 完成封装，见 5.3 前置依赖）获取容量/已用；两类指标经强类型 POD 结构平铺上报，序列化直接、字段可读、编译期检查，新增 collector 仅需 5 步即可扩展。首期支持带宽与 UBS IO 两类指标，后续可平滑扩展至缓存命中率、延迟分布等指标类型，为 MemCache 提供完整的客户端可观测性能力。
+MemCache The client Metric puller uses a hybrid mode of "client cycle Push Report + meta read-time stale" and achieves the equivalent term "meta regularly collects each cent metric" with the existing TCP RPC channel and the existing structure of the client without listening to the port. `MmcPeriodicTask` Scheduler, zero new ports, zero new configurations, functionality default enabled; stale judges in the reading inertity calculation of Prometheus scrape cycle, saves independent backstage tasks, timetamps are written by meta on-board clocks, and avoids clint machine clock differences.BandwidthMetric Through independence `MmcBandwidthSampler` Module in `BatchGet`/`BatchPut` Bytes/time-consuming/species of burial sites;UbsIoMetric Added to UBS IO library program `UbsiogetResourceInfo` Interface (to be present before landing) `DlUbsioApi`+`MmcUbsIoProxy` Cover it up, see. 5.3 Acquiring capacity/used; two types of indicators are reported through a strong type of POD structure, sequenced directly, readable fields, compiler check, and add a new collator that can be expanded only by 5 steps. The first phase supports two types of indicators, Bandwidth and UBS IO, which can then be smoothed to the type of indicators, such as CAL, delayed distribution, etc. MemCache Provide complete client-observability capability.

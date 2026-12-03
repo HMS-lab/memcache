@@ -38,11 +38,13 @@ See the MemCache [**branch release strategy**](https://ascend-memcache.readthedo
 
 MemCache is a high-performance distributed KVCache storage engine designed for LLM and GR inference. Its main features include:
 
-- **Object-based API**: Supports batched and non-batched put/get/exist/remove operations, as well as read/write APIs for multi-layer KV blocks.
-- **Tiered cache pool**: Supports HBM, DDR, and SSD tiers, moving data between tiers through eviction and prefetch.
-- **High bandwidth and low latency**: Uses [MemFabric](https://gitcode.com/Ascend/memfabric_hybrid) as the foundation for tiered memory and heterogeneous network transfers. On Ascend hardware, paths including device_rdma (A2), device_sdma (A3), host_rdma (A2/A3), and device_urma (A5) provide OneCopy direct data access across machines and media for high-bandwidth, low-latency reads and writes. On Kunpeng hardware, host_urma (K5) is supported. host_shm enables shared-memory communication on the same node.
-- **Scaling**: LocalService instances can join and leave dynamically.
-- **High availability**: In Kubernetes clusters, MetaService supports active-active operation and metadata recovery, providing best-effort HA.
+- **Object-based APIs**: Supports individual and batch put, get, exist, and remove operations, plus read and write APIs for multilayer KV blocks.
+- **Tiered cache pools**: Uses HBM, DRAM, and SSD as cache tiers and moves hot and cold data between tiers through prefetching and eviction.
+- **High bandwidth and low latency**: Uses [MemFabric](https://gitcode.com/Ascend/memfabric_hybrid) as the foundation for tiered memory and heterogeneous network transfers.
+  On Ascend hardware, `device_rdma` (A2), `device_sdma` (A3), `host_rdma` (A2/A3), and `device_urma` (A5) provide direct OneCopy data access across hosts and memory tiers.
+  Kunpeng hardware supports `host_urma` (K5). The `host_shm` protocol provides shared-memory communication within a node.
+- **Dynamic scaling**: LocalService instances can join or leave at runtime.
+- **High availability**: On Kubernetes, MetaService supports multiple active instances and metadata recovery for best-effort high availability.
 
 <div align="center">
   <img src="./docs/zh/source/memcache_architecture.png" alt="architecture">
@@ -52,15 +54,15 @@ MemCache is a high-performance distributed KVCache storage engine designed for L
 
 MemCache consists of two core components: LocalService and MetaService.
 
-- **MetaService**：
-  - Manages memory-pool allocation across the cluster and handles LocalService join and leave events.
-  - Runs as a standalone process and can be started through the Python API or as a binary. See [wheel installation and usage](./docs/zh/install_whl.md) and [run-package installation and usage](./docs/zh/install_run.md).
+- **MetaService**
+  - Allocates and manages memory-pool capacity throughout the cluster and handles LocalService membership changes.
+  - MetaService runs as a standalone process. Start it through the [Python API](./docs/zh/install_whl.md) or launch the [binary](./docs/zh/install_run.md).
   - Supports two deployment modes:
   ***1. Standalone mode***: A single MetaService process is easy to deploy, but creates a single point of failure. If the process crashes or becomes unreachable, the system cannot provide service until it recovers.
   ***2. HA mode***: Uses Kubernetes ClusterIP Services and Lease resources. This more complex deployment runs multiple MetaService instances for active-active high availability. See [how to deploy a MemCache HA cluster](https://ascend-memcache.readthedocs.io/zh-cn/latest/user_guide/deployment_guide/%E6%80%8E%E4%B9%88%E9%83%A8%E7%BD%B2%E4%B8%80%E4%B8%AAmemcache%E7%9A%84HA%E9%9B%86%E7%BE%A4/).
 
 - **LocalService**: Provides the following functions:
-  - **Client**: Exposes APIs to application processes through a shared library distributed as a wheel or `.so` file.
+  - **Client**: Applications load LocalService as a shared library distributed as a wheel or shared object and invoke its API.
   - **Memory provider**: Provides a contiguous memory region for the memory pool. Other LocalService instances can access it directly by address.
 
 ### 📁 Project Structure
@@ -77,7 +79,7 @@ src/memcache/csrc/                        # C++ core implementation
   │    └── mmc_meta_net_server.cpp        # RPC network server
   ├── client/                             # Local client loaded by inference processes as a wheel/shared library
   │    ├── mmc_client_default.cpp         # Core client implementation (batch put/get/copy)
-  │    ├── mmc_meta_net_client.cpp        # RPC network client
+  │    └── mmc_meta_net_client.cpp        # RPC network client
   ├── local_service/                      # LocalService: memory provider
   │    ├── mmc_local_service_default.cpp  # Main LocalService implementation
   │    └── mmc_bm_proxy.cpp               # MemFabric BM semantic proxy
@@ -91,13 +93,13 @@ src/memcache/csrc/                        # C++ core implementation
 
 ## 🔥 Performance
 
-MemCache provides large memory pools and high-performance H2D, D2H, **D2RH, and RH2D** data access. Because MemCache uses [MemFabric](https://gitcode.com/Ascend/memfabric_hybrid) as its pooling foundation, it supports OneCopy direct data access across machines and media, including RH2D and D2RH. The figure below compares RH2D with other transfer paths.
+MemCache provides a high-capacity memory pool and high-performance H2D, D2H, D2RH, and RH2D transfers. Built on [MemFabric](https://gitcode.com/Ascend/memfabric_hybrid), it uses OneCopy for direct transfers across hosts and memory tiers, including RH2D and D2RH. The diagram compares RH2D with paths that use an intermediate copy.
 <div align="center">
   <img src="./docs/zh/source/memcache_rh2d.png" alt="RH2D">
 </div>
 
 Based on OneCopy direct access across machines and media, the following performance tests were run on A2/A3.
-The test simulates KV-sized blocks for the DeepSeek-R1 model. Each block is 61×128K + 61×16K = 8784KB ≈ 8.57MB across 122 discontiguous addresses.
+The benchmark simulates a DeepSeek-R1 KV block. A block spans 122 discrete addresses and contains 61 × 128 KB + 61 × 16 KB = 8,784 KB (about 8.57 MB).
 
 - Read/write performance using a two-node memory pool with two Ascend A2 nodes (8 cards per node):
 

@@ -78,11 +78,11 @@ struct UbsIoSeparatedMember {
     friend Type GetMember(UbsIoSeparatedMember);
 };
 struct BatchExistSymbol {
-    using Type = ubsio_batch_existFunc *;
+    using Type = ubsioBatchExistFunc *;
     friend Type GetMember(BatchExistSymbol);
 };
 struct ExistSymbol {
-    using Type = ubsio_existFunc *;
+    using Type = ubsioExistFunc *;
     friend Type GetMember(ExistSymbol);
 };
 
@@ -262,8 +262,8 @@ protected:
     MmcLocalServiceDefault local_{"rebuild_test"};
     MmcRef<RebuildNetEngine> engine_;
     RebuildBackend backend_;
-    ubsio_batch_existFunc originalBatchExist_ = nullptr;
-    ubsio_existFunc originalExist_ = nullptr;
+    ubsioBatchExistFunc originalBatchExist_ = nullptr;
+    ubsioExistFunc originalExist_ = nullptr;
     const MmcMemBlobDesc ssd_{kLocalRank, 0, kBlobSize, MEDIA_SSD};
     const MmcMemBlobDesc dram_{kLocalRank, kDramGva, kBlobSize, MEDIA_DRAM};
     const MmcMemBlobDesc hbm_{kLocalRank, kHbmGva, kBlobSize, MEDIA_HBM};

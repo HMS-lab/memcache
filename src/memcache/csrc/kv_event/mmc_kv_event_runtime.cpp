@@ -110,24 +110,25 @@ std::unique_ptr<kv_event::IKvEventTransport> MmcKvEventRuntime::MakeTransport(co
 #endif
 }
 
-void MmcKvEventRuntime::Start(const mmc_meta_service_config_t &options,
+void MmcKvEventRuntime::Start(const kv_event::KvEventConfig &config, bool haEnable,
                               std::function<std::string(uint32_t)> backendIdResolver)
 {
 #ifdef MMC_ENABLE_KV_EVENTS
-    kv_event::KvEventConfig kvConfig = BuildKvEventConfig(options);
-    if (!kvConfig.enabled) {
+    if (!config.enabled) {
         return;
     }
     impl_ = std::make_unique<Impl>();
-    impl_->backendIdResolver = backendIdResolver;
-    auto transport = MakeTransport(kvConfig);
-    impl_->publisher = std::make_unique<kv_event::KvEventPublisher>(kvConfig, std::move(transport));
-    impl_->publisher->SetActive(!options.haEnable);
+    impl_->backendIdResolver = std::move(backendIdResolver);
+    auto transport = MakeTransport(config);
+    impl_->publisher = std::make_unique<kv_event::KvEventPublisher>(config, std::move(transport));
+    impl_->publisher->SetActive(!haEnable);
     MMC_LOG_TRACE("kv_events publisher created, transport_type="
-                  << static_cast<int>(kvConfig.transportType) << " enabled=" << impl_->publisher->Enabled()
-                  << " curve=" << (kvConfig.curveEnable ? "on" : "off") << " ha=" << options.haEnable);
+                  << static_cast<int>(config.transportType) << " enabled=" << impl_->publisher->Enabled()
+                  << " curve=" << (config.curveEnable ? "on" : "off") << " ha=" << haEnable);
 #else
-    (void)options;
+    (void)config;
+    (void)haEnable;
+    (void)backendIdResolver;
 #endif
 }
 

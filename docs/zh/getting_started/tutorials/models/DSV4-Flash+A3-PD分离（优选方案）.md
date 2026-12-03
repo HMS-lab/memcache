@@ -2,20 +2,74 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distributed KV Cache cache system designed for the AI reasoning scene, which achieves finer refinements for the arctic nodes, servers, and provides better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, SGLang, MindIE, etc.
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
 
+## Deployment View
+
+2 A3 nodes divided by 1P1D, adopted**Disaggregated deployment**: each node is contributed by an independent LocalService process memory (`dram.size = 100GB`), the LocalService Clinic of the vLLM process is only responsible for data reading and writing (`dram.size = 0`) and `device_sdma` transmissions between nodes; requests are forwarded to the P/ D node by the requested agent. MetaService is deployed at one of the nodes.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph P["P Node (A3)"]
+        SP["Independent LocalService process <br/> contribution memory dram.size = 100GB"]:::ls
+        VP["vLLM Prefill Process<br/>Internal LocalService Client<br/>dram.size = 0"]:::client
+        VP -- "KV cache reads and writes" --> SP
+    end
+    subgraph D["D Node (A3)"]
+        SD["Independent LocalService process <br/> contribution memory dram.size = 100GB"]:::ls
+        VD["vLLM Decode Process<br/>Internal LocalService Client<br/>dram.size = 0"]:::client
+        VD -- "KV cache reads and writes" --> SD
+    end
+    M["MetaService process <br/> deployed at any node"]:::meta
+    X["Request to forward agent <br/>Q1QX"]:::proxy
+    SP -- "meta_service_url" --> M
+    SD -- "meta_service_url" --> M
+    VP -- "meta_service_url" --> M
+    VD -- "meta_service_url" --> M
+    X --> VP
+    X --> VD
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["vLLM process built-in Client (a process per card) <br/>dram.size = 0, not contributing memory"]:::client
+        LG2["Separation of deployment (one process per node)<br/>Independence LocalService Process Contribution Memory<br/>dram.size = contribution per process (node)"]:::ls
+        LG3["MetaService"]:::meta
+        LG4["Request forwarding proxy"]:::proxy
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| Independent LocalService | One process per node | `mmc-local-standalone.conf` | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
+
+> Note: Two LocalService configurations need to be consistent except for `dram.size`, and `meta_service_url`, `config_store_url` must point to the MetaService node.
+>
+> `ock.mmc.local_service.dram.size` in `mmc-local.conf` on the side of the client (vLLM process) needs to be clearly set to `0`: the default value of the configuration item is not 0 and does not set it to add an additional DRAM to the reasoning process.
+
 ## 测试结果
 
-使用aisbench前缀测试工具验证：
-工具使用文档：`https://github.com/rayn-zzz/aisbench_auto_tools_prefix/tree/main`
+Validate with aisbench prefix:
 
-case1: 90%前缀，输入token数128K，输出token数1，并发60，共240条请求，其中有15个不同的前缀，每16个请求共享一个前缀.
+Tools use documents:[aisbench prefix test tool](https://github.com/rayn-zzz/aisbench_auto_tools_prefix/tree/main).
 
-`python3 aisbench_test.py --input_len 131072 --output_len 1 --data_num 240 --concurrency 60 --request_rate 0 --dataset_type prefix_cache --prefix_num 15 --repeat_rate 0.9 --prefix_test --dp 4`
+**case1**: 90% prefix, enter token number 128K, output token number 1 and issue 60, 240 requests, of which 15 are different prefixes, one for each 16 requests.
 
-测试结果：
+```bash
+python3 aisbench_test.py --input_len 131072 --output_len 1 --data_num 240 --concurrency 60 --request_rate 0 --dataset_type prefix_cache --prefix_num 15 --repeat_rate 0.9 --prefix_test --dp 4
+```
+
+**Test Results**
 
 | 是否开启memcache | mean ttft(ms) | mean tpot(ms) | HBM命中率 | DRAM命中率 |
 |--|--|--|--|--|
@@ -24,7 +78,7 @@ case1: 90%前缀，输入token数128K，输出token数1，并发60，共240条�
 
 ## 环境说明
 
-【硬件规格】：Atlas 800IA3 * 2
+[hardware specifications]: Atlas 800I A3 * 2
 
 【模型权重】：[DeepSeek-V4-Flash-w8a8-mtp](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp)
 
@@ -44,9 +98,10 @@ case1: 90%前缀，输入token数128K，输出token数1，并发60，共240条�
 docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1
 ```
 
-启动容器的命令可参考 [vllm-ascend 部署 DeepSeek-V4-Flash 官方指导文档](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/DeepSeek-V4-Flash.html) 。
+The order to activate the container is available. [vllm-ascend Deployment DeepSeek-V4-Flash Official Guidance Document](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/DeepSeek-V4-Flash.html).
 
-<span style="color:#e60000;">**备注：** 当前v0.23.0rc1版本的vllm-ascend在A3上开启memcache作为内存池化后端时存在已知兼容性问题</span>，需要在镜像中将以下代码修改，或者通过git补丁的形式合入以规避此问题。目前vllm-ascend仓库中已修复此问题，预计下个release版本正式解决。
+> [! TIP] Remarks
+> <span style="color: #e60000; '>The current vllm-ascend version of v23.0 rc1 has known compatibility problems </span > when opening memcache on A3 as the back end of the memory pool, either by changing the following code in the mirror or by combining it in the form of git patches to avoid the problem. The issue has now been repaired in the vllm-ascend repository and is expected to be formally resolved in the next release version.
 
 ```diff
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
@@ -63,7 +118,7 @@ docker pull quay.io/ascend/vllm-ascend:v0.23.0rc1
 
 ### 2. 安装MemCache
 
-vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式查询已有版本：
+MemCache and its companions have been installed in the official vllm-ascend mirror, and the available versions can be consulted in the following ways:
 
 ```shell
 pip list | grep mem
@@ -80,9 +135,9 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 下载链接：
 
-[memfabric](https://pypi.org/project/memfabric-hybrid/#history)
+- [memfabric](https://pypi.org/project/memfabric-hybrid/#history)
 
-[memcache](https://pypi.org/project/memcache-hybrid/#history)
+- [memcache](https://pypi.org/project/memcache-hybrid/#history)
 
 安装其他非正式发布版可以直接源码编译安装，参考 [官方编译文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md) 即可。
 
@@ -92,7 +147,7 @@ MemCache由MetaService和LocalService两个组件构成，其中LocalService负�
 
 For MemCache on A3, use the device_sdma protocol with the [separate deployment](https://ascend-memcache.readthedocs.io/zh-cn/latest/getting_started/MemCache%2BvLLM%2BA3%E7%8B%AC%E7%AB%8B%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B/) mode for optimal performance.
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下
+On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
 
 ```text
 /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/
@@ -104,7 +159,7 @@ For MemCache on A3, use the device_sdma protocol with the [separate deployment](
 
 在任一节点上准备MetaService配置文件。
 
-将以下 `<ip_or_domain>` 字段替换为实际环境中ip地址或域名，端口可根据需要修改，修改后需同步修改LocalService配置文件中的ip或域名以及端口。
+Replace the following `<ip_or_domain>` field with an IP address or domain name in the physical environment, where the port can be modified as necessary, with simultaneous changes to the IP or domain name and port in the LocalService configuration file.
 
 ```ini
 ## Meta service start-up url
@@ -138,9 +193,6 @@ ock.mmc.local_service.config_store_url = tcp://<ip_or_domain>:6000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
-
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
 
@@ -154,29 +206,29 @@ ock.mmc.local_service.max.dram.size = 1024GB
 ## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
 ```
 
-分离部署模式每个节点需准备两份配置文件，分别给独立LocalService进程以及和VLLM推理进程集成的Client使用。其中独立LocalService进程负责贡献内存。VLLM集成的Client进程负责数据读写和传输等。两份配置文件区别如下，其他字段须保持一致：
+The separate deployment mode requires two configurations for each of the individual LocalService processes and for the Clints that integrate the VLLM reasoning processes. In this case, the independent LocalService processes contribute memory. The VLLM integrated Client processes are responsible for data reading, writing, transmission, etc. The two profiles are as follows, and the other fields need to be consistent:
 
-##### 独立LocalService进程配置文件
+- **Independent LocalService process configuration file**
 
-```ini
-## DRAM space usage
-## 根据实际情况修改dram的size
-ock.mmc.local_service.dram.size = 100GB
-```
+    ```ini
+    ## DRAM space usage
+    ## 根据实际情况修改dram的size
+    ock.mmc.local_service.dram.size = 100GB
+    ```
 
-##### VLLM推理进程Client配置文件
+- **The VLLM reasoning process Client configuration file**
 
-```ini
-## DRAM space usage
-## dram的size设置为0，不贡献内存
-ock.mmc.local_service.dram.size = 0
-```
+    ```ini
+    ## DRAM space usage
+    ## dram的size设置为0，不贡献内存
+    ock.mmc.local_service.dram.size = 0
+    ```
 
-建议分别保存为`mmc-local-standalone.conf`和`mmc-local.conf`.
+It is suggested to save as `mmc-local-standalone.conf` and `mmc-local.conf`, respectively.
 
 #### 准备独立LocalService进程启动脚本
 
-在每个节点上准备如下脚本，假设命名为`memcache_standalone.py`.
+Prepare the following script for each node, assuming the name `memcache_standalone.py`.
 
 ```python
 import time
@@ -196,7 +248,7 @@ if __name__ == "__main__":
         time.sleep(1)
 ```
 
-更多配置可以参考[官方配置文档](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md).
+More configurations for reference[Official Configuration Document](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md).
 
 ### 4. 准备推理服务启动相关脚本
 
@@ -522,49 +574,50 @@ vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-w8a8
 
 在任一节点上准备以下文件：
 
-从vllm-ascend仓库中获取代理程序[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+1. Get agent from vllm-ascend repository[load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
-再准备启动此py脚本的bash脚本，假设命名为`start_proxy.sh`（需要修改其中`<proxy_ip>`、`<p_ip>`、`<d_ip>`为服务实际启动的ip地址，`<proxy_ip>`为启动proxy的节点ip，`<p_ip>`、`<d_ip>`分别为p、d节点的ip）
+2. Ready to start this py script with a bash script.
+   Assume that `start_proxy.sh` is named (where `<proxy_ip>`, `<p_ip>`, `<d_ip>` is the IP address that actually starts for the service, `<proxy_ip>` is the IP, `<p_ip>` and `<d_ip>` are the IP for the start of the proxy node, respectively, at p, d).
 
-```bash
-unset http_proxy
-unset https_proxy
-python load_balance_proxy_server_example.py \
-  --port 8025 \
-  --host <proxy_ip> \
-  --prefiller-hosts \
-    <p_ip> \
-    <p_ip> \
-    <p_ip> \
-    <p_ip> \
-  --prefiller-ports \
-    7100 7101 7102 7103 \
-  --decoder-hosts \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-    <d_ip> \
-  --decoder-ports \
-    7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115 \
-```
+    ```bash
+    unset http_proxy
+    unset https_proxy
+    python load_balance_proxy_server_example.py \
+    --port 8025 \
+    --host <proxy_ip> \
+    --prefiller-hosts \
+        <p_ip> \
+        <p_ip> \
+        <p_ip> \
+        <p_ip> \
+    --prefiller-ports \
+        7100 7101 7102 7103 \
+    --decoder-hosts \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+        <d_ip> \
+    --decoder-ports \
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115 \
+    ```
 
 ### 5. 拉起服务
 
 #### 5.1 拉起MetaService服务
 
-在任一节点拉起MetaService元数据管理服务，配置文件路径修改为实际路径
+Starts the MetaService metadata management service at any node, and the configuration file path is changed to the actual path.
 
 ```bash
 export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
@@ -573,7 +626,7 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 #### 5.2 拉起LocalService独立进程
 
-在所有节点拉起LocalService独立进程，配置文件路径修改为实际路径
+Starts the LocalService independent process at all nodes and changes the configuration file path to the actual path.
 
 ```bash
 export MMC_LOCAL_CONFIG_PATH="/xxx/mmc-local-standalone.conf"
@@ -584,15 +637,15 @@ python3 memcache_standalone.py
 
 #### 5.3 拉起VLLM推理服务
 
-需修改其中 `<p_ip>` 和 `<d_ip>` 为p、d节点的ip，如需修改端口请同步修改请求转发代理程序脚本`start_proxy.sh`.
+The IP of which `<p_ip>` and `<d_ip>` are p, d nodes need to be modified, synchronise the port to change the request to forward the proxy script `start_proxy.sh`.
 
-P节点：
+**P Node**
 
 ```bash
 python launch_online_dp.py --dp-size 4 --tp-size 4 --dp-size-local 4 --dp-rank-start 0 --dp-address <p_ip> --dp-rpc-port 12321 --vllm-start-port 7100
 ```
 
-D节点：
+**D Node**
 
 ```bash
 python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address <d_ip> --dp-rpc-port 12321 --vllm-start-port 7100
@@ -600,7 +653,7 @@ python launch_online_dp.py --dp-size 16 --tp-size 1 --dp-size-local 16 --dp-rank
 
 #### 5.4 拉起请求转发代理程序脚本
 
-在任一节点拉起
+Pull up at any node.
 
 ```bash
 bash start_proxy.sh

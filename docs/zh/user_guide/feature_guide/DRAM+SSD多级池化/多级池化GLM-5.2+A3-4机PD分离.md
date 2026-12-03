@@ -260,7 +260,7 @@ ock.mmc.log_level = info
 ```
 
 > [!TIP] 注意
-> 以上3处 127.0.0.1 需改为启动meta_service服务节点IP。
+> The three above `<P0_node_ip>` addresses need to be changed to the IP address for the startup of the meta_service service node.
 
 **修改LocalService 配置文件：**
 
@@ -281,9 +281,6 @@ ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma

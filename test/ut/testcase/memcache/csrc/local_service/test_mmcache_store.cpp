@@ -9,13 +9,18 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
 */
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <stdlib.h>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 #include "gtest/gtest.h"
 #include "mmcache.h"
 #include "mmc_def.h"
@@ -26,6 +31,7 @@
 #include "mmc.h"
 #include "mmcache_store.h"
 #include "mmc_logger.h"
+#include "smem_bm_def.h"
 
 using namespace testing;
 using namespace std;
@@ -63,7 +69,8 @@ void TestMmcacheStore::TearDown()
     std::remove(confPath_.c_str());
 }
 
-static int GenerateLocalConf(std::string confPath)
+static int GenerateLocalConf(std::string confPath, const std::string &dramSize = "32MB",
+                             const std::string &hbmSize = "32MB")
 {
     std::ofstream outFile(confPath);
     if (!outFile.is_open()) {
@@ -95,8 +102,8 @@ static int GenerateLocalConf(std::string confPath)
     outFile << "ock.mmc.config_store.tls.package.path = /opt/ock/security/libs/" << std::endl;
     outFile << "ock.mmc.config_store.tls.decrypter.path =" << std::endl;
     outFile << "ock.mmc.local_service.protocol = device_sdma" << std::endl;
-    outFile << "ock.mmc.local_service.dram.size = 32MB" << std::endl;
-    outFile << "ock.mmc.local_service.hbm.size = 32MB" << std::endl;
+    outFile << "ock.mmc.local_service.dram.size = " << dramSize << std::endl;
+    outFile << "ock.mmc.local_service.hbm.size = " << hbmSize << std::endl;
 
     outFile << "ock.mmc.local_service.hcom_url = " << kMmcacheStoreHcomUrl << std::endl;
     outFile << "ock.mmc.local_service.hcom.tls.enable = false" << std::endl;
@@ -1228,4 +1235,117 @@ TEST_F(TestMmcacheStore, BatchCopySkipsReadableBlob)
     for (size_t i = 0; i < sizes.size(); ++i) {
         free(buffer1[i]);
     }
+}
+
+// Assue #413 Rewind: 1GB DRAM pool, 1 MB KV first, 8 threads combined BatchPutx 128 1MB KV (total 1GB needs)
+// The water level check and distribution of non-atoms: no water levels were exceeded and no triggers were triggered at the time of the first RPC check.
+// eviction, actual allocation exhausts the pool and returns -3016. Verify that CheckAndEvict and a 50 ms delay
+// Save failed key.
+TEST_F(TestMmcacheStore, ConcurrentBatchPutAllocOomRetry)
+{
+    constexpr uint32_t OOM_STRESS_THREAD_NUM = 8;
+    constexpr uint32_t OOM_STRESS_KEYS_PER_BATCH = 128;
+    constexpr uint64_t OOM_STRESS_KV_SIZE = 1UL << 20;   // 1MB
+    constexpr uint64_t OOM_STRESS_POOL_DRAM = 1UL << 30; // 1GB, same as conf "1GB"
+    constexpr uint32_t OOM_STRESS_TOTAL_KEYS = OOM_STRESS_THREAD_NUM * OOM_STRESS_KEYS_PER_BATCH;
+
+    auto metaService = StartMetaService();
+    ASSERT_NE(metaService, nullptr);
+
+    const std::string stressConf = "./local-service-oom-stress.conf";
+    ASSERT_EQ(GenerateLocalConf(stressConf, "1GB", "0"), 0);
+    std::string oldConfPath = MMC_LOCAL_CONF_PATH;
+    MMC_LOCAL_CONF_PATH = stressConf;
+
+    std::shared_ptr<ObjectStore> store = ObjectStore::CreateObjectStore();
+    ASSERT_EQ(store->Init(0), 0);
+
+    // Preheat: Write 1 1MB KV to create LRU baseline
+    void *warmBuf = malloc(OOM_STRESS_KV_SIZE);
+    ASSERT_NE(warmBuf, nullptr);
+    ASSERT_EQ(store->RegisterBuffer(warmBuf, OOM_STRESS_KV_SIZE), 0);
+    auto warmRet = store->BatchPutFrom({"oom_stress_warmup"}, {warmBuf}, {OOM_STRESS_KV_SIZE}, SMEMB_COPY_H2G);
+    ASSERT_EQ(warmRet.size(), 1U);
+    ASSERT_EQ(warmRet[0], MMC_OK);
+
+    // Source buffer will not be actually read in mock copy links, repeat 1MB registered memory for each line and avoid 2GB host allocation
+    std::vector<void *> threadBufs(OOM_STRESS_THREAD_NUM, nullptr);
+    for (uint32_t tid = 0; tid < OOM_STRESS_THREAD_NUM; ++tid) {
+        threadBufs[tid] = malloc(OOM_STRESS_KV_SIZE);
+        ASSERT_NE(threadBufs[tid], nullptr);
+        ASSERT_EQ(store->RegisterBuffer(threadBufs[tid], OOM_STRESS_KV_SIZE), 0);
+    }
+
+    std::vector<std::vector<int>> threadResults(OOM_STRESS_THREAD_NUM);
+    std::atomic<uint32_t> readyCount{0};
+    bool startReleased = false;
+    std::mutex barrierMutex;
+    std::condition_variable barrierCv;
+    std::vector<std::thread> workers;
+    workers.reserve(OOM_STRESS_THREAD_NUM);
+    for (uint32_t tid = 0; tid < OOM_STRESS_THREAD_NUM; ++tid) {
+        workers.emplace_back([&store, &threadBufs, &threadResults, &readyCount, &startReleased, &barrierMutex,
+                              &barrierCv, tid, OOM_STRESS_KEYS_PER_BATCH, OOM_STRESS_KV_SIZE]() {
+            std::vector<std::string> keys;
+            keys.reserve(OOM_STRESS_KEYS_PER_BATCH);
+            for (uint32_t j = 0; j < OOM_STRESS_KEYS_PER_BATCH; ++j) {
+                keys.push_back("oom_stress_t" + std::to_string(tid) + "_k" + std::to_string(j));
+            }
+            std::vector<void *> buffers(OOM_STRESS_KEYS_PER_BATCH, threadBufs[tid]);
+            std::vector<size_t> sizes(OOM_STRESS_KEYS_PER_BATCH, OOM_STRESS_KV_SIZE);
+            {
+                // Fence: 8 threads into BatchPut at the same time. Revert water level check competitive windows
+                std::unique_lock<std::mutex> lock(barrierMutex);
+                if (++readyCount == OOM_STRESS_THREAD_NUM) {
+                    startReleased = true;
+                    barrierCv.notify_all();
+                } else {
+                    barrierCv.wait(lock, [&startReleased]() { return startReleased; });
+                }
+            }
+            threadResults[tid] = store->BatchPutFrom(keys, buffers, sizes, SMEMB_COPY_H2G);
+        });
+    }
+    for (auto &worker : workers) {
+        worker.join();
+    }
+
+    uint32_t okCount = 0;
+    uint32_t allocOomCount = 0;
+    uint32_t unexpectedCount = 0;
+    for (const auto &results : threadResults) {
+        EXPECT_EQ(results.size(), OOM_STRESS_KEYS_PER_BATCH);
+        for (const int result : results) {
+            if (result == MMC_OK) {
+                ++okCount;
+            } else if (result == MMC_NOT_ENOUGH_MEMORY) {
+                ++allocOomCount;
+            } else {
+                ++unexpectedCount;
+            }
+        }
+    }
+    std::cout << "oom stress: demand=" << OOM_STRESS_TOTAL_KEYS << " keys ("
+              << OOM_STRESS_TOTAL_KEYS * OOM_STRESS_KV_SIZE / OOM_STRESS_POOL_DRAM << "x pool capacity), ok=" << okCount
+              << ", residualOom(-3016)=" << allocOomCount << ", unexpected=" << unexpectedCount << std::endl;
+
+    // 1) Failure must be all pure capacity - 3016, not allowing structural errors (-1, etc.) to be mixed into re-test links
+    EXPECT_EQ(unexpectedCount, 0U);
+    // 2) Retry + phase-out rescue: demand is exactly the same as pool capacity (no phase-out triggered by non-exalting water levels at the first round of inspections, post-depression - 3016),
+    //    If no one is rescued, the amount of distribution before the impact; > = 98% indicates that the failure is almost complete by the re-test round
+    EXPECT_GE(okCount, OOM_STRESS_TOTAL_KEYS - OOM_STRESS_TOTAL_KEYS / 50);
+    // 3) Residues - 3016 Condense up to 2%
+    EXPECT_LE(allocOomCount, OOM_STRESS_TOTAL_KEYS / 50);
+
+    for (uint32_t tid = 0; tid < OOM_STRESS_THREAD_NUM; ++tid) {
+        store->UnRegisterBuffer(threadBufs[tid], OOM_STRESS_KV_SIZE);
+        free(threadBufs[tid]);
+    }
+    store->UnRegisterBuffer(warmBuf, OOM_STRESS_KV_SIZE);
+    free(warmBuf);
+
+    store->TearDown();
+    mmcs_meta_service_stop(metaService);
+    MMC_LOCAL_CONF_PATH = oldConfPath;
+    std::remove(stressConf.c_str());
 }

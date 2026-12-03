@@ -2,23 +2,23 @@
 
 ## Symptoms
 
-Mixing MemCache and MemFabric installations from different Python environments can prevent the inference framework from starting or cause data-access failures, with errors such as:
+The combination of memcache and memfabric in several Python environments in the environment makes the reason framework service impossible to pull up or fail to access.
 
-```ini
+```output
 unpack response body failed, result: -1
 ```
 
-The logged shared-library version may also differ from the installed MemCache and MemFabric versions:
+Or the so-library version printed does not match the installation of memcache and memfabric:
 
-```ini
-hybm init successfully,  library version: xxx"
+```output
+hybm init successfully,  library version: xxx
 ```
 
 ## Root Cause
 
-The inference framework's Python environment does not match the MemCache and MemFabric paths exported in `LD_LIBRARY_PATH`, causing startup or access failures.
+This issue arises from the fact that the Python version used in the reasoning framework and the lack of consistency between the path of memcache and memfabric, as specified by the Export_LIBRARY_PATH, make it impossible to pick up or access to it.
 
 ## Solution
 
-Check that installed MemCache and MemFabric versions match the paths in `LD_LIBRARY_PATH`. Also check the inference framework and MemCache MetaService startup scripts.
-If they differ, use matching versions.
+Checks whether the installed memcache and memfabric versions and the export LD_LIBRARY_PATH specified the same path for memcache and memfabric, as well as the reasoning framework script and memcache metaservice start scripts.
+Inconsistencies were changed to the same version.

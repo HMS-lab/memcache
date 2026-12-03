@@ -198,6 +198,13 @@ public:
         return MMC_OK;
     }
 
+    virtual Result GetPeerIpPort(uint32_t peerId, std::string &ipPort)
+    {
+        (void)peerId;
+        (void)ipPort;
+        return MMC_LINK_NOT_FOUND;
+    }
+
     /**
      * @brief Register callback function of request received
      *

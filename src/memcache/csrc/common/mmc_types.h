@@ -56,6 +56,7 @@ enum MmcErrorCode : int32_t {
     MMC_GVA_RANGE_ALREADY_WRITTEN = -3107,
     MMC_WRITE_READABLE_BLOB = -3108,
     MMC_SKIPPED = -3109,
+    MMC_TARGET_DRAINING = -3110,
 };
 
 inline std::ostream &operator<<(std::ostream &os, MmcErrorCode errCode)
@@ -186,9 +187,12 @@ struct MmcLocalMemlInitInfo {
     uint64_t capacity_;
 };
 
+constexpr uint8_t MAX_LOCAL_FILE_SLOT = 16;
+
 struct StorageOptions {
     bool storageEnabled{false};
     bool ssdMetadataSeparated{false};
+    uint8_t slot{0};
 };
 
 union MmcOperateIdUnion {

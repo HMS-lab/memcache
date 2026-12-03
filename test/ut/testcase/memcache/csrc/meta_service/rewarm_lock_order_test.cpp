@@ -145,7 +145,7 @@ protected:
         if (std::get<1>(GetParam()) == FailurePath::ROLLBACK) {
             manager_->RollbackEntry(kTestKey, object_, nullptr, destination_, kTestRank, 0);
         } else {
-            const MmcMetaManager::RewarmCtx context{kTestRank, 0, MEDIA_SSD, MEDIA_DRAM};
+            const RewarmCtx context{kTestRank, 0, MEDIA_SSD, MEDIA_DRAM};
             MmcMemMetaDesc result;
             ret = manager_->ApplyRewarm(kTestKey, object_, nullptr, destination_->GetDesc(), destination_, context,
                                         result, true);

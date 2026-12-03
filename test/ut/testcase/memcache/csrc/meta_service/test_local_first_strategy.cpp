@@ -16,6 +16,7 @@
 #include "mmc_blob_allocator.h"
 #include "mmc_global_allocator.h"
 #include "mmc_locality_strategy.h"
+#include "mmc_meta_manager.h"
 #include "mmc_meta_service.h"
 #include "mmc_ref.h"
 
@@ -251,7 +252,7 @@ TEST_F(TestLocalFirstStrategy, LocalFirstWithGvaMallocMask)
     EXPECT_EQ(blobs[1]->Rank(), 1);
 }
 
-// ==================== MmcMetaService GetBackendIdForRank / GetRanksForBackendId tests ====================
+// MmcMetaManager backend ID and role lookups
 
 class TestMetaServiceBackendId : public testing::Test {
 public:
@@ -264,30 +265,45 @@ public:
 protected:
 };
 
-// GetBackendIdForRank returns an empty string if no rank is registered.
+// BackId<->rank Two-way Table has been sunk to MetaManager: Check unregistered scenes directly against manager
 TEST_F(TestMetaServiceBackendId, GetBackendIdForRank_Unregistered)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    // Not started, no BmRegister; rankBackendIdMap_ is empty.
-    std::string backendId = svc->GetBackendIdForRank(0);
-    EXPECT_TRUE(backendId.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    EXPECT_TRUE(mgr->GetBackendId(0).empty());
+    EXPECT_TRUE(mgr->GetBackendRole("card-0").empty());
 }
 
 // GetRanksForBackendId returns an empty vector if no rank is registered.
 TEST_F(TestMetaServiceBackendId, GetRanksForBackendId_UnknownBackendId)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    std::vector<uint32_t> ranks = svc->GetRanksForBackendId("card-0");
-    EXPECT_TRUE(ranks.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    EXPECT_TRUE(mgr->GetRanksForBackendId("card-0").empty());
 }
 
-// GetRanksForBackendId results preserve the natural local-rank order without forced sorting.
-TEST_F(TestMetaServiceBackendId, GetRanksForBackendId_NoSortResult)
+// Register rank after: rank->backendId,backendId->ranks,backendId->roll
+TEST_F(TestMetaServiceBackendId, RegisterRankBuildsBothDirections)
 {
-    MmcRef<MmcMetaService> svc = MmcMakeRef<MmcMetaService>("test-backend-id");
-    ASSERT_NE(svc, nullptr);
-    std::vector<uint32_t> ranks = svc->GetRanksForBackendId("");
-    EXPECT_TRUE(ranks.empty());
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_NE(mgr, nullptr);
+    ASSERT_EQ(mgr->RegisterRank(3, "node-a", "card-0", {MEDIA_DRAM}, false, "writer"), MMC_OK);
+    ASSERT_EQ(mgr->RegisterRank(4, "node-a", "card-0", {MEDIA_DRAM}, false, "writer"), MMC_OK);
+
+    EXPECT_EQ(mgr->GetBackendId(3), "card-0");
+    EXPECT_EQ(mgr->GetBackendRole("card-0"), "writer");
+    auto ranks = mgr->GetRanksForBackendId("card-0");
+    EXPECT_EQ(ranks.size(), 2U);
+
+    // The role of the same backId is not covered by laterendId
+    ASSERT_EQ(mgr->RegisterRank(5, "node-b", "card-0", {MEDIA_HBM}, false, "memory"), MMC_OK);
+    EXPECT_EQ(mgr->GetBackendRole("card-0"), "writer");
+
+    // Synchronize the reverse table after write-off
+    ASSERT_EQ(mgr->UnregisterRank(3), MMC_OK);
+    ASSERT_EQ(mgr->UnregisterRank(4), MMC_OK);
+    EXPECT_EQ(mgr->GetRanksForBackendId("card-0").size(), 1U); // Number 5 is still on card-0.
+    ASSERT_EQ(mgr->UnregisterRank(5), MMC_OK);
+    EXPECT_TRUE(mgr->GetRanksForBackendId("card-0").empty());
+    EXPECT_TRUE(mgr->GetBackendRole("card-0").empty());
 }

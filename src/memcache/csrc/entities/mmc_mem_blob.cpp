@@ -96,7 +96,7 @@ Result MmcMemBlob::UpdateState(const BlobActionResult ret)
 
 Result MmcMemBlob::Backup(const std::string &key)
 {
-    MMCMetaBackUpMgrPtr mmcBackupPtr = MMCMetaBackUpMgrFactory::GetInstance("DefaultMetaBackup");
+    MMCMetaBackUpMgrPtr mmcBackupPtr = MMCMetaBackUpMgrFactory::GetInstance();
     if (mmcBackupPtr == nullptr) {
         MMC_LOG_ERROR("key " << key << " meta back up failed");
         return MMC_META_BACKUP_ERROR;
@@ -109,7 +109,7 @@ Result MmcMemBlob::Backup(const std::string &key)
 
 Result MmcMemBlob::BackupRemove(const std::string &key)
 {
-    MMCMetaBackUpMgrPtr mmcBackupPtr = MMCMetaBackUpMgrFactory::GetInstance("DefaultMetaBackup");
+    MMCMetaBackUpMgrPtr mmcBackupPtr = MMCMetaBackUpMgrFactory::GetInstance();
     if (mmcBackupPtr == nullptr) {
         MMC_LOG_ERROR("key " << key << " meta back up failed");
         return MMC_META_BACKUP_ERROR;

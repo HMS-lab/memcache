@@ -102,6 +102,7 @@ TEST_F(TestProtoMsg, BmRegisterRequestStorageEnabledRoundTrips)
     for (bool separated : {false, true}) {
         BmRegisterRequest request;
         request.backendId_ = "storage_backend";
+        request.nodeLabel_ = "storage_node";
         request.role_ = "memory";
         request.storageEnabled_ = true;
         request.ssdMetadataSeparated_ = separated;
@@ -111,12 +112,79 @@ TEST_F(TestProtoMsg, BmRegisterRequestStorageEnabledRoundTrips)
         NetMsgUnpacker unpacker(packer.String());
         ASSERT_EQ(decoded.Deserialize(unpacker), MMC_OK);
         EXPECT_EQ(decoded.backendId_, request.backendId_);
+        EXPECT_EQ(decoded.nodeLabel_, request.nodeLabel_);
         EXPECT_EQ(decoded.role_, request.role_);
         EXPECT_TRUE(decoded.storageEnabled_);
         EXPECT_EQ(decoded.ssdMetadataSeparated_, separated);
     }
 }
 
+// A registration always encodes its slot byte, including slot zero, alongside the Drain label.
+TEST_F(TestProtoMsg, BmRegisterRequestAlwaysEncodesFileSlot)
+{
+    BmRegisterRequest request;
+    request.nodeLabel_ = "rack-node";
+    NetMsgPacker zeroSlot;
+    ASSERT_EQ(request.Serialize(zeroSlot), MMC_OK);
+
+    request.slot_ = MAX_LOCAL_FILE_SLOT;
+    NetMsgPacker nonZeroSlot;
+    ASSERT_EQ(request.Serialize(nonZeroSlot), MMC_OK);
+    EXPECT_EQ(zeroSlot.String().size(), nonZeroSlot.String().size());
+
+    BmRegisterRequest decoded;
+    NetMsgUnpacker reader(nonZeroSlot.String());
+    ASSERT_EQ(decoded.Deserialize(reader), MMC_OK);
+    EXPECT_EQ(decoded.slot_, MAX_LOCAL_FILE_SLOT);
+    EXPECT_EQ(decoded.nodeLabel_, request.nodeLabel_);
+    NetMsgUnpacker zeroSlotReader(zeroSlot.String());
+    ASSERT_EQ(decoded.Deserialize(zeroSlotReader), MMC_OK);
+    EXPECT_EQ(decoded.slot_, 0);
+    EXPECT_EQ(decoded.nodeLabel_, request.nodeLabel_);
+}
+
+// BatchGet must carry both the target medium and the slot, and rejects a missing slot.
+TEST_F(TestProtoMsg, BatchGetRequestRequiresFileSlot)
+{
+    BatchGetRequest request({"key"}, 0, 0, MEDIA_HBM);
+    NetMsgPacker packer;
+    ASSERT_EQ(request.Serialize(packer), MMC_OK);
+
+    BatchGetRequest decoded;
+    NetMsgUnpacker reader(packer.String());
+    ASSERT_EQ(decoded.Deserialize(reader), MMC_OK);
+    EXPECT_EQ(decoded.targetMediaType_, MEDIA_HBM);
+    EXPECT_EQ(decoded.slot_, 0);
+
+    auto truncated = packer.String();
+    truncated.pop_back();
+    NetMsgUnpacker truncatedReader(truncated);
+    EXPECT_EQ(decoded.Deserialize(truncatedReader), MMC_ERROR);
+}
+
+// A response round-trips both an empty slot array and slots in the same order as the keys.
+TEST_F(TestProtoMsg, LocalFileBatchResponseKeepsPerKeySlotOrder)
+{
+    BatchAllocResponse response;
+    constexpr uint8_t firstSlot = 1;
+    response.fileSlots_ = {firstSlot, 0, MAX_LOCAL_FILE_SLOT};
+    response.blobs_.resize(response.fileSlots_.size());
+    NetMsgPacker wire;
+    ASSERT_EQ(response.Serialize(wire), MMC_OK);
+    NetMsgUnpacker reader(wire.String());
+    BatchAllocResponse decoded;
+    ASSERT_EQ(decoded.Deserialize(reader), MMC_OK);
+    EXPECT_EQ(decoded.fileSlots_, response.fileSlots_);
+
+    response.fileSlots_.clear();
+    NetMsgPacker emptySlots;
+    ASSERT_EQ(response.Serialize(emptySlots), MMC_OK);
+    NetMsgUnpacker emptyReader(emptySlots.String());
+    ASSERT_EQ(decoded.Deserialize(emptyReader), MMC_OK);
+    EXPECT_TRUE(decoded.fileSlots_.empty());
+}
+
+// Registration cannot be deserialized when a required field is missing.
 TEST_F(TestProtoMsg, BmRegisterRequestRejectsPayloadWithoutMetadataSeparation)
 {
     NetMsgPacker packer;

@@ -4,7 +4,7 @@
 
 Calling HalMemCreate in vmm_segment produces the following log:
 
-```text
+```output
 Try HalMemCreate ret: 6
 ```
 
@@ -12,15 +12,15 @@ Try HalMemCreate ret: 6
 
 1. Insufficient memory (with a 5.10 kernel).
 
-   If a NUMA node is specified, that node lacks DRAM; otherwise, the environment lacks memory.
-   The DRAM address range on the HCCS bus is fixed. In some environments, not all DRAM is on the HCCS bus;
-   only memory overlapping the HCCS address range can be allocated.
+   If NUMA is designated, the current NUMA is deficient, and if no NUMA is specified, the current environment has insufficient memory.
+   Because the DRAM address range on the HCCS bus is fixed, and not all DRAMs are on the HCCS bus in part.
+   Only those parts that intersect with the HCCS address can be applied for.
 
 2. A 6.6 kernel is in use.
 
    The newer 6.6 kernel's `alloc_contig_range` function does not accept `__GFP_NORETRY` and `__GFP_ACCOUNT`; HDK has not yet adapted to this kernel version.
    See the [Linux kernel commit](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f6037a4a686523dee1967ef7620349822e019ff8).
-   openEuler includes this change in 6.6.0-114.0.0. Download the OS kernel-source package and inspect `mm/page_alloc.c` for the change.
+   OpenEuler combines the change with 6.6.0-114.0.0 to download the current OS kernel-source package and to see if the MM/page_alloc.c file contains the PR change.
 
 ## Solutions
 

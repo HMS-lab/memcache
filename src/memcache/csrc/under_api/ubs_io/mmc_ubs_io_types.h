@@ -13,6 +13,7 @@
 #ifndef MEM_FABRIC_MMC_UBS_IO_TYPES_H
 #define MEM_FABRIC_MMC_UBS_IO_TYPES_H
 
+#include <cstddef>
 #include <cstdint>
 
 constexpr uint32_t UBSIO_RESOURCE_DISK_PATH_MAX_SIZE = 256;
@@ -28,6 +29,15 @@ typedef enum {
     UBSIO_UNDERFS_SHARED = 4,
     UBSIO_UNDERFS_BUTT
 } UbsioUnderFsType;
+#endif
+
+#ifndef UBSIO_INIT_INFO_DEFINED
+#define UBSIO_INIT_INFO_DEFINED
+typedef struct {
+    UbsioUnderFsType underFsType;
+    uint8_t slot;
+    uint8_t ndsEnable;
+} UbsioInitInfo;
 #endif
 
 #ifndef UBSIO_KV_MAX_KEY_SIZE

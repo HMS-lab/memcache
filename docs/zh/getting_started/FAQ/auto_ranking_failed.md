@@ -2,9 +2,9 @@
 
 ## Symptoms
 
-The inference framework reports the following errors during startup:
+During the roll-out of the reasoned framework service, the following errors were reported:
 
-```ini
+```output
 2026-07-08 16:20:08.129923 ERROR [1757-1757][SMEM smem_bm_entry_manager.cpp:152 AutoRanking] AutoRanking failed, deviceId: 0, ret: -1, dataSize: 0
 2026-07-08 16:20:08.129934 ERROR [1757-1757][SMEM smem_bm_entry_manager.cpp:78 Initialize] [RECOVER] Initialize attempt 5/5 failed, ret=-1 deviceId=0
 2026-07-08 16:20:08.129939 ERROR [1757-1757][SMEM smem_bm_entry_manager.cpp:86 Initialize] initialize failed: -1
@@ -15,8 +15,8 @@ The inference framework reports the following errors during startup:
 
 ## Root Cause
 
-The total rank count exceeds `ock.mmc.local_service.world_size` in `mmc_local.conf` (default: 256). The rank count is the total number of devices used plus the number of separately deployed processes.
+This problem is due to the fact that the total number of clusters is greater than the `ock.mmc.local_service.world_size` values set out in mmc-local.conf (default 256), and the rank numbers are calculated on the basis of the total number of cards used + the number of separate deployment processes.
 
 ## Solution
 
-Set `ock.mmc.local_service.world_size` in `mmc_local.conf` to at least the total rank count.
+By modifying the configuration item `ock.mmc.local_service.world_size` in mmc-local.conf, greater than or equal to the total rank number is required.

@@ -49,7 +49,11 @@ public:
         return engine_->ReleasePeer(rankId);
     }
 
+    bool IsSameNode(uint32_t rankA, uint32_t rankB) const;
+
 private:
+    std::string GetNodeIp(uint32_t rank) const;
+
     Result HandleNewLink(const NetLinkPtr &link);
 
     Result HandleLinkBroken(const NetLinkPtr &link);

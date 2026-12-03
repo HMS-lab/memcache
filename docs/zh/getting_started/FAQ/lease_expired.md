@@ -2,9 +2,9 @@
 
 ## Symptoms
 
-The inference framework fails to retrieve KV cache during inference and reports errors such as:
+The reasoned framework service failed to take KVCache in the reasoning process, reporting errors similar to those set out below.
 
-```ini
+```output
 batch get lease expired.
 batch copy read lease expired
 lease expired after read.
@@ -12,7 +12,7 @@ lease expired after read.
 
 ## Root Cause
 
-Before reading data, the client requests metadata from MetaService, which records the current time and a lease period (default: 10 seconds). Reads that exceed that period report the lease-expiration errors above. A large batch copy can trigger this issue.
+The reason for this problem is that when reading data, you start reading metadata at Meta, which records the actual time of the moment and the time of a lease (default 10s), which means that if subsequent reading data exceeds the time of the lease, the lease above will expire. This problem may be triggered if the data of single-batch copy are too large.
 
 ## Solution
 

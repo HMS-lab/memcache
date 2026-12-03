@@ -46,7 +46,7 @@ Run the following command:
 bash script/build_and_pack_run.sh --build_mode RELEASE --build_test OFF
 ```
 
-- `build_and_pack_run.sh` accepts two parameters: `--build_mode <build_mode>` and `--build_test <build_test>`.
+- build_and_pack_run.sh supports six parameters: `--build_mode <build_mode>`, `--build_test <build_test>`, `--incremental`, `--build_ubsio`, `--build_cpp_example` and `--build_python_whl_type`.
 - `build_mode`: Build type. Options are `RELEASE`, `DEBUG`, or `ASAN`; the default is `RELEASE`.
 - `build_test`: Whether to package test tools. Options are `ON` or `OFF`; the default is `OFF`.
 

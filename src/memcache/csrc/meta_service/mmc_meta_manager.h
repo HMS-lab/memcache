@@ -12,12 +12,16 @@
 #ifndef MEM_FABRIC_MMC_META_MANAGER_H
 #define MEM_FABRIC_MMC_META_MANAGER_H
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <mutex>
+#include <random>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -25,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "mmc_locality_distribution.h"
 #include "mmc_defrag_evict.h"
 #include "mmc_global_allocator.h"
 #include "mmc_mem_obj_meta.h"
@@ -32,28 +37,95 @@
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_thread_pool.h"
+#include "kv_event/mmc_kv_event_runtime.h"
 
 namespace ock {
 namespace mmc {
 
+/**
+ * @briefdrainstat
+ *
+ *        Two levels of calibre:
+ *        -Key level (totalKeys / relevantfulKeys /skipedKeys / failedKeys / oomKeys):
+ *          The statistics are for "key of the planned migration" (key of the source rank with a copy of HBM/DRAM, excluding only a copy of SSD).
+ *          And four result fields make up a split: subsumable + sskiped + failed + oom + cancelled = totalKeys.
+ *          When a key has multiple copies of the source, the more serious results of either copy are counted once in the most serious category.
+ *          (Severity: oom > failed > skinped > relevantful).
+ *        - Blob level: "TotalBlobs / movedBlobs / movedBytes"
+ *          This is a copy of HBM/DRAM on source rank; only one blob is moved at a time (a task).
+ *          totalBlobs is the sum of the HBM and DRAM replica counts on source ranks across all keys.
+ *          movedBlobs is at most totalBlobs. The difference counts failed, skipped, or unprocessed blobs.
+ *
+ *        Fields grouped by "when readable": control parameters (cancerRequested/status) readable at any time; snapshot class
+ *        (totalKeys/totalBlobs) fixed after snapshot; real-time class (movedBlobs/movedBytes) by workingr
+ *        and add cumulatively, readable during migration; end class (successful/skiped/failed/oom/cancelled) in all works
+ *        A one-time summary after exit is always zero during migration. All fields are atomic, crossline read secure.
+ */
+struct MmcDrainStats {
+    /* cancel request sign (control parameters): workingrer exits early after blob border check; follow-up migration only stopped and does not roll back completed */
+    std::atomic<bool> cancelRequested{false};
+
+    /* drain job identification (uuid): SubmitDrain generation pass-through, query uses it for precise query; read-only within the same object */
+    std::string id;
+
+    /* Drain Life Cycle State (Control Parameters): submit followed by SUBMITTED, migration process end Done/FAILED/CANCELLED */
+    enum DrainStatus : uint8_t {
+        SUBMITTED = 0, /* Submitted, moving in progress */
+        DONE = 1,      /* Normal end of migration process (possibly key with oom/failed) */
+        FAILED = 2,    /* Unenforceable as a whole (parameters are illegal, no targets available, etc.) */
+        CANCELLED = 3, /* Cancel's request stopped early and the migration data is not rolling back. */
+    };
+    std::atomic<DrainStatus> status{SUBMITTED};
+
+    /* - determined after snapshot (no change after relocation begins) - */
+    std::atomic<uint64_t> totalKeys{0}; /* number of key(src rank with HBM/DRAM copy, excluding SSD) */
+    std::atomic<uint64_t> totalBlobs{0}; /* Number of blobs planned to move (sum of HBM/DRAM copies on source rank for each key) */
+
+    /* - real time cumulative (worker with updates, read progress during migration) - */
+    std::atomic<uint64_t> movedBlobs{0}; /* Number of blobs successfully relocated: one task only one blob */
+    std::atomic<uint64_t> movedBytes{0}; /* Number of bytes successfully migrated */
+
+    /* - One-time collection at the end (worker alljoin combined by main route, constant 0 during migration) */
+    std::atomic<uint64_t> successfulKeys{0}; /* The source copy has been moved to the target and the target copy is readable */
+    std::atomic<uint64_t> skippedKeys{0}; /* Planned relocation but reasonable abandonment: Key was not found on source side at migration (deleted/backstage cleared) */
+    std::atomic<uint64_t> failedKeys{0};    /* Migration failure (causes other than -3016, e. g. copy of RPC failure) */
+    std::atomic<uint64_t> cancelledKeys{0}; /* Number of keys cancelled */
+    std::atomic<uint64_t> oomKeys{0};       /* Target space is insufficient (-3016) and failed after re-testing. */
+
+    void Reset()
+    {
+        for (auto *field : {&totalKeys, &successfulKeys, &skippedKeys, &failedKeys, &oomKeys, &cancelledKeys,
+                            &totalBlobs, &movedBlobs, &movedBytes}) {
+            field->store(0, std::memory_order_relaxed);
+        }
+        status.store(SUBMITTED, std::memory_order_relaxed);
+        cancelRequested.store(false, std::memory_order_relaxed);
+    }
+};
+
 constexpr int METAMGR_POOL_BASE = 16;
 constexpr int REWARM_POOL_BASE = 32;
 constexpr int REMOVE_POOL_BASE = 16;
+constexpr size_t DRAIN_POOL_BASE = 16;
 
-struct MmcMetaChangeCallbacks {
-    using Callback = std::function<void(const std::string &key, uint32_t rank, uint16_t mediaType)>;
-    using ClearedCallback = std::function<void(uint32_t rank, uint16_t mediaType)>;
-
-    mutable std::mutex mutex;
-    Callback stored;
-    Callback removed;
-    ClearedCallback cleared;
+// LocalService registered the rank description after MetaManager. The tracking of all "what's this runk" is here:
+// node_label (drain selected source), backend_id (kv_event reported), media collection, whether SSD is enabled.
+// The subsequent new field is only structured and does not move the point.
+struct MmcRankInfo {
+    uint32_t rank{0};
+    std::string nodeLabel;                   // Empty = not configured, do not participate in label matching
+    std::string backendId;                   // kv_event Report + local_first Select Target Key
+    std::string role;                        // "writer" (P) / "memoory" (D), local_first
+    std::unordered_set<uint16_t> mediaTypes; // Empty = 0G pure client rank
+    bool storageEnabled{false};
 };
 
 struct MmcMemMetaDesc {
     uint16_t prot_{0};
     uint8_t priority_{0};
     uint8_t numBlobs_{0};
+    uint8_t fileSlot{0};
+    bool ssdRouteUnavailable{false};
     uint64_t size_{0};
     std::vector<MmcMemBlobDesc> blobs_;
 
@@ -126,6 +198,86 @@ struct MmcMemMetaDesc {
 struct MmcMetaExtConfig {
     bool prefetchEnabled = false;
     uint64_t pendingWaitTimeoutMs = 300U;
+    // kv_event configuration is built by MetaService from meta configuration and entered after manager no longer relies on mmc_meta_service_config_t.
+    kv_event::KvEventConfig kvEventConfig{};
+    bool haEnable{false};
+};
+
+struct GetByRankContext {
+    const std::vector<std::string> &keys;
+    std::vector<MmcMemMetaDesc> &objMetas;
+    uint32_t opRankId;
+    uint32_t opSeq;
+    uint16_t targetMediaType = MEDIA_NONE;
+    uint8_t slot{0};
+    std::vector<MmcMemObjMetaPtr> objs;                 // 原始下标对应的 key 粒度元数据。
+    std::map<uint32_t, std::vector<size_t>> rankGroups; // 按执行 rank 分组的回温 key 下标。
+    std::vector<size_t> pendingWaitList;                // 等待其他请求完成回温的 key 下标。
+    std::vector<size_t> deferredLockList; // Pending uniform application for lease reading memory and SSD direct read-out mark.
+
+    // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
+    const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
+    std::vector<size_t> missingIndexes; // Meta 缺失 key 的原始下标。
+
+    /**
+     * @brief 初始化批量查询上下文，并从操作标识解析 rank 和序列号
+     * @param keyList          [in] 原始请求 key
+     * @param id               [in] 操作标识
+     * @param metas            [out] 每个 key 的 Blob 元数据
+     * @param storageSizes     [in] 可选的存储 value size
+     */
+    GetByRankContext(const std::vector<std::string> &keyList, uint64_t id, std::vector<MmcMemMetaDesc> &metas,
+                     const std::vector<uint64_t> &storageSizes)
+        : keys(keyList), objMetas(metas), opRankId(GetRankIdByOperateId(id)), opSeq(GetSequenceByOperateId(id)),
+          objs(keyList.size()), sizes(storageSizes)
+    {}
+};
+
+struct RewarmGroupContext {
+    uint32_t opRankId;
+    uint32_t opSeq;
+    const std::vector<std::string> &keys;
+    const std::vector<MmcMemObjMetaPtr> &objs;
+    std::vector<MmcMemMetaDesc> &objMetas;
+};
+
+struct BatchRpcData {
+    std::vector<std::string> keys;
+    std::vector<MmcMemBlobDesc> srcBlobs;
+    std::vector<MmcMemBlobDesc> dstBlobs;
+    std::vector<size_t> groupIndices;
+};
+
+struct RewarmCtx {
+    uint32_t opRankId = 0;
+    uint32_t opSeq = 0;
+    MediaType srcMedia = MEDIA_NONE;
+    MediaType dstMedia = MEDIA_NONE;
+};
+
+/* Key-level results for dry: the larger the value, the most serious when a key has multiple copies of the source */
+enum DrainKeyOutcome : uint8_t {
+    DRAIN_KEY_PLANNED = 0,
+    DRAIN_KEY_SUCCESS,   /* Source copy moved to target and target copy readable */
+    DRAIN_KEY_SKIPPED,   /* Planned migration but reasonable abandonment: Key was not found on source side at migration */
+    DRAIN_KEY_FAILED,    /* Migration failure (for reasons other than -3016) */
+    DRAIN_KEY_OOM,       /* Target space is insufficient (-3016), re-try to run out */
+    DRAIN_KEY_CANCELLED, /* Canceled Key */
+};
+
+struct DrainBlobTask {
+    std::string key;
+    MmcLocation src;
+    uint64_t size{0};
+    uint32_t keyIdx{0}; /* Subscript attributed to key in tracked to aggregate key-level statistics */
+    DrainKeyOutcome outcome{DRAIN_KEY_PLANNED};
+};
+
+using DrainTargetsByMedia = std::map<uint16_t, std::vector<uint32_t>>;
+
+struct DrainEvictionResult {
+    size_t keys{0};
+    uint64_t bytes{0};
 };
 
 class MmcMetaManager : public MmcReferable {
@@ -175,6 +327,9 @@ public:
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(threadPool_->Start(), "thread pool start failed");
+        drainThreadPool_ = MmcMakeRef<MmcThreadPool>("drain_pool", DRAIN_POOL_BASE);
+        MMC_ASSERT_LOG_AND_RETURN(drainThreadPool_ != nullptr, "drainThreadPool_ is nullptr", MMC_MALLOC_FAILED);
+        MMC_RETURN_ERROR(drainThreadPool_->Start(), "drain thread pool start failed");
         rewarmThreadPool_ = MmcMakeRef<MmcThreadPool>("rewarm_pool", REWARM_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(rewarmThreadPool_ != nullptr, "rewarmThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(rewarmThreadPool_->Start(), "rewarm thread pool start failed");
@@ -184,14 +339,15 @@ public:
         removeThreadPool_ = MmcMakeRef<MmcThreadPool>("remove_pool", REMOVE_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(removeThreadPool_ != nullptr, "removeThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(removeThreadPool_->Start(), "remove thread pool start failed");
-        // EraseIf 专用线程池：与 shard 数量对齐，上限 kShardLruPoolMax（可按需调整）。
-        // 断链清理会一次锁住全部 shard，线程数与 shard 数一致时收益最大。
+        // Thread pool shared by a parallel operation (EraseIf / IterateIf): aligned to the number of shards,
+        // The upper limit is kShardLruPoolMax.
+        // The largest gain is when the number of threads corresponds to the number of shards.
         constexpr uint32_t kShardLruPoolMax = 32;
         shardLruThreadPool_ =
-            MmcMakeRef<MmcThreadPool>("shardlru_pool", std::min<uint32_t>(lruShardCount_, kShardLruPoolMax));
+            MmcMakeRef<MmcThreadPool>("ShardLruPool", std::min<uint32_t>(lruShardCount_, kShardLruPoolMax));
         MMC_ASSERT_LOG_AND_RETURN(shardLruThreadPool_ != nullptr, "shardLruThreadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(shardLruThreadPool_->Start(), "shardlru thread pool start failed");
-        metaContainer_->SetEraseIfPool(shardLruThreadPool_);
+        metaContainer_->SetShardLruPool(shardLruThreadPool_);
         // P4: 注册 FreeBlobs 的 SSD 预释放回调，在释放 SSD blob 前通过 RPC 删除远端数据
 	// P4: Register an SSD pre-release callback for FreeBlobs to delete remote data
 	// via RPC before the SSD blob is released.
@@ -204,6 +360,14 @@ public:
                 }
             });
         };
+        // kv_event is launched inside manager: backend_id is answered by the rank response of this object.
+        // MetaService is no longer needed to inject back.
+        kvEvents_.Start(extConfig_.kvEventConfig, extConfig_.haEnable,
+                        [this](uint32_t rank) { return GetBackendId(rank); });
+        {
+            std::lock_guard<std::mutex> statsGuard(drainStatsMutex_);
+            acceptingDrainJobs_ = true;
+        }
         started_ = true;
         return MMC_OK;
     }
@@ -214,15 +378,32 @@ public:
         if (!started_) {
             return;
         }
+        {
+            std::lock_guard<std::mutex> statsGuard(drainStatsMutex_);
+            acceptingDrainJobs_ = false;
+            for (const auto &stats : drainStats_) {
+                if (stats->status.load() == MmcDrainStats::SUBMITTED) {
+                    stats->cancelRequested.store(true);
+                }
+            }
+        }
+        // When the coordination mission is completed, they will still need to use the dry roll; all worker exits before the removal pool is destroyed.
+        threadPool_->Destroy();
+        drainThreadPool_->Destroy();
         // 先断开容器对线程池的引用，再销毁线程池：避免停止阶段的 EraseIf 走并行分支拿无效 future
         if (metaContainer_ != nullptr) {
-            metaContainer_->SetEraseIfPool(nullptr);
+            metaContainer_->SetShardLruPool(nullptr);
         }
-        threadPool_->Destroy();
         shardLruThreadPool_->Destroy();
         rewarmThreadPool_->Destroy();
         removeThreadPool_->Destroy();
         MmcMemBlob::ssdPreFreeHandler_ = nullptr;
+        // Event Channel Last Close: First all registered rank sent cleared, then broadcast in writing locks, etc., and then destroy runtime
+        PublishClearedForAllRanks();
+        {
+            std::unique_lock<std::shared_mutex> kvGuard(kvEventMutex_);
+            kvEvents_.Shutdown();
+        }
         started_ = false;
         MMC_LOG_TRACE("Stop MmcMetaManager");
     }
@@ -251,7 +432,8 @@ public:
      * @param attachReadLease [in] whether to hold a DRAM read lease for the caller
      */
     Result GetByRank(const std::vector<std::string> &keys, uint64_t operateId, std::vector<MmcMemMetaDesc> &objMetas,
-                     const std::vector<uint64_t> &sizes = {}, bool attachReadLease = true);
+                     const std::vector<uint64_t> &sizes = {}, bool attachReadLease = true,
+                     uint16_t targetMediaType = MEDIA_NONE, uint8_t readerSlot = 0);
 
     /**
      * @brief Update the state
@@ -479,9 +661,57 @@ public:
     Result ReplicateBlob(const std::string &key, const MmcLocation &loc);
 
     /**
-     * @brief from src loc copy blob to dst loc, and delete the blobs which belong to src loc
+     * @brief Copy a blob to the destination and release the source replicas.
+     * @param updateLru Update LRU membership and position. Pass false for same-media relocation.
      */
-    Result MoveBlob(const std::string &key, const MmcLocation &src, const MmcLocation &dst);
+    Result MoveBlob(const std::string &key, const MmcLocation &src, const MmcLocation &dst, bool updateLru = true);
+
+    /**
+     * @briefSync-drain, freeze source rank and move a copy of the snapshot.
+     * @param dstRanks [in] list of target rank, automatic selection of rank for empty media
+     * @param srcRans [in] Source rank list to empty
+     * @param concurrence [in] requested migration parallel, 0 press 1 to process
+     * @paramstats [in, out] non-empty statistical objects for this task, read unmarked and update status and count
+     * @return mission closes or cancels return MMC_OK. The migration results for each key are found in stats. Parameters or resources return error codes abnormally
+     */
+    Result Drain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks, uint32_t concurrency,
+                 const std::shared_ptr<MmcDrainStats> &stats);
+
+    /**
+     * @brief submit a step away: submit to the thread pool to manager and return immediately.
+     *        Statistics are registered at the time of submission and callers are rotated through GetDrainStats() status and count.
+     * @param dstRanks [in] target rank list, empty for automatic selection
+     * @param srcRans[in] Source rank list (marked when moving)
+     * @paramconcurrence[in] Internal migration and hairyness, 0 is considered 1
+     * @param plainId [out] This task uuid (generated and returned before submission for upper-level id Query)
+     * @return MMC_OK indicates that the task is in line; status is illegal or failed to submit the error code
+     */
+    Result SubmitDrain(const std::vector<uint32_t> &dstRanks, const std::vector<uint32_t> &srcRanks,
+                       uint32_t concurrency, std::string &drainId);
+
+    /**
+     * @brief takes all statistical snapshots (including sub-committeeed/done/failed) for REST Query.
+     * @return copy of the statistical object pointer; object itself is held by manager and read its atomic field is secure
+     */
+    std::vector<std::shared_ptr<MmcDrainStats>> GetDrainStats() const;
+
+    /**
+     * @brief by uuid
+     * @param plainId [in] Task uuid
+     * @return returned statistical object pointer, did not find return nullaptr
+     */
+    std::shared_ptr<MmcDrainStats> GetDrainStats(const std::string &drainId) const;
+
+    /**
+     * @brief requested the cancellation of an ongoing dry: only cancelRequested sign and the migration route exited at the blob border.
+     *        The migration data do not roll back; the striping tag remains the same (node is still in the air, but it is not finished this time).
+     * @param plainId [in] Task uuid
+     * @return MMC_OK accepted; MMC_UNMATCHED_KEY not found; MMC_ERROR mandate closed
+     */
+    Result CancelDrain(const std::string &drainId);
+
+    // Rrank list (in ascending order) for RET queries
+    std::vector<uint32_t> GetDrainingRanks() const;
 
     MmcThreadPoolPtr GetRewarmThreadPool() const
     {
@@ -494,13 +724,38 @@ public:
         metaNetServer_ = metaNetServer;
     }
 
-    void SetChangeCallbacks(const MmcMetaChangeCallbacks &callbacks)
-    {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        changeCallbacks_.stored = callbacks.stored;
-        changeCallbacks_.removed = callbacks.removed;
-        changeCallbacks_.cleared = callbacks.cleared;
-    }
+    // ---------------------------------------------------------------------
+    // rank registry: Only registered entry for LocalService (BmRegister-> here)
+    // ---------------------------------------------------------------------
+    // NodeLabel/backendId is directly covered, but it is not possible to find out what is happening.
+    // Allows nodes to be labelled after re-registration to take effect.
+    Result RegisterRank(uint32_t rank, const std::string &nodeLabel, const std::string &backendId,
+                        const std::vector<uint16_t> &mediaTypes, bool storageEnabled, const std::string &role = "");
+    // Clear registry entries when rank has no medium to call
+    Result UnregisterRank(uint32_t rank);
+    std::string GetBackendId(uint32_t rank) const;
+    // Press node_label only for exact match
+    Result ResolveRanksByNodeLabel(const std::string &nodeLabel, std::vector<uint32_t> &ranks) const;
+    // Uniform resolution of selected source/target: 1 node_label accurate match; 2 Back to Decimal rank id; 3
+    Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const;
+    std::string GetBackendRole(const std::string &backendId) const;
+
+    // ---------------------------------------------------------------------
+    // Node Kisses and Distribution (local_first): BackendId <-> rank Two-way Table + Writer Tables are maintained by manager
+    // ---------------------------------------------------------------------
+    // BackId ->ranks (reverse; and rankRegistry_[rank].backId form a two-way table)
+    std::vector<uint32_t> GetRanksForBackendId(const std::string &backendId) const;
+    // ALLOC_LOCAL_FIRST: Select the target of the writer 's distribution table backendId, expand for all their ranks
+    void ExpandLocalFirstRanks(AllocOptions &options, uint32_t callerRank);
+
+    // ---------------------------------------------------------------------
+    // kv_event:runtime is held by manager, MetaService only forwards for leader/standby switches
+    // ---------------------------------------------------------------------
+    void SetKvEventPublishActive(bool active);
+    bool KvEventsEnabled() const;
+    kv_event::KvEventStats GetKvEventStats() const;
+    // Process/node stopped before all registered rank hair cleared, then shut publicsher
+    void PublishClearedForAllRanks();
 
     // UBS IO metadata event handlers
     Result RemoveSsdBlob(const std::string &key, uint32_t rank);
@@ -513,13 +768,13 @@ public:
     bool IsSsdAvailable(uint32_t rank) const
     {
         std::lock_guard<std::mutex> guard(ssdMutex_);
-        return ssdEnabledRanks_.count(rank) > 0;
+        return storageRanks_.count(rank) != 0;
     }
 
     bool IsAnySsdEnabled() const
     {
         std::lock_guard<std::mutex> guard(ssdMutex_);
-        return !ssdEnabledRanks_.empty();
+        return !storageRanks_.empty();
     }
 
     Result ValidateSsdMetadataSeparation(bool separated) const
@@ -553,9 +808,10 @@ public:
      * @param results          [out] 每个 key 的查询结果
      * @param sizes            [out] 每个 key 的存储 value size
      * @param requestRank      [in] 请求来源 rank，用于优先选择存储节点
+     * @param storeRank [out] actually executes the storage node of the query, which can be empty
      */
     Result BatchStorageStatRpc(const std::vector<std::string> &keys, std::vector<Result> &results,
-                               std::vector<uint64_t> &sizes, uint32_t requestRank);
+                               std::vector<uint64_t> &sizes, uint32_t requestRank, uint32_t *storageRank = nullptr);
 
     /**
      * @brief 同步查询存储，按预取策略异步回温命中的 key
@@ -566,6 +822,19 @@ public:
      */
     Result BatchLookupStorage(const std::vector<std::string> &keys, std::vector<Result> &results,
                               std::vector<uint64_t> &sizes, uint32_t requestRank);
+
+    bool CanDirectRead(uint32_t readerRank, uint32_t owner, uint8_t readerSlot, uint8_t &slot) const;
+
+    bool SelectDirectStorage(uint32_t rank, uint8_t readerSlot, uint8_t &slot) const
+    {
+        std::lock_guard<std::mutex> guard(ssdMutex_);
+        const auto it = storageRanks_.find(rank);
+        if (readerSlot == 0 || it == storageRanks_.end() || it->second == 0) {
+            return false;
+        }
+        slot = it->second;
+        return true;
+    }
 
 private:
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
@@ -608,30 +877,25 @@ private:
     void DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
                        bool triggerSsdPreFree);
 
-    // 发布 KV 事件。内部自行加 changeCallbacks_.mutex 并判空，调用方不得再持有该锁。
-    // 契约：不要在持有 meta->Mutex() 时调用（外部回调可能阻塞）。
+    // Publication of the KV event: reading locks protect the publicsher life cycle, with no interference between broadcasts;
+    // Only the Shutdown writing locks in the Stop will be destroyed after all the broadcasts are out in transit.
+    // Compact: Do not call when holding objMeta->Mutex() (Enqueue blockes when publisher line is full).
     void KvEventStored(const std::string &key, uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.stored) {
-            changeCallbacks_.stored(key, rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaStored(key, rank, mediaType);
     }
 
     void KvEventRemoved(const std::string &key, uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.removed) {
-            changeCallbacks_.removed(key, rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaRemoved(key, rank, mediaType);
     }
 
     void KvEventCleared(uint32_t rank, uint16_t mediaType)
     {
-        std::lock_guard<std::mutex> lock(changeCallbacks_.mutex);
-        if (changeCallbacks_.cleared) {
-            changeCallbacks_.cleared(rank, mediaType);
-        }
+        std::shared_lock<std::shared_mutex> guard(kvEventMutex_);
+        kvEvents_.OnMetaCleared(rank, mediaType);
     }
 
     EvictResult EvictCallBackFunction(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType);
@@ -659,6 +923,112 @@ private:
      * @return true 表示已成功释放；key 不存在、目标 rank 无可释放 READABLE blob 或有活跃租约时返回 false
      */
     bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks);
+
+    /**
+     * @brief Verify Source, Target rank, Fetch Source rank, freeze backup and check pool level.
+     * @param srcRans[in] Request emptied source rank
+     * @param dstRans[in] Request specified target rank
+     * @param effectiveSrcSet [out] Source rank for this task, all frozen empty
+     * @return Verify returns the error code by returning MMC_OK with parameters that are illegal or dependent on unusable
+     */
+    Result PrepareDrainSourceRanks(const std::vector<uint32_t> &srcRanks, const std::vector<uint32_t> &dstRanks,
+                                   std::unordered_set<uint32_t> &effectiveSrcSet);
+
+    /**
+     * A copy of HBM, DRAM on @brief collection source rank, generate a migration task for each copy.
+     * @param srcRans[in] This source rank collects this time
+     * @param stats [out] write the number of keys in a fast-forward and the number of Blobs to be moved
+     * @return to migrate for Blob task, each job keeps a snapshot subscript for key
+     */
+    std::vector<DrainBlobTask> CollectDrainTasks(const std::unordered_set<uint32_t> &srcRanks, MmcDrainStats &stats);
+
+    /**
+     * @brief collects the target rank by medium to receive the migration copy, excluding source rank and frozen rank.
+     * @param srcRans[in] This source rank collects this time
+     * @param dstRanks [in] list of specified target ranks, selected from all mounted ranks when available
+     * @returnHBM and DRAM respective rank lists, each of which can be empty
+     */
+    DrainTargetsByMedia PrepareDrainTargetRanks(const std::unordered_set<uint32_t> &srcRanks,
+                                                const std::vector<uint32_t> &dstRanks);
+
+    /**
+     * @brief performs a received Blob migration mission, retrying to remove frozen targets in case of lack of space.
+     * @param blobTask [in] Key and Source Location to Move Copy
+     * @paramcandidates[in,out] Current medium rank, remove the new frozen target
+     * @return This copy of the migration in the current round
+     */
+    DrainKeyOutcome DoDrainBlobTask(const DrainBlobTask &blobTask, std::vector<uint32_t> &candidates);
+
+    /**
+     * @brief picks up and moves Blob in a worker, cancels the request at the mission border check.
+     * @param pending [in, out] Current round of task lists, migration results back to corresponding task(s)
+     * @param cursor [in, out] All recipients shared in this round
+     * @param workingworkerDstByMedia [in] current independently used rank copy
+     * @param stats [in, out] Read the cancellation sign and update the number of copies and bytes that have been moved
+     */
+    void DrainWorker(const std::vector<DrainBlobTask *> &pending, std::atomic<uint64_t> &cursor,
+                     DrainTargetsByMedia workerDstByMedia, MmcDrainStats &stats);
+
+    /**
+     * @brief on-line pool executes a blob migration round, waiting for all submitted workker to end.
+     * @param pending [in, out] This round of jobs, the migration results of the tasks received are written back to the corresponding Blob jobs
+     * @param dstByMedia [in] initial target by medium rank, each workingr independently removes the new frozen target
+     * @param concurrency [in] requested co-length, 0-press 1 processing, and actual co-dispatch of task numbers and thread pool size
+     * @param stats [in, out] Read unmarked, add the number of Blobs and bytes that have successfully migrated
+     * @return Current round worker returns MMC_OK when all is submitted and recovered and MMC_ERROR failed to submit
+     */
+    Result RunDrainRoundInParallel(const std::vector<DrainBlobTask *> &pending, const DrainTargetsByMedia &dstByMedia,
+                                   uint32_t concurrency, MmcDrainStats &stats);
+
+    /**
+     * @brief awaiting the phase-out single-fly sign to release space by medium for the OOM copy to be retried.
+     * @param pending [in] Copy to be tried again
+     * @param dstByMedia [in] Target of media rank
+     * @param stats [in] Task identification and demarking
+     * @param round [in] Current rotation for progress log
+     * @param finalretry [in, out] tags release zero or waits for time-out media to try only again
+     */
+    void EvictForDrainRetry(const std::vector<DrainBlobTask *> &pending, const DrainTargetsByMedia &dstByMedia,
+                            const MmcDrainStats &stats, size_t round, std::array<bool, MEDIA_NONE> &finalRetry);
+
+    /**
+     * @brief on the Blob migration round, phase out the cold copy on a global LRU when OOM is encountered, and retry this round because OOM failed.
+     *        Prefers the retention of thermal data on the source and target when you shrink from m+n rank to m rank.
+     * @parambllobTasks [in, out]
+     * @param dstByMedia [in] Initial candidates for each medium
+     * @paramconcurrence[in] round of request
+     * @paramstats [in, out] Read design marks and cumulative migration progress
+     * @return return MMC_OK, processor file failed MMC_ERROR
+     */
+    Result RunDrainRounds(std::vector<DrainBlobTask> &blobTasks, const DrainTargetsByMedia &dstByMedia,
+                          uint32_t concurrency, MmcDrainStats &stats);
+
+    /**
+     * @brief groupes the results of each copy of the same key by severity, and each snapshot key counts only in one category.
+     * @param blueTasks [in] All Blob missions in snapshots and their final results
+     * @param stats [in, out] Read the number of keys, group the number of successes, skips, failures, OOMs and cancelled keys
+     */
+    static void SummarizeDrainKeys(const std::vector<DrainBlobTask> &blobTasks, MmcDrainStats &stats);
+
+    /**
+     * @brief releases cold copies from the migration target and driving rank in the global LRU order of the given medium until the byte target or candidate is exhausted.
+     * @parammedia [in] medium to release space
+     * @param dstRans[in] List of migration targets rank on this medium
+     * @param targetBytes [in] The number of bytes expected to be released during this round, including OOM data to be retried and the remainder
+     * @param stats [in] Task identification and unmarking of this dry
+     * @return Number of key and bytes actually released in the current round
+     */
+    DrainEvictionResult ForceEvictForDrain(MediaType media, const std::vector<uint32_t> &dstRanks, uint64_t targetBytes,
+                                           const MmcDrainStats &stats);
+
+    /**
+     * @brief selects a matching rank, releases the key readable copy of the rank on the specified medium and skips an active lease.
+     * @paramkey[in] keys to be phased out
+     * @param media [in] where the copy is in media
+     * @param ranks [in] group of ranks that allow the release of copies
+     * @return actually released distribution bytes, returning 0 if not released
+     */
+    uint64_t ReleaseKeyForDrain(const std::string &key, MediaType media, const std::unordered_set<uint32_t> &ranks);
 
     /**
      * @brief 单个介质上的碎片整理式淘汰（异步任务内执行）：对同步检测传入的
@@ -734,57 +1104,6 @@ private:
 
     Result BlobDeleteRpc(const std::string &key, const MmcMemBlobDesc &blob);
 
-private:
-    struct GetByRankContext {
-        const std::vector<std::string> &keys;
-        std::vector<MmcMemMetaDesc> &objMetas;
-        uint32_t opRankId;
-        uint32_t opSeq;
-        std::vector<MmcMemObjMetaPtr> objs;                 // 原始下标对应的 key 粒度元数据。
-        std::map<uint32_t, std::vector<size_t>> rankGroups; // 按执行 rank 分组的回温 key 下标。
-        std::vector<size_t> pendingWaitList;                // 等待其他请求完成回温的 key 下标。
-        std::vector<size_t> deferredLockList;               // 待统一申请读租约的 DRAM 命中项下标。
-
-        // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
-        const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
-        std::vector<size_t> missingIndexes; // Meta 缺失 key 的原始下标。
-
-        /**
-         * @brief 初始化批量查询上下文，并从操作标识解析 rank 和序列号
-         * @param keyList          [in] 原始请求 key
-         * @param id               [in] 操作标识
-         * @param metas            [out] 每个 key 的 Blob 元数据
-         * @param storageSizes     [in] 可选的存储 value size
-         */
-        GetByRankContext(const std::vector<std::string> &keyList, uint64_t id, std::vector<MmcMemMetaDesc> &metas,
-                         const std::vector<uint64_t> &storageSizes)
-            : keys(keyList), objMetas(metas), opRankId(GetRankIdByOperateId(id)), opSeq(GetSequenceByOperateId(id)),
-              objs(keyList.size()), sizes(storageSizes)
-        {}
-    };
-
-    struct RewarmGroupContext {
-        uint32_t opRankId;
-        uint32_t opSeq;
-        const std::vector<std::string> &keys;
-        const std::vector<MmcMemObjMetaPtr> &objs;
-        std::vector<MmcMemMetaDesc> &objMetas;
-    };
-
-    struct BatchRpcData {
-        std::vector<std::string> keys;
-        std::vector<MmcMemBlobDesc> srcBlobs;
-        std::vector<MmcMemBlobDesc> dstBlobs;
-        std::vector<size_t> groupIndices;
-    };
-
-    struct RewarmCtx {
-        uint32_t opRankId = 0;
-        uint32_t opSeq = 0;
-        MediaType srcMedia = MEDIA_NONE;
-        MediaType dstMedia = MEDIA_NONE;
-    };
-
     /**
      * @brief 为 SSD-only key 准备目标 DRAM Blob，并加入对应 rank 的回温分组
      * @param index            [in] key 在原始请求中的下标
@@ -827,9 +1146,7 @@ private:
     void RewarmRankGroup(uint32_t rank, const std::vector<size_t> &indices, const RewarmGroupContext &context,
                          bool attachReadLease = true);
 
-    void AttachReadLocks(const std::vector<std::string> &keys, uint32_t opRankId, uint32_t opSeq,
-                         const std::vector<MmcMemObjMetaPtr> &objs, std::vector<MmcMemMetaDesc> &objMetas,
-                         const std::vector<size_t> &deferredLockList);
+    void AttachReadLocks(GetByRankContext &context);
 
     void PendingWaitAndFill(const std::vector<std::string> &keys, const std::vector<MmcMemObjMetaPtr> &objs,
                             uint32_t opRankId, uint32_t opSeq, std::vector<MmcMemMetaDesc> &objMetas, size_t index,
@@ -846,6 +1163,23 @@ private:
     Result ApplyRewarm(const std::string &key, const MmcMemObjMetaPtr &memObj, const MmcMemBlobPtr &srcBlob,
                        const MmcMemBlobDesc &srcDesc, const MmcMemBlobPtr &dstBlob, const RewarmCtx &ctx,
                        MmcMemMetaDesc &objMeta, bool attachReadLease = true);
+
+    /**
+     * @brief Rebuild Writer Table WriteDistributionTable_: press backId character (writer/memoory) and
+     *        The lower rank number is weighted for local_first allocation to select target backend.
+     * @note caller must have a rankRegistryMutex_ writing lock (unique_lock). This function read directly
+     *       BackIdRoleMap_/backIdRankMap_Specific Table, no more locks inside.
+     */
+    void RebuildWriteDistributionTable();
+
+    /**
+     * @brief selects a target backendId for the writer rank, which is the entry for local_first evenly written.
+     * @param callerRank [in] initiated writing rank
+     * @return target backendId; carler returns empty strings when it is not registered, is not Writer, or there is no available target in the distribution table.
+     *         The caller returns the default allocation policy accordingly.
+     * @note takes the rankRegistryMutex_readlock (shared_lock) internally, and the caller does not need to have a lock.
+     */
+    std::string SelectTargetBackendForRank(uint32_t callerRank);
 
 private:
     static constexpr uint32_t kEvictThresholdShift = 16;
@@ -881,16 +1215,44 @@ private:
     MetaNetServerPtr metaNetServer_;
     MmcThreadPoolPtr threadPool_;
 
-    MmcMetaChangeCallbacks changeCallbacks_;
+    // Protect rankRegistry_and the next two birth forms (backIdRandMap_/backIdRoleMap_/
+    // WriteDistributionTable _); reading less: Querying Shared, Registering/Designing Unique.
+    mutable std::shared_mutex rankRegistryMutex_;
+    // Rank metadata registration form: rank - {node_label, backend_id, lole, media collection, storage_enabled}.
+    // The subsequent addition of rank level meta-information (e.g., capacity weight, popping/relationship and labels) to the MmcRankInfo field will be consolidated.
+    // Do not create another homogeneity Map - the single real origin of the structure described by the rank on the upper level of MetaService.
+    std::unordered_map<uint32_t, MmcRankInfo> rankRegistry_;
+    // local_first allocation: BackendId-> ranks countercheck to help rank reverse backId of its node
+    //(and rankRegistry_[rank].backendId constitute a two-way table, RegisterRank / UnregisterRank incremental maintenance)
+    std::unordered_map<std::string, std::unordered_set<uint32_t>> backendIdRankMap_;
+    // local_first: confirm backId node identity, "writer" load written to / "memoory" not written, contributed memory only
+    //(The same role of the backId is the first to arrive, then only to warn.)
+    std::unordered_map<std::string, std::string> backendIdRoleMap_;
+    // local_first: Balance distribution table by node identity (author - > weighted target backId list, derivative cache for registry)
+    std::vector<BackendDistribution> writeDistributionTable_;
+
+    // kv_event runtime and life-cycle lock: broadcast away
+    MmcKvEventRuntime kvEvents_;
+    mutable std::shared_mutex kvEventMutex_;
+
+    // Only Drain migration works; coordination tasks remain in threadPool_ to avoid co-location.
+    MmcThreadPoolPtr drainThreadPool_;
     MmcThreadPoolPtr rewarmThreadPool_;
     MmcThreadPoolPtr removeThreadPool_;
-    // EraseIf 并行执行专用池：线程数按 shard 数对齐（上限 kShardLruPoolMax）
+    // Bar pool (EraseIf / IterateIf shared): Line number aligned to the number of shards (ceiling kShardLruPoolMax)
     MmcThreadPoolPtr shardLruThreadPool_;
     // Set by the first successful storage registration and fixed for this manager's lifetime.
     std::atomic<bool> ssdMetadataSeparated_{false};
     std::atomic<bool> ssdMetadataSeparationResolved_{false};
-    std::unordered_set<uint32_t> ssdEnabledRanks_;
+    std::unordered_map<uint32_t, uint8_t> storageRanks_;
     mutable std::mutex ssdMutex_;
+
+    // The statistical registration form for the step drain: SubmitDrain register before starting, and Drain returns to status at the end.
+    // shared_ptr is used because MmcDrainStats contains atomic members and cannot be copied/moved, vector sets a pointer;
+    // push_back read together with query, unified by plainStatsMutex_
+    mutable std::mutex drainStatsMutex_;
+    bool acceptingDrainJobs_{false};
+    std::vector<std::shared_ptr<MmcDrainStats>> drainStats_;
 };
 using MmcMetaManagerPtr = MmcRef<MmcMetaManager>;
 } // namespace mmc

@@ -78,7 +78,6 @@ from memcache_hybrid import DistributedObjectStore, LocalConfig
 config = LocalConfig()
 config.protocol = "device_rdma"
 config.dram_size = "10GB"
-config.max_dram_size = "64GB"
 print(config)
 
 store = DistributedObjectStore()
@@ -105,7 +104,7 @@ Example output:
 
 ```text
 Name: memcache_hybrid
-Version: 1.0.0
+Version: 1.3.1
 Summary: python api for memcache_hybrid
 Home-page: https://gitcode.com/Ascend/memcache
 Author:
@@ -125,7 +124,7 @@ If the package is installed at `/usr/local/lib/python3.11/site-packages`, its co
 
 The runtime configuration files `mmc-meta.conf` (MetaService settings), `mmc-local.conf` (LocalService settings), and `ubsio.conf` (UBSIO/SSD disk management settings) can be stored in any directory.
 
-**Copy these configuration files elsewhere (for example, to `/usr/local`) before editing them to prevent them from being overwritten during reinstallation.**
+**It is recommended that these profiles be copied to other directories (e.g./usr/local) to prevent re-installation and overwrite**
 
 Before running, configure `mmc-meta.conf` and `mmc-local.conf` according to the [configuration reference](./memcache_config.md).
 
@@ -133,7 +132,7 @@ Before running, configure `mmc-meta.conf` and `mmc-local.conf` according to the 
 
 Use environment variables to specify the configuration file paths.
 
-- The configuration files can be stored anywhere. The following example uses the default installation path; change it to the actual path.
+- Three configuration files can be placed on any path, using the default installation path as an example. Please change to the actual path.
 - Wheels include UBSIO disk management by default. To use SSDs, update the configuration and set this environment variable; see the SSD usage guide.
 
 ```bash

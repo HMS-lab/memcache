@@ -10,10 +10,10 @@
  * See the Mulan PSL v2 for more details.
 */
 #include "mmc_meta_service.h"
+#include "common/mmc_functions.h"
 
 #include <algorithm>
 #include <memory>
-#include <random>
 #include <utility>
 
 #include "mmc_logger.h"
@@ -21,6 +21,7 @@
 #include "mmc_ref.h"
 #include "mmc_client_metric_store.h"
 #include "mmc_meta_mgr_proxy.h"
+#include "kv_event/mmc_kv_event_runtime.h"
 #include "mmc_meta_backup_mgr_factory.h"
 #include "mmc_meta_metric_manager.h"
 #include "mmc_meta_net_server.h"
@@ -33,38 +34,6 @@
 
 namespace ock {
 namespace mmc {
-
-// Node affinity: weighted RNG for selecting target backendId; thread_local avoids cross-thread contention.
-thread_local std::mt19937 gTargetBackendRng(std::random_device{}());
-// Node affinity: RNG for shuffling ranks within a target backendId; thread_local ensures reentrancy within a thread.
-thread_local std::mt19937 gExpandRanksRng(std::random_device{}());
-
-namespace {
-
-std::string RanksToString(const std::vector<uint32_t> &ranks)
-{
-    std::string s = "[";
-    for (size_t i = 0; i < ranks.size(); ++i) {
-        if (i > 0) {
-            s += ",";
-        }
-        s += std::to_string(ranks[i]);
-    }
-    s += "]";
-    return s;
-}
-
-std::vector<uint32_t> CollectRanks(const std::unordered_map<uint32_t, std::unordered_set<uint16_t>> &rankMediaTypeMap)
-{
-    std::vector<uint32_t> ranks;
-    ranks.reserve(rankMediaTypeMap.size());
-    for (const auto &entry : rankMediaTypeMap) {
-        ranks.push_back(entry.first);
-    }
-    return ranks;
-}
-
-} // namespace
 
 Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
 {
@@ -134,6 +103,8 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
 
     metaMgrProxy_ = MmcMakeRef<MmcMetaMgrProxy>(metaNetServer_).Get();
     MmcMetaExtConfig extConfig{};
+    extConfig.kvEventConfig = MmcKvEventRuntime::BuildKvEventConfig(options_);
+    extConfig.haEnable = options_.haEnable;
     extConfig.prefetchEnabled = options.prefetchEnabled;
     extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
     MMC_RETURN_ERROR(metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow,
@@ -143,7 +114,7 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
                      "Failed to apply defrag evict waste percent threshold of meta service " << name_);
 
-    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance("DefaultMetaBackup");
+    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance();
     auto backupConf = MmcMakeRef<MMCMetaBackUpConfDefault>(metaNetServer_);
     MMC_ASSERT_LOG_AND_RETURN(backupConf.Get() != nullptr, "backupConf.Get() is nullptr", MMC_MALLOC_FAILED);
     MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
@@ -211,24 +182,7 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     RegisterHaLeaderCallback();
     lock.lock();
 
-    MmcMetaManager *metaManager = nullptr;
-    if (metaMgrProxy_ != nullptr && metaMgrProxy_->GetMetaManager() != nullptr) {
-        metaManager = metaMgrProxy_->GetMetaManager().Get();
-    }
-    kvEvents_.Start(options_, [this](uint32_t rank) { return GetBackendIdForRank(rank); });
-    if (metaManager != nullptr) {
-        MmcMetaChangeCallbacks callbacks;
-        callbacks.stored = [this](const std::string &key, uint32_t rank, uint16_t mediaType) {
-            kvEvents_.OnMetaStored(key, rank, mediaType);
-        };
-        callbacks.removed = [this](const std::string &key, uint32_t rank, uint16_t mediaType) {
-            kvEvents_.OnMetaRemoved(key, rank, mediaType);
-        };
-        callbacks.cleared = [this](uint32_t rank, uint16_t mediaType) { kvEvents_.OnMetaCleared(rank, mediaType); };
-        metaManager->SetChangeCallbacks(callbacks);
-    }
-    kvEvents_.SetPublishActive(!options.haEnable);
-    kvEventsPublishActive_ = !options.haEnable;
+    // Runtime for kv_event is held by MmcMetaManager. Only configurations are passed down here
     periodicEvictActive_.store(!options.haEnable, std::memory_order_relaxed);
 
     if (!metaNetServerPending_) {
@@ -270,7 +224,7 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
                                   std::vector<uint64_t> capacity,
                                   std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
                                   const StorageOptions &storageOptions, const std::string &backendId,
-                                  const std::string &role)
+                                  const std::string &nodeLabel, const std::string &role)
 {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!started_) {
@@ -278,6 +232,11 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
         return MMC_NOT_STARTED;
     }
 
+    MMC_VALIDATE_RETURN(IsValidNodeLabel(nodeLabel), NODE_LABEL_REQUIREMENT, MMC_INVALID_PARAM);
+    MMC_VALIDATE_RETURN(
+        storageOptions.slot <= MAX_LOCAL_FILE_SLOT,
+        "BmRegister invalid file slot, rank=" << rank << ", slot=" << static_cast<unsigned int>(storageOptions.slot),
+        MMC_INVALID_PARAM);
     if (mediaType.size() != bm.size() || bm.size() != capacity.size()) {
         MMC_LOG_ERROR("size invalid, media size:" << mediaType.size() << ", bm size:" << bm.size()
                                                   << ", capacity size:" << capacity.size());
@@ -316,52 +275,12 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
         }
     }
 
-    {
-        std::unique_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-        // Reregistering a rank may supply a new backendId (IP/configuration change or reconnection).
-        // Remove the old reverse mapping first, or the rank would belong to two backendIds,
-        // duplicating distribution weights and biasing writes toward the old backendId. Remove it even if the new
-        // backendId is empty.
-        auto oldIt = rankBackendIdMap_.find(rank);
-        const std::string oldBackendId = (oldIt == rankBackendIdMap_.end()) ? std::string() : oldIt->second;
-        const bool hasOldMapping = (oldIt != rankBackendIdMap_.end());
-        const bool backendChanged = hasOldMapping && (oldBackendId != backendId);
-        if (backendChanged) {
-            auto oldBidIt = backendIdRankMap_.find(oldBackendId);
-            if (oldBidIt != backendIdRankMap_.end()) {
-                oldBidIt->second.erase(rank);
-                if (oldBidIt->second.empty()) {
-                    backendIdRankMap_.erase(oldBidIt);
-                    backendIdRoleMap_.erase(oldBackendId);
-                }
-            }
-            rankBackendIdMap_.erase(oldIt);
-            MMC_LOG_INFO("BmRegister: rank=" << rank << " backends changed from [" << oldBackendId << "] to ["
-                                             << backendId << "]");
-        }
-        if (!backendId.empty()) {
-            rankBackendIdMap_[rank] = backendId;
-            backendIdRankMap_[backendId].insert(rank);
-            if (!role.empty()) {
-                // Roles must agree for the same backendId. Later registrations do not override the role; warn on
-                // conflict
-                // to prevent a client with default writer role from silently converting an entire memory node into a
-                // writer.
-                auto ins = backendIdRoleMap_.emplace(backendId, role);
-                if (!ins.second && ins.first->second != role) {
-                    MMC_LOG_WARN("ALLOC_LOCAL_FIRST: backendId[" << backendId << "] role conflict: keep ["
-                                                                 << ins.first->second << "], ignore [" << role
-                                                                 << "] from rank " << rank);
-                }
-            }
-            MMC_LOG_INFO("BmRegister: rank=" << rank << ", backendId[" << backendId << "], role[" << role
-                                             << "], effectiveRole[" << backendIdRoleMap_[backendId] << "]");
-        }
-        if (backendChanged || !backendId.empty()) {
-            RebuildWriteDistributionTable();
-        }
-    }
+    // rank description is commonly tracked by MetaManager (node_label / backend_id / media / story).
+    // Note that after Mount: should not leave a registry entry when Mount fails.
+    (void)metaMgrProxy_->RegisterRank(rank, nodeLabel, backendId, mediaType, storageOptions.storageEnabled, role);
 
+    MMC_LOG_TRACE("BmRegister rank=" << rank << ", node_label=" << nodeLabel << ", backend_id=" << backendId
+                                     << ", media_num=" << mediaType.size() << ", rebuild_blobs=" << blobList.size());
     return MMC_OK;
 }
 
@@ -393,24 +312,29 @@ Result MmcMetaService::BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType
     if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() && rankMediaTypeMap_[rank].empty()) {
         rankMediaTypeMap_.erase(rank);
     }
-    if (rankMediaTypeMap_.find(rank) == rankMediaTypeMap_.end()) {
-        std::unique_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-        auto it = rankBackendIdMap_.find(rank);
-        if (it != rankBackendIdMap_.end()) {
-            const std::string removedBackendId = it->second;
-            auto bidIt = backendIdRankMap_.find(removedBackendId);
-            if (bidIt != backendIdRankMap_.end()) {
-                bidIt->second.erase(rank);
-                if (bidIt->second.empty()) {
-                    backendIdRankMap_.erase(bidIt);
-                    backendIdRoleMap_.erase(removedBackendId);
-                    RebuildWriteDistributionTable();
-                }
-            }
-            rankBackendIdMap_.erase(it);
-        }
-    }
+    // Rank is not a cluster after all media has been removed: clean MetaManager registry
+    EraseRankRegistryIfEmpty(rank);
     return MMC_OK;
+}
+
+void MmcMetaService::EraseRankRegistryIfEmpty(uint32_t rank)
+{
+    auto it = rankMediaTypeMap_.find(rank);
+    if (it == rankMediaTypeMap_.end()) {
+        // Not in Map: Probably repeat paths, directly assure cleanness
+        if (metaMgrProxy_ != nullptr) {
+            (void)metaMgrProxy_->UnregisterRank(rank);
+        }
+        return;
+    }
+    if (!it->second.empty()) {
+        return;
+    }
+    // 0G pure client rank: no Unmount opportunity, only clear here
+    rankMediaTypeMap_.erase(it);
+    if (metaMgrProxy_ != nullptr) {
+        (void)metaMgrProxy_->UnregisterRank(rank);
+    }
 }
 
 Result MmcMetaService::ClearResource(uint32_t rank)
@@ -434,7 +358,7 @@ Result MmcMetaService::ClearResource(uint32_t rank)
     }
 
     // SSD 数据由 UBS IO 管理，未注册为 allocator segment；断链时需单独清理容器中的 SSD blob。
-    // 必须在下面的 media 反注册之前执行：Unmount 会无条件抹掉 ssdEnabledRanks_，
+    // This must be done before the Media anti-registration: Unmount removes the rank storage record when it succeeds.
     // 若放在之后，CleanSsdBlobs 里的 IsSsdAvailable 恒为 false，SSD blob 元数据将永久残留。
     // 注意：CleanSsdBlobs 内部会调用 RemoveBlobs -> EraseIf 做全表扫描，key 规模大时非常慢，
     // 其内部已按 rank 是否注册过 storage 短路：未开 SSD 时这里几乎是零开销。
@@ -449,6 +373,8 @@ Result MmcMetaService::ClearResource(uint32_t rank)
         MMC_LOG_TRACE("Clear resource {rank, mediaType} -> { " << rank << ", " << mediaType << " }");
         (void)BmUnregisterWithoutLock(rank, mediaType, true);
     }
+    // 0G pure client rank no Unmount, registry cleanup here
+    EraseRankRegistryIfEmpty(rank);
     // 断链后客户端已不在，清除其上报的指标，ssd_used 等聚合立即归零，不再保留旧值
     MmcClientMetricStore::GetInstance().Remove(rank);
     MMC_LOG_TRACE("Remove client metrics for rank=" << rank);
@@ -475,7 +401,7 @@ Result MmcMetaService::ClearAllResources()
         }
         std::unordered_set<uint16_t> mediaTypes = it->second;
 
-        // 同 ClearResource：SSD 清理必须在 Unmount 抹掉 ssdEnabledRanks_ 之前执行
+        // Same ClearResource: SSD cleanup must be executed before Unmount removes the rank memory
         if (metaMgrProxy_ != nullptr) {
             Result ret = metaMgrProxy_->CleanSsdBlobs(rank);
             if (ret != MMC_OK) {
@@ -490,6 +416,7 @@ Result MmcMetaService::ClearAllResources()
                                                                        << ", ret=" << ret);
             }
         }
+        EraseRankRegistryIfEmpty(rank);
         MmcClientMetricStore::GetInstance().Remove(rank);
     }
 
@@ -500,8 +427,9 @@ Result MmcMetaService::ClearAllResources()
 void MmcMetaService::SetPublishActive(bool active)
 {
     std::lock_guard<std::mutex> guard(mutex_);
-    kvEvents_.SetPublishActive(active);
-    kvEventsPublishActive_ = active;
+    if (metaMgrProxy_ != nullptr) {
+        metaMgrProxy_->SetKvEventPublishActive(active);
+    }
 }
 
 void MmcMetaService::SetPeriodicEvictActive(bool active)
@@ -567,16 +495,6 @@ Result MmcMetaService::UpdateDefragEvictThreshold(uint16_t defragEvictThreshold)
     return MMC_OK;
 }
 
-bool MmcMetaService::KvEventsEnabled() const
-{
-    return kvEvents_.Enabled();
-}
-
-kv_event::KvEventStats MmcMetaService::GetKvEventStats() const
-{
-    return kvEvents_.GetStats();
-}
-
 void MmcMetaService::Stop()
 {
     // 持锁阶段：仅做状态翻转与快读，随即释锁。必须在 join 之前置 started_=false，
@@ -591,15 +509,6 @@ void MmcMetaService::Stop()
         periodicEvictActive_.store(false, std::memory_order_relaxed);
         UnregisterPeriodicTask("evict_check");
         UnregisterPeriodicTask("metrics_report");
-        PublishClearedForRanks(CollectRanks(rankMediaTypeMap_));
-        kvEventsPublishActive_ = false;
-        MmcMetaManager *metaManager = nullptr;
-        if (metaMgrProxy_ != nullptr && metaMgrProxy_->GetMetaManager() != nullptr) {
-            metaManager = metaMgrProxy_->GetMetaManager().Get();
-        }
-        if (metaManager != nullptr) {
-            metaManager->SetChangeCallbacks({});
-        }
         started_ = false;
     }
     // 无锁阶段：执行含 join 的停止。metaNetServer_->Stop() 会 join net worker，
@@ -607,7 +516,6 @@ void MmcMetaService::Stop()
     metaBackUpMgrPtr_->Stop();
     metaMgrProxy_->Stop();
     metaNetServer_->Stop();
-    kvEvents_.Shutdown();
     // 反注册 broken handler：置空 confStore_ 前先清掉 MF 侧 externalBrokenHandler_，
     // 避免 worker 线程在析构期间仍回调本对象的 lambda（访问 this->confStore_）触发崩溃。
     if (confStore_ != nullptr) {
@@ -617,133 +525,6 @@ void MmcMetaService::Stop()
     metadata_.clear();
     ock::smem::StoreFactory::DestroyStore(options_.configStoreURL);
     MMC_LOG_TRACE("Stop MmcMetaServiceDefault (" << name_ << ") at " << options_.discoveryURL);
-}
-
-void MmcMetaService::PublishClearedForRanks(const std::vector<uint32_t> &ranks)
-{
-    for (const auto &rank : ranks) {
-        kvEvents_.PublishCleared(rank);
-    }
-}
-
-std::string MmcMetaService::GetBackendIdForRank(uint32_t rank)
-{
-    std::shared_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-    const auto it = rankBackendIdMap_.find(rank);
-    return (it != rankBackendIdMap_.end()) ? it->second : std::string();
-}
-
-std::vector<uint32_t> MmcMetaService::GetRanksForBackendId(const std::string &backendId)
-{
-    std::shared_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-    std::vector<uint32_t> ranks;
-    auto it = backendIdRankMap_.find(backendId);
-    if (it != backendIdRankMap_.end()) {
-        ranks.assign(it->second.begin(), it->second.end());
-    }
-    return ranks;
-}
-
-std::vector<std::string> MmcMetaService::GetAllBackendIds()
-{
-    std::shared_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-    std::vector<std::string> backendIds;
-    backendIds.reserve(backendIdRankMap_.size());
-    for (const auto &entry : backendIdRankMap_) {
-        backendIds.push_back(entry.first);
-    }
-    std::sort(backendIds.begin(), backendIds.end());
-    return backendIds;
-}
-
-std::string MmcMetaService::GetBackendRole(const std::string &backendId)
-{
-    std::shared_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-    auto it = backendIdRoleMap_.find(backendId);
-    return (it != backendIdRoleMap_.end()) ? it->second : std::string();
-}
-
-std::string MmcMetaService::SelectTargetBackendForRank(uint32_t callerRank)
-{
-    // backendId containing the caller rank.
-    const std::string callerBackendId = GetBackendIdForRank(callerRank);
-    if (callerBackendId.empty()) {
-        MMC_LOG_DEBUG("ALLOC_LOCAL_FIRST: caller rank " << callerRank << " has no backendId");
-        return std::string();
-    }
-    // Only writers (P) select targets. Memory nodes (D) have no local-write semantics; return empty for random
-    // fallback.
-    if (GetBackendRole(callerBackendId) != "writer") {
-        MMC_LOG_DEBUG("ALLOC_LOCAL_FIRST: caller backendId " << callerBackendId << " is not writer");
-        return std::string();
-    }
-    // Find the writer's distribution and select a target backendId by weight.
-    // Shared read lock protects writeDistributionTable_; BmRegister/BmUnregister rebuild under write lock and may
-    // reallocate the vector.
-    std::shared_lock<std::shared_mutex> backendLock(rankBackendIdMapLock_);
-    for (const auto &dist : writeDistributionTable_) {
-        if (dist.writerBackendId_ == callerBackendId) {
-            const BackendTarget *target = PickTargetByWeight(dist, gTargetBackendRng);
-            return (target == nullptr) ? std::string() : target->backendId_;
-        }
-    }
-    return std::string();
-}
-
-void MmcMetaService::ExpandLocalFirstRanks(AllocOptions &options, uint32_t callerRank)
-{
-    if ((options.flags_ & 0xFF) != ALLOC_LOCAL_FIRST) {
-        return;
-    }
-    TP_TRACE_BEGIN(TP_MMC_META_LOCAL_FIRST_EXPAND_RANK);
-    // Use the writer distribution to select a weighted target backendId (high local weight / balanced spreading to
-    // memory).
-    // Shuffle all ranks in the target backendId as preferredRank_ candidates.
-    const std::string targetBackendId = SelectTargetBackendForRank(callerRank);
-    // Populate local debug fields for fallback logs; these are not serialized over the network.
-    options.callerRank_ = callerRank;
-    options.targetBackendId_ = targetBackendId;
-    if (targetBackendId.empty()) {
-        MMC_LOG_ERROR("ALLOC_LOCAL_FIRST: no target backendId for caller rank " << callerRank
-                                                                                << ", falling back to ALLOC_ARRANGE");
-        options.flags_ = (options.flags_ & ~0xFF) | ALLOC_ARRANGE;
-        TP_TRACE_END(TP_MMC_META_LOCAL_FIRST_EXPAND_RANK, MMC_ERROR);
-        return;
-    }
-    MMC_LOG_DEBUG("ALLOC_LOCAL_FIRST: caller rank " << callerRank << " target backendId[" << targetBackendId << "]");
-    std::vector<uint32_t> targetRanks = GetRanksForBackendId(targetBackendId);
-    std::shuffle(targetRanks.begin(), targetRanks.end(), gExpandRanksRng);
-    options.preferredRank_ = std::move(targetRanks);
-    MMC_LOG_DEBUG("ALLOC_LOCAL_FIRST: caller rank " << callerRank << ", target backendId[" << targetBackendId
-                                                    << "], preferredRank_=" << RanksToString(options.preferredRank_));
-    TP_TRACE_END(TP_MMC_META_LOCAL_FIRST_EXPAND_RANK, MMC_OK);
-}
-
-void MmcMetaService::RebuildWriteDistributionTable()
-{
-    // Caller must hold rankBackendIdMapLock_ for writing.
-    TP_TRACE_BEGIN(TP_MMC_META_BUILD_DIST_TABLE);
-    std::vector<std::string> writeBackendIds;
-    std::vector<std::string> memoryBackendIds;
-    for (const auto &entry : backendIdRoleMap_) {
-        if (entry.second == "writer") {
-            writeBackendIds.push_back(entry.first);
-        } else if (entry.second == "memory") {
-            memoryBackendIds.push_back(entry.first);
-        } else {
-            MMC_LOG_WARN("ALLOC_LOCAL_FIRST: unrecognized role [" << entry.second << "] for backendId [" << entry.first
-                                                                  << "], fall back to writer");
-            writeBackendIds.push_back(entry.first);
-        }
-    }
-    std::sort(writeBackendIds.begin(), writeBackendIds.end());
-    std::sort(memoryBackendIds.begin(), memoryBackendIds.end());
-    std::vector<std::string> allBackendIds = writeBackendIds;
-    allBackendIds.insert(allBackendIds.end(), memoryBackendIds.begin(), memoryBackendIds.end());
-    writeDistributionTable_ = BuildBackendDistribution(allBackendIds, writeBackendIds, memoryBackendIds);
-    MMC_LOG_DEBUG("ALLOC_LOCAL_FIRST: rebuilt write distribution table, writers="
-                  << writeBackendIds.size() << ", memorys=" << memoryBackendIds.size());
-    TP_TRACE_END(TP_MMC_META_BUILD_DIST_TABLE, MMC_OK);
 }
 
 void MmcMetaService::StartMetricsReportTask()

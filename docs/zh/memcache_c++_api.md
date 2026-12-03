@@ -15,7 +15,7 @@ The C++ language interface is fully functional and based on object-oriented desi
 
 **Commonly used fields**
 
-- `meta_service_url`: Meta service address.
+- `meta_service_url`: metadata service address.
 - `config_store_url`: Configure storage service address.
 - `log_level`: log level, such as `debug`, `info`, `warn`, `error`.
 - `world_size`: Maximum number of ranks.
@@ -117,7 +117,7 @@ virtual int TearDown() = 0;
 
 **Function**
 
-Release all resources occupied by the current instance and disconnect from meta-services and local services.
+Release all resources occupied by current examples and disconnect them from metadata services and local services.
 
 **return value**
 
@@ -280,7 +280,7 @@ Get the meta information of the key.
 
 **parameter**
 
-- `key`: The key of the data, the length is less than 256 bytes.
+- `key`: Keys for data with a length less than 256 bytes.
 - `flag`: Query flag, the default value is `0`.
 
 **return value**
@@ -557,7 +557,7 @@ Apply for global memory for multiple keys in batches and return the starting GVA
 
 - `keys`: The key list to apply for memory, the length must be consistent with `sizes`.
 - `sizes`: List of data sizes corresponding to each key.
-- `media`: The requested media type, such as `MEDIA_HBM` or `MEDIA_DRAM`.
+- `media`: The type of medium requested, e. g. `MMC_MEDIA_HBM` or `MMC_MEDIA_DRAM`.
 - `leaseTtlMs`: The lease time to be increased, in milliseconds, the default is `0`. When it is `0`, use the meta-side configuration item `ock.mmc.meta.lease_ttl_ms`.
 
 **return value**
@@ -603,19 +603,19 @@ virtual std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
 
 **Function**
 
-Explicitly notify the meta service that writing for the given key is complete.
+The writing of the visible notification MetaService given key has been completed.
 
 > [!NOTE] Description
-> The caller must call this interface after the `BatchCopy` write direction is completed, so that the meta service will flip the corresponding blob from `ALLOCATED` to `READABLE`. After that, other processes can read the data through the `BatchGetKeyInfo` / `BatchCopy` read direction. For a key that is already at `READABLE`, calling it again is idempotent and directly returns success; for an unallocated key, `MMC_UNMATCHED_KEY` is returned.
+> The caller must call this interface when the `BatchCopy` writing direction is completed, and MetaService will flip the corresponding blob from `ALLOCATED` to `READABLE`, and the other processes will be able to read the data in the `BatchGetKeyInfo` / `BatchCopy` reading direction. For a key already in `READABLE`, the call will be called again as a key, etc., and it will be successful; the unallocated key returns `MMC_UNMATCHED_KEY`.
 
 **parameter**
 
-- `keys`: Completed key list written, each key less than 256 bytes long.
-- `writeResults`: The write result of each key is the same length as `keys`. `0` indicates success (corresponding to `MMC_WRITE_OK`, the blob is translated to `READABLE`), and non-`0` indicates failure (corresponding to `MMC_WRITE_FAIL`, the meta service will remove the blob).
+- `keys`: A list of completed keys with a length of less than 256 bytes per key.
+- `writeResults`: with `keys` Each key of the same length writes the result.`0` Expression of success (reciprocal) `MMC_WRITE_OK`,blob flipped `READABLE`No, I'm not. `0` Expression of failure (reciprocal) `MMC_WRITE_FAIL`，MetaService The blob is to be removed.
 
 **return value**
 
-`std::vector<int>`: The same length as `keys`. Each element is the actual update result of the key by meta service; `0` indicates success.
+`std::vector<int>`: Each element is the actual update of MetaService to this key for the length of `keys`; `0` indicates success.
 
 > [!NOTE] Typical GVA cross-process reading process:
 >
@@ -696,7 +696,7 @@ Batch writes multiple logical objects (each consisting of multiple layers of mem
 
 **return value**
 
-Returns a list of processing results corresponding to each key. Each element `0` represents success, and a negative number represents failure.
+Returns the list of treatment results corresponding to each key, each element `0` being successful and the negative number being a failure.
 
 #### BatchGetIntoLayers
 
@@ -811,6 +811,6 @@ Key element information structure, including the following fields:
 
 ## Things to note
 
-- All keys must be less than 256 bytes in length.
+- The length of all keys shall be less than 256 bytes.
 - Supports both synchronous and asynchronous operation modes.
 - Batch operations can improve processing efficiency.

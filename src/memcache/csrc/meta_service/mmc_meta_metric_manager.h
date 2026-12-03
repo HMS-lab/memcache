@@ -246,7 +246,7 @@ struct MmcMetaMetricSnapshot {
     uint64_t rewarmCount{0};             // total rewarm operations (SSD->DRAM)
     uint64_t rewarmFailCount{0};         // failed rewarm operations
     uint64_t getHitDramCount{0};         // Get requests served from DRAM
-    uint64_t getHitSsdCount{0};          // Get requests served from SSD (triggered rewarm)
+    uint64_t getHitSsdCount{0};          // Get hits served from SSD (direct read or rewarm)
     uint64_t queryHitKeysCount{0};       // keys hit by Query and BatchQuery
     uint64_t rewarmBytesCount{0};        // total bytes rewarmed from SSD to DRAM
     uint64_t rewarmBytesCurrent{0};      // current inflight rewarm bytes
@@ -260,7 +260,7 @@ struct MmcMetaMetricSnapshot {
     // Only populated when MMC_ENABLE_PER_RANK_METRICS is enabled.
     std::unordered_map<uint32_t, uint64_t> evictCountByRank;      // eviction operations per rank
     std::unordered_map<uint32_t, uint64_t> getHitDramCountByRank; // Get requests that hit DRAM per rank
-    // Get requests that hit SSD (triggered rewarm) per rank
+    // Get hits served from SSD (direct read or rewarm) per rank
     std::unordered_map<uint32_t, uint64_t> getHitSsdCountByRank;
     std::unordered_map<uint32_t, uint64_t> rewarmCountByRank;         // rewarm operations per rank
     std::unordered_map<uint32_t, uint64_t> rewarmFailCountByRank;     // failed rewarm operations per rank

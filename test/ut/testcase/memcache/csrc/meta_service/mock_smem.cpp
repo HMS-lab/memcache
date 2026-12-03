@@ -386,6 +386,11 @@ extern "C" uint32_t smem_acc_link_id(smem_acc_link_t link)
     return LinkId(link);
 }
 
+extern "C" int32_t smem_acc_link_get_remote_ip_port(smem_acc_link_t, char *, uint32_t)
+{
+    return -1;
+}
+
 extern "C" void smem_acc_link_set_context(smem_acc_link_t link, uint64_t context)
 {
     SetLinkContext(link, context);

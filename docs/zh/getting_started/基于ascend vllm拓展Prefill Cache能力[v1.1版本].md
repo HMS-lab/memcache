@@ -10,15 +10,9 @@
 
 本文将基于MemCache技术方案，介绍分级缓存的参考实践，帮助读者提高大模型推理服务性能。
 
-## 2.部署方案配置
+## 2. Guidance on deployment
 
-### 2.1软件版本
-
-### 2.2典型配置
-
-## 3.部署指导
-
-### 3.1前置条件
+### 2.1 Preconditions
 
 已完成OS、昇腾HDK、Docker安装，并已下载对应大模型的权重文件和测试数据集，集群（多机互联）场景下需完成参数面组网，确保网络互通。
 
@@ -26,13 +20,13 @@
 
 1. 本实践使用Qwen3-32B的int8量化为例进行测试。模型权重可从Hugging Face等社区下载后按照昇腾msmodelslim工具要求，进行W8A8量化。
 
-    Hugging Face权重下载链接：<https://huggingface.co/Qwen/Qwen3-32B，https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B>
+    Download links to Hugging Face weight: <https://hf-mirror.com/Qwen/Qwen3-32B>, <https://hf-mirror.com/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B>
 
 2. HDK安装参考链接：<https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850/softwareinst/instg/instg_0005.html?Mode=PmIns&InstallType=local&OS=openEuler>
 
 3. 组网参考链接：<https://support.huawei.com/enterprise/zh/doc/EDOC1100543351/ebeddbba?idPath=23710424|251366513|254884019|261408772|258915651>
 
-### 3.2 部署流程汇总
+### 2.2 deployment process summary
 
 安装步骤：
 
@@ -43,9 +37,9 @@
 | 步骤3：拉起MetaService |配置mmc-meta.conf+mmc-local.conf文件，拉起MetaService |
 | 步骤4：拉起开启MemCache特性的vLLM Ascend服务 |拉起命令中，配置相关环境变量并配置开启MemCache |
 
-### 3.3  详细部署操作
+### 2.3 detailed deployment operation
 
-#### 3.3.1 创建vLLM Ascend容器
+#### 2.3.1 Create vLLM Ascend container
 
 本文介绍使用容器部署vLLM Ascend的方式，镜像下载地址：<https://quay.io/repository/ascend/vllm-ascend?tab=tags>
 
@@ -68,10 +62,10 @@ ls /dev/davinci*
 
 # 创建容器，注意权重挂载路径根据真实情况替换，NPU卡数据根据实际情况替换（此处以8卡为例）
 docker run -dit \
-    --name vllm-ascend-memcache \# 依据实际情况配置
+    --name vllm-ascend-memcache \
     --shm-size=500g \
     --net=host \
-    --device /dev/davinci0 \# 依据实际情况配置，执行时删除注释，不要有空格
+    --device /dev/davinci0 \
     --device /dev/davinci1 \
     --device /dev/davinci2 \
     --device /dev/davinci3 \
@@ -88,20 +82,32 @@ docker run -dit \
     -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
     -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
     -v /etc/ascend_install.info:/etc/ascend_install.info \
-    -v /dev/hugepages:/dev/hugepages \# 挂载大页内存
-    -v /data/weights:/root/.cache \# 根据真实情况替换，执行时删除注释，不要有空格
+    -v /dev/hugepages:/dev/hugepages \
+    -v /data/weights:/root/.cache \
     -it $IMAGE bash
 
 # 进入容器
 docker exec -ti vllm-ascend-memcache bash
 ```
 
-#### 3.3.2 MemCache安装
+Description of key parameters for container creation:
+
+- `--name vllm-ascend-memcache`: Name of the packaging, subject to modification depending on the circumstances.
+- `--shm-size=500g`: Packaging shared memory size.
+- `--net=host`: Use the host network to facilitate communication between the process within the container and MetaService.
+- `--device /dev/davinci0` ~`/dev/davinci7`: Mounted NPU device, configured according to the results of `ls /dev/davinci*` and the actual number of cards.
+- `--device /dev/davinci_manager`, `/dev/devmm_svm`, `/dev/hisi_hdc`: Device nodes required for tamp drive and equipment management.
+- `-v /usr/local/dcmi` etc. drive directories mounted: Use tools such as `npu-smi` and `hccn_tool` in containers.
+- `-v /dev/hugepages:/dev/hugepages`: Mount a large page memory for MemCache.
+- `-v /data/weights:/root/.cache`: Model weight mounted directories need to be replaced with actual weight paths.
+- `-it $IMAGE bash`: Activate the container and enter the bash in an interactive manner, where IMAGE exports mirror name variables.
+
+#### 2.3.2 MemCache installation
 
 `pip install memcache_hybrid`
-其他安装方式可参考[安装](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_whl.md)
+Other means of installation available[Install](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_whl.md).
 
-#### 3.3.3 配置配置文件+拉起MetaService服务
+#### 2.3.3 configuration file + pull up MetaService service
 
 MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配置。其中mmc-meta.conf需要在MetaService拉起前完成配置，mmc-local.conf需要在拉起vLLM Ascend前完成配置。
 
@@ -135,9 +141,6 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
     ock.mmc.local_service.config_store_url = tcp://xx.xx.xx.xx:6000
     ock.mmc.log_level = info
 
-    # 配置总NPU卡数（多机场景配所有设备的总NPU卡数）
-    ock.mmc.local_service.world_size = 256
-
     # 300I A2场景（单机），配置为host_shm
     # 800I A2场景（单双机），配置为device_rdma
     ock.mmc.local_service.protocol = device_rdma
@@ -165,7 +168,7 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
 
     更多拉起方式可参考[拉起metaservice](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_run.md)
 
-#### 3.3.4  拉起开启MemCache特性的vLLM Ascend服务
+#### 2.3.4 pull up to open vLLM Ascend service for MemCache characteristics
 
 ##### 场景1：单机服务
 
@@ -184,7 +187,7 @@ export PYTHONHASHSEED=0
 export HCCL_BUFFSIZE=1024
 
 python -m vllm.entrypoints.openai.api_server \
-  --model=/root/.cache/DeepSeek-R1-Distill-Qwen-32B-w8a8 \# 修改实际的权重路径
+  --model=/root/.cache/DeepSeek-R1-Distill-Qwen-32B-w8a8 \
   --served-model-name qwen3 \
   --trust-remote-code \
   --async-scheduling \
@@ -196,7 +199,7 @@ python -m vllm.entrypoints.openai.api_server \
   --compilation_config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --additional_config='{"ascend_scheduler_config":{"enabled":false}, "enable_shared_expert_dp":false, "chunked_prefill_for_mla":true}' \
   --gpu-memory-utilization 0.90 \
-  --kv-transfer-config \# 使能MemCache特性
+  --kv-transfer-config \
   '{
       "kv_connector": "AscendStoreConnector",
       "kv_role": "kv_both",
@@ -206,6 +209,15 @@ python -m vllm.entrypoints.openai.api_server \
       }
   }' > log_vllm_memcache.log 2>&1
 ```
+
+Description of key parameters:
+
+| Parameters | Description |
+|---|---|
+| `MMC_LOCAL_CONFIG_PATH` | Specify the path to the `mmc-local.conf` configuration file |
+| `ASCEND_RT_VISIBLE_DEVICES` | NPU card number for service |
+| `--model` | Model weight path, replace with the actual path |
+| `--kv-transfer-config` | Enables MemCache properties, `kv_connector` uses `AscendStoreConnector`, `backend` is `memcache` |
 
 开启MemCache特性的vLLM Ascend服务，在服务的运行日志中会新增External prefix cache hit rate关键字，用于指示MemCache命中率（优先显存命中，显存未命中而内存命中时，统计此命中率）。
 

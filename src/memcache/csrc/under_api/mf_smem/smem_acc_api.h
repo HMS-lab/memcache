@@ -44,6 +44,7 @@ using smemAccGetClusterStatusFunc = int32_t (*)(char *, uint32_t, uint32_t *);
 using smemAccLinkRetainFunc = smem_acc_link_t (*)(smem_acc_link_t);
 using smemAccLinkReleaseFunc = void (*)(smem_acc_link_t);
 using smemAccLinkIdFunc = uint32_t (*)(smem_acc_link_t);
+using smemAccLinkGetRemoteIpPortFunc = int32_t (*)(smem_acc_link_t, char *, uint32_t);
 using smemAccLinkSetContextFunc = void (*)(smem_acc_link_t, uint64_t);
 using smemAccLinkGetContextFunc = uint64_t (*)(smem_acc_link_t);
 using smemAccLinkSendFunc = int32_t (*)(smem_acc_link_t, int16_t, int16_t, uint32_t, const void *, uint32_t,
@@ -185,6 +186,11 @@ public:
         gSmemAccLinkRelease(link);
     }
 
+    static bool GetRemoteIpPort(smem_acc_link_t link, char *buffer, uint32_t capacity)
+    {
+        return gSmemAccLinkGetRemoteIpPort != nullptr && gSmemAccLinkGetRemoteIpPort(link, buffer, capacity) == 0;
+    }
+
     static uint32_t Id(smem_acc_link_t link)
     {
         return gSmemAccLinkId(link);
@@ -256,6 +262,7 @@ private:
     static smemAccLinkRetainFunc gSmemAccLinkRetain;
     static smemAccLinkReleaseFunc gSmemAccLinkRelease;
     static smemAccLinkIdFunc gSmemAccLinkId;
+    static smemAccLinkGetRemoteIpPortFunc gSmemAccLinkGetRemoteIpPort;
     static smemAccLinkSetContextFunc gSmemAccLinkSetContext;
     static smemAccLinkGetContextFunc gSmemAccLinkGetContext;
     static smemAccLinkSendFunc gSmemAccLinkSend;

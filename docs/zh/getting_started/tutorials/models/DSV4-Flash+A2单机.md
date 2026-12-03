@@ -2,9 +2,39 @@
 
 ## 概述
 
-[MemCache](https://gitcode.com/Ascend/memcache) 是针对AI推理场景设计的高性能分布式KVCache缓存系统，针对昇腾超节点、服务器的实现了精细化性能调优，提供较好的High Availability能力，同时对接到vllm-ascend、sglang、mindie等开源推理框架。
+[MemCache](https://gitcode.com/Ascend/memcache) It is a high-performance distribution KV Cache cache system designed for the AI reasoning scene, which achieves fine fine-tuning of supernodes and servers, providing better High Availability capabilities, and an open-source reasoning framework for receiving vllm-ascend, ang, MindIE, etc.
 
 DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和推理性能上均实现国内与开源领域的领先。相比 DeepSeek-V4-Pro，DeepSeek-V4-Flash 在世界知识储备方面稍逊一筹，但展现出了接近的推理能力。而由于模型参数和激活更小，相较之下 V4-Flash 能够提供更加快捷、经济的 API 服务。使用MemCache作为vLLM KV Pool后端，可以实现高效的KV Cache存储和请求间复用，从而大幅优化长文本、高复用（prefix cache）场景下的TTFT和吞吐水平。
+
+## Deployment View
+
+Unit**Integrated deployment**: MetaService runs with the vLLM reasoning process at the same node, LocalService loads and contributes to DRAM (`dram.size`, i.e., single-card pool capacity) through `host_shm`, completes the KV Cache pool on this machine, does not involve cross-node transfer, nor does it require a request for forwarding agent.
+
+```mermaid
+flowchart TB
+    classDef vllm fill:#ffe0b2,stroke:#ef6c00,stroke-width:2px
+    classDef client fill:#fff59d,stroke:#f9a825,stroke-width:2px
+    classDef ls fill:#e8f5e9,stroke:#388e3c,stroke-width:2px
+    classDef meta fill:#e3f2fd,stroke:#1976d2,stroke-width:2px
+    classDef proxy fill:#ffebee,stroke:#d32f2f,stroke-width:2px
+
+    subgraph N["Unit (A2 x 8)"]
+        M["MetaService process"]:::meta
+        V["vLLM reasoning process <br/> built into LocalService (host_shm)"]:::vllm
+        V -- "meta_service_url / config_store_url" --> M
+    end
+
+    subgraph LG["Legend (dram.size = contribution per process)"]
+        direction LR
+        LG1["Integration deployment (per card process) <br/> vLLM process embedded LocalService contribution memory <br/>Q3QX = contribution per process (per card)"]:::vllm
+        LG2["MetaService"]:::meta
+    end
+```
+
+| Component | Location of deployment | Profile | Key Profile |
+| --- | --- | --- | --- |
+| MetaService | This is it. | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| LocalService | Load with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
 
 ## 环境说明
 
@@ -88,9 +118,6 @@ ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
-
-## The maximum supported rank count; once ranks are connected, no further modifications are allowed — a meta restart is required
-ock.mmc.local_service.world_size = 256
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = host_shm
@@ -191,15 +218,15 @@ vllm serve /home/weights/DeepSeek-V4-Flash-w8a8-mtp \
 
 #### 5.1 在每个节点配置大页内存
 
-host_shm不依赖大页也可以拉起，但是走4K页性能远不如静态大页，建议使用静态大页的方式拉起服务，以获得最佳性能
+Most_shm can be pulled up without a big page, but taking a 4K page is far less efficient than a static page, and it is proposed to use static pages to pull up the service in order to obtain the best performance.
 
-宿主机上通过如下命令查询大页配置，获取Hugepagesize，计算需要配置的大页数量
+The host querys the configuration of the page by command to get Hugepagesize to calculate the number of pages that need to be configured:
 
 ```shell
 grep -i huge /proc/meminfo
 ```
 
-计算方法为
+The calculation is as follows:
 
 ```ini
 total_hugepages_number = dram_size_per_rank * 8 / Hugepagesize
@@ -207,7 +234,7 @@ total_hugepages_number = dram_size_per_rank * 8 / Hugepagesize
 
 例如，每卡配置100GB内存，大页大小为2MB，则总共需要大页数量为 `100*8*1024/2=409600`。
 
-通过如下命令设置大页数量
+Set the number of pages by the following command:
 
 ```shell
 echo 409600 > /proc/sys/vm/nr_hugepages
@@ -219,7 +246,7 @@ echo 409600 > /proc/sys/vm/nr_hugepages
 echo 409600 | sudo tee /proc/sys/vm/nr_hugepages
 ```
 
-**tips：如果在容器或POD中使用，需要保证容器内映射了 `/dev/hugepages/`目录**
+**tips: If used in packagings or PODs, it is necessary to ensure that `/dev/hugepages/` directories are mapd inside containers.**
 
 #### 5.2 拉起MetaService元数据管理服务
 
@@ -233,18 +260,19 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ## 测试
 
 使用aisbench前缀测试工具验证：
-case1: 50%前缀，输入token数40K，输出token数200，并发32，共128条请求，其中有32个不同的前缀，每4个请求共享一个前缀
 
-测试结果：
+**case1**: 50% prefix, enter token number 40K, output number token number 200 and issue 32 out of a total of 128 requests, of which 32 are different prefixes and one prefix is shared for each of the four requests.
+
+**Test Results**
 
 | 是否开启memcache | mean ttft(ms) | mean tpot(ms) | HBM命中率 | DRAM命中率 |
 |--|--|--|--|--|
 | 否 | 24735 | 226.9 | 7.46% | / |
 | 是 | 11696 | 238.3 | 7.11% | 35.13% |
 
-case2: 90%前缀，输入token数128K，输出token数1，并发16，共64条请求，其中有16个不同的前缀，每4个请求共享一个前缀
+**case2**: 90% prefix, enter token number 128K, output token number 1 and issue 16, 64 requests, of which 16 are different prefixes and one prefix is shared every 4 requests
 
-测试结果：
+**Test Results**
 
 | 是否开启memcache | mean ttft(ms) | mean tpot(ms) | HBM命中率 | DRAM命中率 |
 |--|--|--|--|--|

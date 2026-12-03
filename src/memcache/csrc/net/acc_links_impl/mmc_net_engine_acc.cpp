@@ -390,6 +390,16 @@ Result NetEngineAcc::Send(uint32_t peerId, const char *reqData, uint32_t reqData
     return MMC_OK;
 }
 
+Result NetEngineAcc::GetPeerIpPort(uint32_t peerId, std::string &ipPort)
+{
+    NetLinkAccPtr link;
+    if (peerLinkMap_ == nullptr || !peerLinkMap_->Find(peerId, link) || link == nullptr ||
+        link->RealLink() == nullptr || !link->RealLink()->GetRemoteIpPort(ipPort)) {
+        return MMC_LINK_NOT_FOUND;
+    }
+    return MMC_OK;
+}
+
 NetEngineAcc::~NetEngineAcc()
 {
     Stop();

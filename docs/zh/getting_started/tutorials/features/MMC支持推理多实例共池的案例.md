@@ -1,7 +1,5 @@
 # MemCache 支持推理多实例共池的案例
 
-[TOC]
-
 ## 1. 场景
 
 在线推理通常会部署多个实例，但很多请求前缀其实高度重复，比如 system prompt、RAG 模板、few-shot 示例。
