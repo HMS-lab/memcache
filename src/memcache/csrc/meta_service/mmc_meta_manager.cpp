@@ -1507,11 +1507,13 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
 
     if (ret == MMC_OK || (ret == MMC_DUPLICATED_OBJECT && (allocOpt.flags_ & ALLOC_FLAGS_GVA_MALLOC_MASK))) {
         std::unique_lock<std::mutex> guard(tempMetaObj->Mutex());
-        for (auto &blob : tempMetaObj->GetBlobs()) {
-            if (blob != nullptr && ret == MMC_DUPLICATED_OBJECT && blob->Type() != MEDIA_SSD) {
-                auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_REPEAT_ALLOC);
-                if (leaseRet != MMC_OK) {
-                    MMC_LOG_WARN("Alloc: grant write lease failed, key=" << key << ", ret=" << leaseRet);
+        if (ret == MMC_DUPLICATED_OBJECT) {
+            for (auto &blob : tempMetaObj->GetBlobs()) {
+                if (blob != nullptr && blob->Type() != MEDIA_SSD) {
+                    auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_REPEAT_ALLOC);
+                    if (leaseRet != MMC_OK) {
+                        MMC_LOG_WARN("Alloc: grant write lease failed, key=" << key << ", ret=" << leaseRet);
+                    }
                 }
             }
         }
