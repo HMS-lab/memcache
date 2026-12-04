@@ -13,6 +13,8 @@ PEAK = re.compile(r"^(\d+(?:\.\d+)?)([BKMGT]) peak memory consumed over")
 SOURCE = re.compile(r"^\s+at (.+:\d+)$")
 UNITS = {unit: 1024**i for i, unit in enumerate("BKMGT")}
 
+""" ----------------------------------------------------------------------- """
+
 
 def _source_totals(
     report: str, *, memcache_only: bool = False
@@ -70,6 +72,9 @@ def _source_totals(
         totals[source] = totals.get(source, 0) + size
 
     return totals
+
+
+""" ----------------------------------------------------------------------- """
 
 
 def main() -> None:

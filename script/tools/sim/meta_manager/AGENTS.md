@@ -36,6 +36,7 @@ src/meta_manager_sim/
       standalone_services.cpp   Offline KV event and network functions
 examples/                       Bash examples and bundled trace input
 tools/heap_sources.py            Heaptrack peak-memory totals by source location
+tools/heap_context.py            Source snippets for selected Heaptrack rows
 tests/                          Pytest unit and native integration tests
 pyproject.toml                  Runtime dependencies and tool settings
 ```
@@ -182,6 +183,10 @@ and installed packages are excluded. Pass `--memcache-only` to limit eligible
 frames to `src/memcache/` and skip stacks without a matching frame. Both modes
 prefer the first eligible caller outside `mmc_ref.h` and fall back to the first
 eligible wrapper frame.
+
+Pipe the rows through `head` before `tools/heap_context.py` to show code for
+only the selected locations. The filter reads the current source files and
+marks the reported line with `>`.
 
 Native code rebuilds automatically before a simulation. To build it alone:
 

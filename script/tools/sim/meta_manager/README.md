@@ -66,3 +66,13 @@ bash examples/random_example.sh
 bash examples/sequential_example.sh
 bash examples/trace_example.sh
 ```
+
+## Examples
+
+This command shows code (4 lines on either side) around the five largest MemCache sources in a capture.
+
+```bash
+python tools/heap_sources.py /path/to/capture.zst --memcache-only |
+    head -n 5 |
+    python tools/heap_context.py --margin 4
+```
