@@ -15,6 +15,9 @@ nav:
                   - A5 单机PD分离: getting_started/tutorials/models/DSV4-Flash+A5单机PD分离.md
               - 分离部署:
                   - A3 PD分离（优选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（优选方案）.md
+          - DSV4.1-Flash:
+              - 融合部署:
+                  - A5 650E 双机1P1D: getting_started/tutorials/models/DSV4.1-Flash+A5-650E双机1P1D.md
           - GLM-4.7:
               - 融合部署:
                   - A2 双机混部: getting_started/tutorials/models/GLM-4.7+A2双机混部.md

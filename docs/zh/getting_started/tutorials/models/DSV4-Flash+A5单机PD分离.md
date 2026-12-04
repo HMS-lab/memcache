@@ -12,6 +12,8 @@ DeepSeek-V4 拥有百万字超长上下文，在 Agent 能力、世界知识和�
 
 【硬件规格】：Atlas 650E单机
 
+【A5机型和传输协议】：A5机型和传输协议支持列表，请参考 [MemFabric Hybrid 硬件支持 - A5](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)。
+
 【驱动固件】：25.6.rc3.1 （注意： 驱动要能配套A5 server机型）
 
 【OS版本】openEuler 24.03 LTS SP3
@@ -109,11 +111,11 @@ vllm-ascend官方镜像中已安装memcache及其配套，可通过如下方式�
 pip list | grep mem
 ```
 
-目前推荐的稳定版本为1.3.0，安装命令为：
+目前推荐的稳定版本为1.3.1，安装命令为：
 
 ```shell
-pip install memfabric_hybrid==1.3.0
-pip install memcache_hybrid==1.3.0
+pip install memfabric_hybrid==1.3.1
+pip install memcache_hybrid==1.3.1
 ```
 
 如果因网络原因无法在线安装，可以在 [PyPI · The Python Package Index](https://pypi.org/) 下载安装包离线安装。
@@ -148,6 +150,8 @@ cp /usr/local/python3.12.16/lib/python3.12/site-packages/memcache_hybrid/config/
 
 **步骤二：修改配置文件**
 在本节点（IP记为**P0_node_ip**）拉起MetaService，需将mmc-meta.conf、mmc-local.conf配置文件做如下修改。
+
+> <span style="color:red">**⚠️ 必须使用高速网卡 IP：`P0_node_ip` 必须是承载节点间数据面通信的高速网卡（如 bond0、data0 等）的 IP，严禁使用管理网卡（BMC/带外管理口、管理平面）IP，否则会导致带宽不足、性能下降甚至通信失败。**</span>
 
 修改MetaService 配置文件：
 `vim /data/30.0-dsv4-0731-deploy/mmc-meta.conf`
@@ -329,6 +333,8 @@ if __name__ == "__main__":
 ### 准备部署脚本vllm_0731_serve_p1.sh和vllm_0731_serve_d1.sh
 
 > 脚本中的 `nic_name` 和 `local_ip` 需按实际环境修改：`nic_name` 通过 `ifconfig` 查询实际网卡名，`local_ip` 填本节点实际 IP（与配置章节中的 `P0_node_ip` 保持一致）。下文脚本里的 `bond0`、`100.100.135.85` 均为示例值，直接影响 HCCL/Gloo 初始化，照抄会导致启动失败或连接超时。
+>
+> <span style="color:red">**⚠️ 必须使用高速网卡：`nic_name` 必须填承载节点间数据面通信的高速网卡（如 bond0、data0 等），`local_ip` 必须填该高速网卡上的 IP；严禁使用管理网卡（BMC/带外管理口、管理平面）的 IP，否则会导致带宽不足、性能下降甚至通信失败。**</span>
 
 P节点vllm_0731_serve_p1.sh
 

@@ -66,6 +66,7 @@ flowchart LR
 | [DSV4-Flash+A2-PD分离](tutorials/models/DSV4-Flash+A2-PD分离.md) | 2P2D | 多节点共享池 | device_rdma | 全局一个 |
 | [DSV4-Flash+A3-PD分离（备选方案）](tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md) | 1P1D | 每节点独立池 | host_shm | 每节点各一个 |
 | [DSV4-Flash+A5单机PD分离](tutorials/models/DSV4-Flash+A5单机PD分离.md) | 单机 PD 分离 | 单节点 | device_urma | 本节点 |
+| [DSV4.1-Flash+A5-650E双机1P1D](tutorials/models/DSV4.1-Flash+A5-650E双机1P1D.md) | 1P1D | 多节点共享池 | device_urma | 全局一个 |
 | [GLM-5.1+A2-8机PD分离-PCIE单节点池化](tutorials/models/GLM-5.1+A2-8机PD分离-PCIE单节点池化.md) | 4P4D | 每节点独立池 | host_shm | 每节点各一个 |
 | [GLM-5.1+A2-8机PD分离-ROCE多节点池化](tutorials/models/GLM-5.1+A2-8机PD分离-ROCE多节点池化.md) | 4P4D | 多节点共享池 | device_rdma | 全局一个 |
 
