@@ -54,7 +54,16 @@ struct MmcMetaChangeCallbacks {
 
 struct CapacityEvictionStats {
     uint64_t attemptCount{0};
+    uint64_t preconditionRejectedCount{0};
+    uint64_t lockAcquiredCount{0};
     uint64_t lockTimeoutCount{0};
+    uint64_t noCandidateCount{0};
+    uint64_t prefixAllocationSuccessCount{0};
+    uint64_t lruFallbackAttemptCount{0};
+    uint64_t lruAllocationSuccessCount{0};
+    uint64_t exhaustedFailureCount{0};
+    uint64_t allocationRetryCount{0};
+    uint64_t allocationRetrySuccessCount{0};
     uint64_t prefixCandidatePopCount{0};
     uint64_t prefixHeapInspectionCount{0};
     uint64_t prefixCandidateInvalidCount{0};
@@ -77,8 +86,23 @@ struct CapacityEvictionStats {
     uint64_t candidateValidationDurationUs{0};
     uint64_t candidateRequeueDurationUs{0};
     uint64_t forceReleaseDurationUs{0};
+    uint64_t evictLockWaitDurationUs{0};
+    uint64_t evictLockHoldDurationUs{0};
+    uint64_t forceReleaseObjectLockWaitDurationNs{0};
+    uint64_t forceReleaseObjectLockScopeDurationNs{0};
     uint64_t evictionCallbackCount{0};
     uint64_t evictionCallbackDurationUs{0};
+    uint64_t evictionCallbackObjectLockWaitDurationNs{0};
+    uint64_t evictionCallbackObjectLockHoldDurationNs{0};
+    uint64_t watermarkEvictionStartedCount{0};
+    uint64_t watermarkEvictionSkippedCount{0};
+    uint64_t watermarkEvictionDurationUs{0};
+    uint64_t fragmentationEvictionStartedCount{0};
+    uint64_t fragmentationEvictionSkippedCount{0};
+    uint64_t fragmentationEvictionDurationUs{0};
+    uint64_t defragEvictionStartedCount{0};
+    uint64_t defragEvictionSkippedCount{0};
+    uint64_t defragEvictionDurationUs{0};
 };
 
 struct MmcMemMetaDesc {
@@ -925,7 +949,16 @@ private:
     PrefixTreeIndex prefixTreeIndex_;
     mutable std::atomic<uint64_t> prefixTreeMetricUpdateCount_{0};
     std::atomic<uint64_t> capacityEvictionAttemptCount_{0};
+    std::atomic<uint64_t> capacityEvictionPreconditionRejectedCount_{0};
+    std::atomic<uint64_t> capacityEvictionLockAcquiredCount_{0};
     std::atomic<uint64_t> capacityEvictionLockTimeoutCount_{0};
+    std::atomic<uint64_t> capacityEvictionNoCandidateCount_{0};
+    std::atomic<uint64_t> capacityPrefixAllocationSuccessCount_{0};
+    std::atomic<uint64_t> capacityLruFallbackAttemptCount_{0};
+    std::atomic<uint64_t> capacityLruAllocationSuccessCount_{0};
+    std::atomic<uint64_t> capacityEvictionExhaustedFailureCount_{0};
+    std::atomic<uint64_t> capacityAllocationRetryCount_{0};
+    std::atomic<uint64_t> capacityAllocationRetrySuccessCount_{0};
     std::atomic<uint64_t> capacityPrefixCandidatePopCount_{0};
     std::atomic<uint64_t> capacityPrefixHeapInspectionCount_{0};
     std::atomic<uint64_t> capacityPrefixCandidateInvalidCount_{0};
@@ -948,8 +981,23 @@ private:
     std::atomic<uint64_t> capacityCandidateValidationDurationUs_{0};
     std::atomic<uint64_t> capacityCandidateRequeueDurationUs_{0};
     std::atomic<uint64_t> capacityForceReleaseDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictLockWaitDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictLockHoldDurationUs_{0};
+    std::atomic<uint64_t> forceReleaseObjectLockWaitDurationNs_{0};
+    std::atomic<uint64_t> forceReleaseObjectLockScopeDurationNs_{0};
     std::atomic<uint64_t> evictionCallbackCount_{0};
     std::atomic<uint64_t> evictionCallbackDurationUs_{0};
+    std::atomic<uint64_t> evictionCallbackObjectLockWaitDurationNs_{0};
+    std::atomic<uint64_t> evictionCallbackObjectLockHoldDurationNs_{0};
+    std::atomic<uint64_t> watermarkEvictionStartedCount_{0};
+    std::atomic<uint64_t> watermarkEvictionSkippedCount_{0};
+    std::atomic<uint64_t> watermarkEvictionDurationUs_{0};
+    std::atomic<uint64_t> fragmentationEvictionStartedCount_{0};
+    std::atomic<uint64_t> fragmentationEvictionSkippedCount_{0};
+    std::atomic<uint64_t> fragmentationEvictionDurationUs_{0};
+    std::atomic<uint64_t> defragEvictionStartedCount_{0};
+    std::atomic<uint64_t> defragEvictionSkippedCount_{0};
+    std::atomic<uint64_t> defragEvictionDurationUs_{0};
     // Associates the PrefixTreeIndex generation with the exact metadata object. This prevents a delayed removal for an
     // old object from deleting a recreated key's index node.
     mutable std::mutex prefixTreeRegistrationMutex_;

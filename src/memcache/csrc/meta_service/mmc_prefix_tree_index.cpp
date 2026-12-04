@@ -13,10 +13,84 @@
 
 #include "mmc_prefix_tree_index.h"
 
+#include <chrono>
 #include <functional>
 
 namespace ock {
 namespace mmc {
+
+namespace {
+using DiagnosticClock = std::chrono::steady_clock;
+
+uint64_t ElapsedNs(const DiagnosticClock::time_point &start)
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(DiagnosticClock::now() - start).count());
+}
+
+bool ShouldSample(uint64_t &probeCount, uint64_t sampleInterval)
+{
+    return probeCount++ % sampleInterval == 0U;
+}
+
+class SampledDurationGuard {
+public:
+    SampledDurationGuard(bool sampled, std::atomic<uint64_t> &sampleCount, std::atomic<uint64_t> &durationNs)
+        : sampled_(sampled), sampleCount_(sampleCount), durationNs_(durationNs),
+          start_(sampled ? DiagnosticClock::now() : DiagnosticClock::time_point{})
+    {}
+
+    ~SampledDurationGuard()
+    {
+        if (!sampled_) {
+            return;
+        }
+        sampleCount_.fetch_add(1, std::memory_order_relaxed);
+        durationNs_.fetch_add(ElapsedNs(start_), std::memory_order_relaxed);
+    }
+
+private:
+    bool sampled_;
+    std::atomic<uint64_t> &sampleCount_;
+    std::atomic<uint64_t> &durationNs_;
+    DiagnosticClock::time_point start_;
+};
+
+class SampledMutexGuard {
+public:
+    SampledMutexGuard(std::mutex &mutex, bool sampled, std::atomic<uint64_t> &sampleCount,
+                      std::atomic<uint64_t> &waitDurationNs, std::atomic<uint64_t> &holdDurationNs)
+        : mutex_(mutex), sampled_(sampled), sampleCount_(sampleCount), waitDurationNs_(waitDurationNs),
+          holdDurationNs_(holdDurationNs)
+    {
+        if (!sampled_) {
+            mutex_.lock();
+            return;
+        }
+        const auto waitStart = DiagnosticClock::now();
+        mutex_.lock();
+        sampleCount_.fetch_add(1, std::memory_order_relaxed);
+        waitDurationNs_.fetch_add(ElapsedNs(waitStart), std::memory_order_relaxed);
+        holdStart_ = DiagnosticClock::now();
+    }
+
+    ~SampledMutexGuard()
+    {
+        if (sampled_) {
+            holdDurationNs_.fetch_add(ElapsedNs(holdStart_), std::memory_order_relaxed);
+        }
+        mutex_.unlock();
+    }
+
+private:
+    std::mutex &mutex_;
+    bool sampled_;
+    std::atomic<uint64_t> &sampleCount_;
+    std::atomic<uint64_t> &waitDurationNs_;
+    std::atomic<uint64_t> &holdDurationNs_;
+    DiagnosticClock::time_point holdStart_{};
+};
+} // namespace
 
 PrefixTreeIndex::ScopedShardPairLock::ScopedShardPairLock(Shard &first, size_t firstIndex, Shard &second,
                                                            size_t secondIndex)
@@ -113,11 +187,15 @@ Result PrefixTreeIndex::MarkReady(const std::string &key, uint64_t &generation)
 
 Result PrefixTreeIndex::Touch(const std::string &key)
 {
+    thread_local uint64_t timingProbeCount = 0;
+    const bool sampled = ShouldSample(timingProbeCount, kTimingSampleInterval);
+    SampledDurationGuard duration(sampled, touchTimingSampleCount_, touchTimingDurationNs_);
     const size_t shardIndex = GetShardIndex(key);
     Shard &shard = shards_[shardIndex];
     PrefixTreeCandidate candidate;
     {
-        std::lock_guard<std::mutex> lock(shard.nodeMutex);
+        SampledMutexGuard lock(shard.nodeMutex, sampled, shardLockTimingSampleCount_, shardLockWaitDurationNs_,
+                               shardLockHoldDurationNs_);
         const auto node = shard.nodes.find(key);
         if (node == shard.nodes.end()) {
             return MMC_OBJECT_NOT_EXISTS;
@@ -220,12 +298,16 @@ Result PrefixTreeIndex::RemoveIfGeneration(const std::string &key, uint64_t gene
 
 bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate, size_t maxHeapPops, size_t *heapPops)
 {
+    thread_local uint64_t timingProbeCount = 0;
+    const bool sampled = ShouldSample(timingProbeCount, kTimingSampleInterval);
+    SampledDurationGuard duration(sampled, popTimingSampleCount_, popTimingDurationNs_);
     candidate = {};
     size_t inspected = 0;
     while (inspected < maxHeapPops) {
         HeapEntry entry;
         {
-            std::lock_guard<std::mutex> lock(heapMutex_);
+            SampledMutexGuard lock(heapMutex_, sampled, heapLockTimingSampleCount_, heapLockWaitDurationNs_,
+                                   heapLockHoldDurationNs_);
             if (heap_.empty()) {
                 if (heapPops != nullptr) {
                     *heapPops = inspected;
@@ -241,7 +323,8 @@ bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate, size_t ma
         PrefixTreeCandidate refreshedCandidate;
         Shard &shard = shards_[GetShardIndex(entry.key)];
         {
-            std::lock_guard<std::mutex> lock(shard.nodeMutex);
+            SampledMutexGuard lock(shard.nodeMutex, sampled, shardLockTimingSampleCount_, shardLockWaitDurationNs_,
+                                   shardLockHoldDurationNs_);
             const auto node = shard.nodes.find(entry.key);
             if (node == shard.nodes.end() || node->second.generation != entry.generation) {
                 staleHeapPopCount_.fetch_add(1, std::memory_order_relaxed);
@@ -283,13 +366,17 @@ bool PrefixTreeIndex::PopLeafCandidate(PrefixTreeCandidate &candidate, size_t ma
 
 void PrefixTreeIndex::RequeueCandidate(const PrefixTreeCandidate &candidate)
 {
+    thread_local uint64_t timingProbeCount = 0;
+    const bool sampled = ShouldSample(timingProbeCount, kTimingSampleInterval);
+    SampledDurationGuard duration(sampled, requeueTimingSampleCount_, requeueTimingDurationNs_);
     if (candidate.key.empty()) {
         return;
     }
     PrefixTreeCandidate requeuedCandidate;
     Shard &shard = shards_[GetShardIndex(candidate.key)];
     {
-        std::lock_guard<std::mutex> lock(shard.nodeMutex);
+        SampledMutexGuard lock(shard.nodeMutex, sampled, shardLockTimingSampleCount_, shardLockWaitDurationNs_,
+                               shardLockHoldDurationNs_);
         const auto node = shard.nodes.find(candidate.key);
         if (node != shard.nodes.end() && node->second.generation == candidate.generation &&
             node->second.lastAccessSequence == candidate.accessSequence && node->second.ready &&
@@ -305,12 +392,16 @@ void PrefixTreeIndex::RequeueCandidate(const PrefixTreeCandidate &candidate)
 
 bool PrefixTreeIndex::IsCurrentReadyLeaf(const PrefixTreeCandidate &candidate) const
 {
+    thread_local uint64_t timingProbeCount = 0;
+    const bool sampled = ShouldSample(timingProbeCount, kTimingSampleInterval);
+    SampledDurationGuard duration(sampled, validationTimingSampleCount_, validationTimingDurationNs_);
     candidateValidationCount_.fetch_add(1, std::memory_order_relaxed);
     if (candidate.key.empty()) {
         return false;
     }
     const Shard &shard = shards_[GetShardIndex(candidate.key)];
-    std::lock_guard<std::mutex> lock(shard.nodeMutex);
+    SampledMutexGuard lock(shard.nodeMutex, sampled, shardLockTimingSampleCount_, shardLockWaitDurationNs_,
+                           shardLockHoldDurationNs_);
     const auto node = shard.nodes.find(candidate.key);
     return node != shard.nodes.end() && node->second.generation == candidate.generation &&
            node->second.lastAccessSequence == candidate.accessSequence && node->second.ready &&
@@ -327,6 +418,12 @@ PrefixTreeIndexStats PrefixTreeIndex::GetStats() const
         std::lock_guard<std::mutex> lock(shard.nodeMutex);
         for (const auto &[key, node] : shard.nodes) {
             (void)key;
+            if (node.ready && node.childCountHint == 0U) {
+                ++stats.readyLeafCount;
+            }
+            if (node.heapEntryQueued) {
+                ++stats.queuedLeafCount;
+            }
             if (!node.parentKey.empty()) {
                 parentKeys.push_back(node.parentKey);
             }
@@ -347,6 +444,28 @@ PrefixTreeIndexStats PrefixTreeIndex::GetStats() const
     stats.touchUpdateCount = touchUpdateCount_.load(std::memory_order_relaxed);
     stats.candidateValidationCount = candidateValidationCount_.load(std::memory_order_relaxed);
     stats.leafCandidateCount = leafCandidateCount_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(heapMutex_);
+        stats.heapSize = heap_.size();
+    }
+    stats.maxHeapSize = maxHeapSize_.load(std::memory_order_relaxed);
+    stats.timingSampleInterval = kTimingSampleInterval;
+    stats.touchTimingSampleCount = touchTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.touchTimingDurationNs = touchTimingDurationNs_.load(std::memory_order_relaxed);
+    stats.popTimingSampleCount = popTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.popTimingDurationNs = popTimingDurationNs_.load(std::memory_order_relaxed);
+    stats.requeueTimingSampleCount = requeueTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.requeueTimingDurationNs = requeueTimingDurationNs_.load(std::memory_order_relaxed);
+    stats.validationTimingSampleCount = validationTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.validationTimingDurationNs = validationTimingDurationNs_.load(std::memory_order_relaxed);
+    stats.pushTimingSampleCount = pushTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.pushTimingDurationNs = pushTimingDurationNs_.load(std::memory_order_relaxed);
+    stats.shardLockTimingSampleCount = shardLockTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.shardLockWaitDurationNs = shardLockWaitDurationNs_.load(std::memory_order_relaxed);
+    stats.shardLockHoldDurationNs = shardLockHoldDurationNs_.load(std::memory_order_relaxed);
+    stats.heapLockTimingSampleCount = heapLockTimingSampleCount_.load(std::memory_order_relaxed);
+    stats.heapLockWaitDurationNs = heapLockWaitDurationNs_.load(std::memory_order_relaxed);
+    stats.heapLockHoldDurationNs = heapLockHoldDurationNs_.load(std::memory_order_relaxed);
     return stats;
 }
 
@@ -365,10 +484,22 @@ uint64_t PrefixTreeIndex::NextAccessSequence()
     return nextAccessSequence_.fetch_add(1, std::memory_order_relaxed) + 1U;
 }
 
+void PrefixTreeIndex::UpdateMaxHeapSize(size_t heapSize)
+{
+    size_t currentMax = maxHeapSize_.load(std::memory_order_relaxed);
+    while (currentMax < heapSize &&
+           !maxHeapSize_.compare_exchange_weak(currentMax, heapSize, std::memory_order_relaxed)) {}
+}
+
 void PrefixTreeIndex::PushHeapEntry(const PrefixTreeCandidate &candidate)
 {
-    std::lock_guard<std::mutex> lock(heapMutex_);
+    thread_local uint64_t timingProbeCount = 0;
+    const bool sampled = ShouldSample(timingProbeCount, kTimingSampleInterval);
+    SampledDurationGuard duration(sampled, pushTimingSampleCount_, pushTimingDurationNs_);
+    SampledMutexGuard lock(heapMutex_, sampled, heapLockTimingSampleCount_, heapLockWaitDurationNs_,
+                           heapLockHoldDurationNs_);
     heap_.push({candidate.key, candidate.generation, candidate.accessSequence});
+    UpdateMaxHeapSize(heap_.size());
     heapPushCount_.fetch_add(1, std::memory_order_relaxed);
 }
 

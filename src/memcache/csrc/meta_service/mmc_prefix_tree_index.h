@@ -58,6 +58,10 @@ struct PrefixTreeCandidate {
 struct PrefixTreeIndexStats {
     size_t nodeCount{0};
     size_t orphanCount{0};
+    size_t readyLeafCount{0};
+    size_t queuedLeafCount{0};
+    size_t heapSize{0};
+    size_t maxHeapSize{0};
     uint64_t parentConflictCount{0};
     uint64_t staleHeapPopCount{0};
     uint64_t staleHeapInvalidationCount{0};
@@ -67,6 +71,23 @@ struct PrefixTreeIndexStats {
     uint64_t touchUpdateCount{0};
     uint64_t candidateValidationCount{0};
     uint64_t leafCandidateCount{0};
+    uint64_t timingSampleInterval{0};
+    uint64_t touchTimingSampleCount{0};
+    uint64_t touchTimingDurationNs{0};
+    uint64_t popTimingSampleCount{0};
+    uint64_t popTimingDurationNs{0};
+    uint64_t requeueTimingSampleCount{0};
+    uint64_t requeueTimingDurationNs{0};
+    uint64_t validationTimingSampleCount{0};
+    uint64_t validationTimingDurationNs{0};
+    uint64_t pushTimingSampleCount{0};
+    uint64_t pushTimingDurationNs{0};
+    uint64_t shardLockTimingSampleCount{0};
+    uint64_t shardLockWaitDurationNs{0};
+    uint64_t shardLockHoldDurationNs{0};
+    uint64_t heapLockTimingSampleCount{0};
+    uint64_t heapLockWaitDurationNs{0};
+    uint64_t heapLockHoldDurationNs{0};
 };
 
 // A best-effort, sharded index for prefix-aware eviction. It does not own data, validate reads, or execute eviction.
@@ -111,6 +132,7 @@ public:
 
 private:
     static constexpr size_t kShardCount = 64U;
+    static constexpr uint64_t kTimingSampleInterval = 1024U;
 
     struct PrefixTreeNode {
         std::string parentKey;
@@ -156,6 +178,7 @@ private:
     size_t GetShardIndex(const std::string &key) const;
     uint64_t NextGeneration();
     uint64_t NextAccessSequence();
+    void UpdateMaxHeapSize(size_t heapSize);
     void PushHeapEntry(const PrefixTreeCandidate &candidate);
 
     std::array<Shard, kShardCount> shards_;
@@ -171,7 +194,24 @@ private:
     std::atomic<uint64_t> touchUpdateCount_{0};
     mutable std::atomic<uint64_t> candidateValidationCount_{0};
     std::atomic<uint64_t> leafCandidateCount_{0};
-    std::mutex heapMutex_;
+    std::atomic<size_t> maxHeapSize_{0};
+    mutable std::atomic<uint64_t> touchTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> touchTimingDurationNs_{0};
+    mutable std::atomic<uint64_t> popTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> popTimingDurationNs_{0};
+    mutable std::atomic<uint64_t> requeueTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> requeueTimingDurationNs_{0};
+    mutable std::atomic<uint64_t> validationTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> validationTimingDurationNs_{0};
+    mutable std::atomic<uint64_t> pushTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> pushTimingDurationNs_{0};
+    mutable std::atomic<uint64_t> shardLockTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> shardLockWaitDurationNs_{0};
+    mutable std::atomic<uint64_t> shardLockHoldDurationNs_{0};
+    mutable std::atomic<uint64_t> heapLockTimingSampleCount_{0};
+    mutable std::atomic<uint64_t> heapLockWaitDurationNs_{0};
+    mutable std::atomic<uint64_t> heapLockHoldDurationNs_{0};
+    mutable std::mutex heapMutex_;
     std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryLater> heap_;
 };
 

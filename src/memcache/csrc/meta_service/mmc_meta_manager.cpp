@@ -77,6 +77,31 @@ private:
     std::chrono::steady_clock::time_point start_;
 };
 
+class AtomicNanosecondDurationGuard {
+public:
+    explicit AtomicNanosecondDurationGuard(std::atomic<uint64_t> &totalNs)
+        : totalNs_(totalNs), start_(std::chrono::steady_clock::now())
+    {}
+
+    ~AtomicNanosecondDurationGuard()
+    {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start_);
+        totalNs_.fetch_add(static_cast<uint64_t>(elapsed.count()), std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<uint64_t> &totalNs_;
+    std::chrono::steady_clock::time_point start_;
+};
+
+void RecordElapsedUs(const std::chrono::steady_clock::time_point &start, std::atomic<uint64_t> &totalUs)
+{
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    totalUs.fetch_add(static_cast<uint64_t>(elapsed.count()), std::memory_order_relaxed);
+}
+
 bool IsGvaReadableMedia(MediaType mediaType)
 {
     return mediaType == MEDIA_HBM || mediaType == MEDIA_DRAM;
@@ -1077,8 +1102,11 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
     bool expected = false;
     // 与碎片强制淘汰（AllocWithForceEvict）互斥：共用 evictCheck_ 单飞行，强制淘汰进行中时跳过本轮
     if (!evictCheck_.compare_exchange_strong(expected, true)) {
+        watermarkEvictionSkippedCount_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    watermarkEvictionStartedCount_.fetch_add(1, std::memory_order_relaxed);
+    const auto evictLockStart = std::chrono::steady_clock::now();
     std::function<EvictResult(const std::string &, const MmcMemObjMetaPtr &, MediaType)> moveFunc =
         [this](const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType) -> EvictResult {
             return this->EvictCallBackFunction(key, objMeta, srcMediaType);
@@ -1149,7 +1177,7 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
     }
 
     auto evictFuture = threadPool_->Enqueue(
-        [&](const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarksL,
+        [this, evictLockStart](const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarksL,
             const std::vector<MediaType> &needEvictListL, const std::vector<uint16_t> &nowMemoryThresholds,
             const std::function<EvictResult(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType)>
                 &moveFuncL,
@@ -1158,6 +1186,7 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
             metaContainer_->MultiLevelElimination(evictWatermarksL, needEvictListL, nowMemoryThresholds, moveFuncL,
                                                   evictYieldInterval_, evictYieldDurationUs_, preferredKeyProviderL,
                                                   preferredEvictionReporterL);
+            RecordElapsedUs(evictLockStart, watermarkEvictionDurationUs_);
             bool expected = true;
             evictCheck_.compare_exchange_strong(expected, false);
         },
@@ -1165,6 +1194,7 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
         preferredEvictionReporter);
     if (!evictFuture.valid()) {
         MMC_LOG_ERROR("submit evict task failed");
+        RecordElapsedUs(evictLockStart, watermarkEvictionDurationUs_);
         evictCheck_.store(false);
     }
 }
@@ -1177,16 +1207,21 @@ Result MmcMetaManager::AllocWithForceEvict(const AllocOptions &allocOpt, MediaTy
     // 常规淘汰进行中时本次直接返回原始失败，调用方重试即可
     bool expected = false;
     if (!evictCheck_.compare_exchange_strong(expected, true)) {
+        fragmentationEvictionSkippedCount_.fetch_add(1, std::memory_order_relaxed);
         return originRet;
     }
+    fragmentationEvictionStartedCount_.fetch_add(1, std::memory_order_relaxed);
     // RAII 保证任何退出路径（含异常）都恢复单飞行标志，避免标志卡死后所有淘汰失效
     struct EvictFlagGuard {
         std::atomic<bool> &flag_;
+        std::atomic<uint64_t> &durationUs_;
+        std::chrono::steady_clock::time_point start_{std::chrono::steady_clock::now()};
         ~EvictFlagGuard()
         {
+            RecordElapsedUs(start_, durationUs_);
             flag_.store(false);
         }
-    } flagGuard{evictCheck_};
+    } flagGuard{evictCheck_, fragmentationEvictionDurationUs_};
 
     Result ret = originRet;
     // 同步强制淘汰后重试分配：失败后最多再重试一次，仍失败则终止，
@@ -1218,11 +1253,13 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
     AtomicDurationGuard totalDuration(capacityEvictionTotalDurationUs_);
     if (media == MEDIA_NONE || media == MEDIA_SSD || targetRanks.empty() ||
         !globalAllocator_->GetMediaLocations(MoveDown(media)).empty()) {
+        capacityEvictionPreconditionRejectedCount_.fetch_add(1, std::memory_order_relaxed);
         return originRet;
     }
 
     bool expected = false;
     bool acquiredEvictFlag = false;
+    const auto evictLockWaitStart = std::chrono::steady_clock::now();
     for (uint32_t retry = 0; retry < CAPACITY_EVICT_WAIT_RETRY_COUNT; ++retry) {
         if (evictCheck_.compare_exchange_strong(expected, true)) {
             acquiredEvictFlag = true;
@@ -1231,20 +1268,31 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
         expected = false;
         std::this_thread::sleep_for(std::chrono::milliseconds(CAPACITY_EVICT_WAIT_DURATION_MS));
     }
+    const auto evictLockWaitDuration = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - evictLockWaitStart);
+    capacityEvictLockWaitDurationUs_.fetch_add(static_cast<uint64_t>(evictLockWaitDuration.count()),
+                                               std::memory_order_relaxed);
     if (!acquiredEvictFlag) {
         capacityEvictionLockTimeoutCount_.fetch_add(1, std::memory_order_relaxed);
         return originRet;
     }
+    capacityEvictionLockAcquiredCount_.fetch_add(1, std::memory_order_relaxed);
     struct EvictFlagGuard {
         std::atomic<bool> &flag_;
+        std::atomic<uint64_t> &holdDurationUs_;
+        std::chrono::steady_clock::time_point start_{std::chrono::steady_clock::now()};
         ~EvictFlagGuard()
         {
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_);
+            holdDurationUs_.fetch_add(static_cast<uint64_t>(elapsed.count()), std::memory_order_relaxed);
             flag_.store(false);
         }
-    } flagGuard{evictCheck_};
+    } flagGuard{evictCheck_, capacityEvictLockHoldDurationUs_};
 
     const size_t candidateCount = metaContainer_->GetKeyCount(media);
     if (candidateCount == 0U) {
+        capacityEvictionNoCandidateCount_.fetch_add(1, std::memory_order_relaxed);
         return originRet;
     }
 
@@ -1303,8 +1351,10 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
 
             ++prefixReleased;
             capacityPrefixReleaseSuccessCount_.fetch_add(1, std::memory_order_relaxed);
+            capacityAllocationRetryCount_.fetch_add(1, std::memory_order_relaxed);
             ret = globalAllocator_->Alloc(allocOpt, blobs);
             if (ret == MMC_OK) {
+                capacityAllocationRetrySuccessCount_.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
         }
@@ -1322,9 +1372,11 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
         metricManager.IncrementPrefixEvictionSuccessCounter(prefixReleased);
     }
     if (ret == MMC_OK) {
+        capacityPrefixAllocationSuccessCount_.fetch_add(1, std::memory_order_relaxed);
         return ret;
     }
 
+    capacityLruFallbackAttemptCount_.fetch_add(1, std::memory_order_relaxed);
     AtomicDurationGuard lruDuration(capacityEvictionLruDurationUs_);
     const auto lruCandidates = metaContainer_->GetEvictCandidateKeys(media, candidateCount);
     for (const auto &key : lruCandidates) {
@@ -1344,11 +1396,15 @@ Result MmcMetaManager::AllocWithCapacityEvict(const AllocOptions &allocOpt, Medi
         if (extConfig_.prefixEvictionEnabled) {
             MmcMetaMetricManager::GetInstance().IncrementPrefixEvictionLruFallbackCounter(1U);
         }
+        capacityAllocationRetryCount_.fetch_add(1, std::memory_order_relaxed);
         ret = globalAllocator_->Alloc(allocOpt, blobs);
         if (ret == MMC_OK) {
+            capacityAllocationRetrySuccessCount_.fetch_add(1, std::memory_order_relaxed);
+            capacityLruAllocationSuccessCount_.fetch_add(1, std::memory_order_relaxed);
             return ret;
         }
     }
+    capacityEvictionExhaustedFailureCount_.fetch_add(1, std::memory_order_relaxed);
     return originRet;
 }
 
@@ -1356,7 +1412,16 @@ CapacityEvictionStats MmcMetaManager::GetCapacityEvictionStats() const
 {
     CapacityEvictionStats stats;
     stats.attemptCount = capacityEvictionAttemptCount_.load(std::memory_order_relaxed);
+    stats.preconditionRejectedCount = capacityEvictionPreconditionRejectedCount_.load(std::memory_order_relaxed);
+    stats.lockAcquiredCount = capacityEvictionLockAcquiredCount_.load(std::memory_order_relaxed);
     stats.lockTimeoutCount = capacityEvictionLockTimeoutCount_.load(std::memory_order_relaxed);
+    stats.noCandidateCount = capacityEvictionNoCandidateCount_.load(std::memory_order_relaxed);
+    stats.prefixAllocationSuccessCount = capacityPrefixAllocationSuccessCount_.load(std::memory_order_relaxed);
+    stats.lruFallbackAttemptCount = capacityLruFallbackAttemptCount_.load(std::memory_order_relaxed);
+    stats.lruAllocationSuccessCount = capacityLruAllocationSuccessCount_.load(std::memory_order_relaxed);
+    stats.exhaustedFailureCount = capacityEvictionExhaustedFailureCount_.load(std::memory_order_relaxed);
+    stats.allocationRetryCount = capacityAllocationRetryCount_.load(std::memory_order_relaxed);
+    stats.allocationRetrySuccessCount = capacityAllocationRetrySuccessCount_.load(std::memory_order_relaxed);
     stats.prefixCandidatePopCount = capacityPrefixCandidatePopCount_.load(std::memory_order_relaxed);
     stats.prefixHeapInspectionCount = capacityPrefixHeapInspectionCount_.load(std::memory_order_relaxed);
     stats.prefixCandidateInvalidCount = capacityPrefixCandidateInvalidCount_.load(std::memory_order_relaxed);
@@ -1380,8 +1445,27 @@ CapacityEvictionStats MmcMetaManager::GetCapacityEvictionStats() const
         capacityCandidateValidationDurationUs_.load(std::memory_order_relaxed);
     stats.candidateRequeueDurationUs = capacityCandidateRequeueDurationUs_.load(std::memory_order_relaxed);
     stats.forceReleaseDurationUs = capacityForceReleaseDurationUs_.load(std::memory_order_relaxed);
+    stats.evictLockWaitDurationUs = capacityEvictLockWaitDurationUs_.load(std::memory_order_relaxed);
+    stats.evictLockHoldDurationUs = capacityEvictLockHoldDurationUs_.load(std::memory_order_relaxed);
+    stats.forceReleaseObjectLockWaitDurationNs =
+        forceReleaseObjectLockWaitDurationNs_.load(std::memory_order_relaxed);
+    stats.forceReleaseObjectLockScopeDurationNs =
+        forceReleaseObjectLockScopeDurationNs_.load(std::memory_order_relaxed);
     stats.evictionCallbackCount = evictionCallbackCount_.load(std::memory_order_relaxed);
     stats.evictionCallbackDurationUs = evictionCallbackDurationUs_.load(std::memory_order_relaxed);
+    stats.evictionCallbackObjectLockWaitDurationNs =
+        evictionCallbackObjectLockWaitDurationNs_.load(std::memory_order_relaxed);
+    stats.evictionCallbackObjectLockHoldDurationNs =
+        evictionCallbackObjectLockHoldDurationNs_.load(std::memory_order_relaxed);
+    stats.watermarkEvictionStartedCount = watermarkEvictionStartedCount_.load(std::memory_order_relaxed);
+    stats.watermarkEvictionSkippedCount = watermarkEvictionSkippedCount_.load(std::memory_order_relaxed);
+    stats.watermarkEvictionDurationUs = watermarkEvictionDurationUs_.load(std::memory_order_relaxed);
+    stats.fragmentationEvictionStartedCount = fragmentationEvictionStartedCount_.load(std::memory_order_relaxed);
+    stats.fragmentationEvictionSkippedCount = fragmentationEvictionSkippedCount_.load(std::memory_order_relaxed);
+    stats.fragmentationEvictionDurationUs = fragmentationEvictionDurationUs_.load(std::memory_order_relaxed);
+    stats.defragEvictionStartedCount = defragEvictionStartedCount_.load(std::memory_order_relaxed);
+    stats.defragEvictionSkippedCount = defragEvictionSkippedCount_.load(std::memory_order_relaxed);
+    stats.defragEvictionDurationUs = defragEvictionDurationUs_.load(std::memory_order_relaxed);
     return stats;
 }
 
@@ -1450,7 +1534,15 @@ MmcMetaManager::ForceReleaseResult MmcMetaManager::ForceReleaseKey(const std::st
     bool hasSameMediaBlob = false;
     Result freeResult = MMC_OK;
     {
+        const auto objectLockWaitStart = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
+        const auto objectLockWaitDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - objectLockWaitStart);
+        forceReleaseObjectLockWaitDurationNs_.fetch_add(static_cast<uint64_t>(objectLockWaitDuration.count()),
+                                                        std::memory_order_relaxed);
+        // DoRemoveBlobs temporarily unlocks this mutex while finalizing detached blobs. This metric therefore records
+        // the complete protected-operation scope, while the separate wait metric measures actual lock contention.
+        AtomicNanosecondDurationGuard objectLockScopeDuration(forceReleaseObjectLockScopeDurationNs_);
         // Select the first readable blob on an exhausted target rank. Keep write-lease detection separate so an
         // in-progress writer is not misreported as a rank/media mismatch.
         const auto mediaBlobs = objMeta->GetBlobs(mediaFilter);
@@ -1577,10 +1669,13 @@ void MmcMetaManager::DefragEvict()
     // 共用 evictCheck_ 单飞行；检测阶段仅读全局分配器无需互斥，进入释放环节才争用
     bool evictExpected = false;
     if (!evictCheck_.compare_exchange_strong(evictExpected, true)) {
+        defragEvictionSkippedCount_.fetch_add(1, std::memory_order_relaxed);
         MMC_LOG_WARN("DefragEvict skip: regular/force eviction in progress");
         defragCheck_.store(false);
         return;
     }
+    defragEvictionStartedCount_.fetch_add(1, std::memory_order_relaxed);
+    const auto evictLockStart = std::chrono::steady_clock::now();
 
     size_t totalFragmentedLocs = 0;
     for (const auto &defragLoc : defragLocs) {
@@ -1589,16 +1684,18 @@ void MmcMetaManager::DefragEvict()
     MMC_LOG_INFO("DefragEvict start: fragmented media groups: " << defragLocs.size()
                                                                 << ", fragmented locs: " << totalFragmentedLocs);
 
-    auto future = threadPool_->Enqueue([this, defragLocs = std::move(defragLocs)]() {
+    auto future = threadPool_->Enqueue([this, defragLocs = std::move(defragLocs), evictLockStart]() {
         // 碎片化的 (media, loc) 已同步检测得出，media 与 loc 作为入参逐组整理
         for (const auto &defragLoc : defragLocs) {
             DefragEvictForMedia(defragLoc.first, defragLoc.second);
         }
+        RecordElapsedUs(evictLockStart, defragEvictionDurationUs_);
         defragCheck_.store(false);
         evictCheck_.store(false);
     });
     if (!future.valid()) {
         MMC_LOG_ERROR("submit defrag evict task failed");
+        RecordElapsedUs(evictLockStart, defragEvictionDurationUs_);
         defragCheck_.store(false);
         evictCheck_.store(false);
     }
@@ -3324,7 +3421,13 @@ EvictResult MmcMetaManager::EvictCallBackFunction(const std::string &key, const 
 
     TP_TRACE_BEGIN(TP_MMC_META_EVICT);
 
+    const auto objectLockWaitStart = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> guard(objMeta->Mutex());
+    const auto objectLockWaitDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - objectLockWaitStart);
+    evictionCallbackObjectLockWaitDurationNs_.fetch_add(static_cast<uint64_t>(objectLockWaitDuration.count()),
+                                                        std::memory_order_relaxed);
+    AtomicNanosecondDurationGuard objectLockHoldDuration(evictionCallbackObjectLockHoldDurationNs_);
 
     // Lease state and the eviction decision share the object lock with Alloc/UpdateState.
     // Released or expired leases do not protect blobs from reclamation.
