@@ -434,6 +434,32 @@ Result list, each element represents the result of the corresponding write opera
 - `0`: Success
 - Other: Error
 
+#### batch_put_from_with_parents
+
+```python
+result = store.batch_put_from_with_parents(
+    keys, parents, buffer_ptrs, sizes, direct=memcache_hybrid.H2G, replicateConfig=defaultConfig
+)
+```
+
+**Function**
+
+Write data in batches exactly as `batch_put_from`, with a validated parent-key list as the second argument.
+Parent-child metadata is not applied yet. Allocation, copying, default arguments, and return values otherwise match
+`batch_put_from`.
+
+**parameter**
+
+- `keys`: Flat list of unique keys, grouped into consecutive equal-length paths.
+- `parents`: Non-empty parent-key list, one parent for each path. An empty string denotes a root path. For
+  `keys=[A,B,C,D,E,F]` and `parents=[X,Y]`, the paths are `X -> A -> B -> C` and `Y -> D -> E -> F`.
+- `len(keys)` must be divisible by `len(parents)`. A non-empty parent must not also occur in `keys`.
+- `buffer_ptrs`, `sizes`, `direct`, `replicateConfig`: Same meaning and defaults as in `batch_put_from`.
+
+**return value**
+
+One result per key, in input order, exactly as in `batch_put_from`.
+
 #### put_from_layers
 
 ```python

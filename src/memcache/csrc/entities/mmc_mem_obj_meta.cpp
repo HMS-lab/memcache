@@ -74,11 +74,12 @@ std::vector<MmcMemBlobPtr> MmcMemObjMeta::DetachBlobs(const MmcBlobFilterPtr &fi
     return blobs;
 }
 
-void MmcMemObjMeta::FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr &allocator,
-                                  std::vector<MmcMemBlobPtr> &blobs, bool doBackupRemove, bool triggerSsdPreFree)
+Result MmcMemObjMeta::FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr &allocator,
+                                    std::vector<MmcMemBlobPtr> &blobs, bool doBackupRemove, bool triggerSsdPreFree)
 {
     TP_TRACE_BEGIN(TP_MMC_META_FREE_BLOB);
     Result ret = MMC_OK;
+    Result freeResult = MMC_OK;
     for (size_t i = 0; i < blobs.size(); i++) {
         if (doBackupRemove) {
             ret = blobs[i]->BackupRemove(key);
@@ -105,9 +106,11 @@ void MmcMemObjMeta::FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr 
         ret = allocator->Free(blobs[i]);
         if (ret != MMC_OK) {
             MMC_LOG_ERROR("Error in free blobs! failed:" << ret);
+            freeResult = ret;
         }
     }
-    TP_TRACE_END(TP_MMC_META_FREE_BLOB, MMC_OK);
+    TP_TRACE_END(TP_MMC_META_FREE_BLOB, freeResult);
+    return freeResult;
 }
 
 std::vector<MmcMemBlobPtr> MmcMemObjMeta::GetBlobs(const MmcBlobFilterPtr &filter, bool revert)

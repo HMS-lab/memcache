@@ -61,8 +61,9 @@ public:
      * @brief Finalize detached blobs: BackupRemove, UpdateState, Free (no lock held)
      * @param blobs blobs to finalize
      */
-    void FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr &allocator, std::vector<MmcMemBlobPtr> &blobs,
-                       bool doBackupRemove = true, bool triggerSsdPreFree = false);
+    Result FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr &allocator,
+                         std::vector<MmcMemBlobPtr> &blobs, bool doBackupRemove = true,
+                         bool triggerSsdPreFree = false);
 
     /**
      * @brief Get the prot

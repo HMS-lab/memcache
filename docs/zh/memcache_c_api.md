@@ -583,6 +583,32 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
 - `0`：成功
 - 其他：失败
 
+#### mmcc_batch_put_with_parents
+
+```c++
+int32_t mmcc_batch_put_with_parents(const char **keys, const char **parents, uint32_t keysCount,
+                                   uint32_t parentsCount, const mmc_buffer *bufs, mmc_put_options &options,
+                                   uint32_t flags, int *results);
+```
+
+**Function**
+
+Same write behavior as `mmcc_batch_put`, with validated parent paths forwarded through the client to MetaService.
+Parent-child relationships are not applied yet.
+
+**parameter**
+
+- `keys`: Flat array of unique keys, grouped into consecutive equal-length paths.
+- `parents`: Non-empty parent-key array, one parent per path. An empty string denotes a root path. For
+  `keys=[A,B,C,D,E,F]` and `parents=[X,Y]`, the paths are `X -> A -> B -> C` and `Y -> D -> E -> F`.
+- `keysCount` must be divisible by `parentsCount`. A non-empty parent must not also occur in `keys`.
+- `keysCount`, `parentsCount`: Number of elements in `keys` and `parents`, respectively.
+- `bufs`, `options`, `flags`, `results`: Same meaning as in `mmcc_batch_put`.
+
+**return value**
+
+Same return codes and per-key results as `mmcc_batch_put`.
+
 #### mmcc_batch_get
 
 ```c

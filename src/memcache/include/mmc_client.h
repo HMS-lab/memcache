@@ -248,6 +248,23 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
                        uint32_t flags, int *results);
 
 /**
+ * @brief Put multiple data objects with parent keys into Distributed Memory Cache
+ * @param keys           [in] Array of unique keys, grouped into consecutive equal-length paths
+ * @param parents        [in] Non-empty array of parent keys, one per consecutive path in keys; an empty string
+ *                         denotes a root path
+ * @param keysCount      [in] Number of keys
+ * @param parentsCount   [in] Number of parent keys
+ * @param bufs           [in] Array of data buffers to be put
+ * @param options        [in] Options for the batch put operation
+ * @param flags          [in] Optional flags, reserved
+ * @param results        [out] Result for each key
+ * @note keysCount must be divisible by parentsCount. A non-empty parent must not also appear in keys.
+ * @return 0 if successful
+ */
+int32_t mmcc_batch_put_with_parents(const char **keys, const char **parents, uint32_t keysCount, uint32_t parentsCount,
+                                    const mmc_buffer *bufs, mmc_put_options &options, uint32_t flags, int *results);
+
+/**
  * @brief Get multiple data objects by keys from Distributed Memory Cache
  * This data operation supports both sync and async
  *

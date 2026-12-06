@@ -11,6 +11,7 @@
 */
 #include "mmc_mem_blob.h"
 #include "mmc_meta_backup_mgr_factory.h"
+#include "mmc_meta_metric_manager.h"
 namespace ock {
 namespace mmc {
 
@@ -50,6 +51,7 @@ Result MmcMemBlob::UpdateState(const std::string &key, uint32_t rankId, uint32_t
         const uint64_t leaseWaitStartMs = ock::dagger::Monotonic::TimeUs() / 1000U;
         auto res = retIter->second.action_(metaLeaseManager_, rankId, operateId);
         if (res == MMC_TIMEOUT) {
+            MmcMetaMetricManager::GetInstance().IncrementLeaseWaitTimeoutCounter();
             MMC_LOG_WARN("Lease wait timeout on removal, key:"
                          << key << ", gva=" << gva_ << ", type=" << mediaType_
                          << ", waitedMs=" << ock::dagger::Monotonic::TimeUs() / 1000U - leaseWaitStartMs);

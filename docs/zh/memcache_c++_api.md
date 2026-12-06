@@ -331,6 +331,34 @@ Write multiple keys in batches.
 
 Returns a list of processing results corresponding to each key. Each element `0` represents success, and a negative number represents failure.
 
+#### BatchPutFromWithParents
+
+```c++
+virtual std::vector<int> BatchPutFromWithParents(
+    const std::vector<std::string> &keys, const std::vector<std::string> &parents,
+    const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+    const int32_t direct = 3,
+    const ReplicateConfig &replicateConfig = {}) = 0;
+```
+
+**Function**
+
+Same write behavior as `BatchPutFrom`, with validated parent paths forwarded to MetaService. Parent-child metadata is
+not applied yet. Allocation, copying, and result handling otherwise match `BatchPutFrom`.
+
+**parameter**
+
+- `keys`: Flat list of unique keys, grouped into consecutive equal-length paths.
+- `parents`: Non-empty parent-key list, one per path. An empty string denotes a root path. For
+  `keys=[A,B,C,D,E,F]` and `parents=[X,Y]`, the paths are `X -> A -> B -> C` and `Y -> D -> E -> F`.
+- `keys.size()` must be divisible by `parents.size()`. A non-empty parent must not also occur in `keys`.
+- `buffers`, `sizes`, `replicateConfig`: Same meaning as in `BatchPutFrom`.
+- `direct`: Same meaning and default as in `BatchPutFrom`; the default is `3` (H2G).
+
+**return value**
+
+One result per key, in input order, exactly as in `BatchPutFrom`.
+
 #### BatchRemove
 
 ```c++

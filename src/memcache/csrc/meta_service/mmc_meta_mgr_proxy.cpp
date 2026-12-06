@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
 */
 #include "mmc_meta_mgr_proxy.h"
+#include "mmc_parent_path.h"
 #include "mmc_ptracer.h"
 
 #include <algorithm>
@@ -127,6 +128,90 @@ Result MmcMetaMgrProxy::BatchAlloc(const BatchAllocRequest &req, BatchAllocRespo
             resp.priorities_.push_back(objMeta.priority_);
             resp.leases_.push_back(objMeta.blobs_.empty() ? 0 : objMeta.blobs_[0].leaseTimeoutTtlMs_);
             resp.blobs_[i] = objMeta.blobs_;
+        }
+        resp.results_[i] = ret;
+    }
+    IncrementBatchResultCounter(metricManager, RestMetricType::BATCH_ALLOC, resp.results_);
+    return MMC_OK;
+}
+
+Result MmcMetaMgrProxy::BatchAllocWithParents(const BatchAllocWithParentsRequest &req, BatchAllocResponse &resp)
+{
+    MmcMetaMetricManager &metricManager = MmcMetaMetricManager::GetInstance();
+    metricManager.IncrementRequestCounter(RestMetricType::BATCH_ALLOC, UINT32_MAX);
+    resp.results_.resize(req.keys.size());
+    resp.blobs_.resize(req.keys.size());
+    ParentPathLayout parentPathLayout;
+    if (ValidateParentPaths(req.keys, req.parents, parentPathLayout) != MMC_OK) {
+        metricManager.IncrementFailureCounter(RestMetricType::BATCH_ALLOC);
+        MMC_LOG_ERROR("BatchAllocWithParents invalid parent paths, key count: " << req.keys.size()
+                                                                                  << ", parent count: "
+                                                                                  << req.parents.size());
+        resp.numBlobs_.assign(req.keys.size(), 0);
+        resp.prots_.assign(req.keys.size(), 0);
+        resp.priorities_.assign(req.keys.size(), 0);
+        resp.leases_.assign(req.keys.size(), 0);
+        std::fill(resp.results_.begin(), resp.results_.end(), MMC_INVALID_PARAM);
+        return MMC_INVALID_PARAM;
+    }
+    if (req.keys.size() != req.options.size()) {
+        metricManager.IncrementFailureCounter(RestMetricType::BATCH_ALLOC);
+        MMC_LOG_ERROR("BatchAlloc input size mismatch, key count: " << req.keys.size()
+                                                                    << ", option count: " << req.options.size());
+        return MMC_ERROR;
+    }
+    // Watermark checks are batch-level: doing them once per key serializes every
+    // BatchAlloc through the global allocator lock and walks all rank allocators
+    // thousands of times per request.
+    // MEDIA_NONE means the default (top layer) media and is what clients send when no media is
+    // specified, so keep one extra slot for it; otherwise the default path would skip eviction.
+    std::array<uint64_t, MEDIA_NONE + 1> wantSize{};
+    for (const auto &option : req.options) {
+        const int media = static_cast<int>(option.mediaType_);
+        if (media >= 0 && media <= MEDIA_NONE) {
+            wantSize[media] += option.blobSize_ * option.numBlobs_;
+        }
+    }
+    for (int media = 0; media <= MEDIA_NONE; ++media) {
+        if (wantSize[media] > 0) {
+            metaMangerPtr_->CheckAndEvict(static_cast<MediaType>(media), wantSize[media]);
+        }
+    }
+    for (size_t i = 0; i < req.keys.size(); ++i) {
+        // per-rank tracking: UINT32_MAX if no preferred rank specified
+        const uint32_t rank = req.options[i].preferredRank_.empty() ? UINT32_MAX : req.options[i].preferredRank_[0];
+        MmcMemMetaDesc objMeta{};
+        TP_TRACE_BEGIN(TP_MMC_META_MGR_ALLOC);
+        metricManager.IncrementRequestCounter(RestMetricType::ALLOC, rank);
+        Result ret = metaMangerPtr_->Alloc(req.keys[i], req.options[i], req.operateId, req.leaseTtlMs, objMeta);
+        TP_TRACE_END(TP_MMC_META_MGR_ALLOC, ret);
+        IncrementResultCounter(metricManager, RestMetricType::ALLOC, ret, rank);
+        if (ret != MMC_OK) {
+            if (ret != MMC_DUPLICATED_OBJECT) {
+                MMC_LOG_ERROR("Allocation failed for key: " << req.keys[i] << ", error: " << ret);
+            }
+            resp.numBlobs_.push_back(0);
+            resp.prots_.push_back(0);
+            resp.priorities_.push_back(0);
+            resp.leases_.push_back(0);
+            resp.blobs_[i] = {};
+        } else {
+            resp.numBlobs_.push_back(objMeta.numBlobs_);
+            resp.prots_.push_back(objMeta.prot_);
+            resp.priorities_.push_back(objMeta.priority_);
+            resp.leases_.push_back(objMeta.blobs_.empty() ? 0 : objMeta.blobs_[0].leaseTimeoutTtlMs_);
+            resp.blobs_[i] = objMeta.blobs_;
+            const size_t pathIndex = i / parentPathLayout.keysPerPath;
+            const size_t keyIndexInPath = i % parentPathLayout.keysPerPath;
+            const std::string &parentKey =
+                keyIndexInPath == 0U ? req.parents[pathIndex] : req.keys[i - 1U];
+            const Result prefixRet = metaMangerPtr_->RegisterPrefixPending(req.keys[i], parentKey);
+            if (prefixRet != MMC_OK) {
+                // The real allocation is authoritative. Prefix metadata is only an eviction-policy hint, so a failed
+                // registration must not turn a successful Put into a data-path failure.
+                MMC_LOG_WARN("BatchAllocWithParents: unable to register prefix node for key="
+                             << req.keys[i] << ", ret=" << prefixRet);
+            }
         }
         resp.results_[i] = ret;
     }

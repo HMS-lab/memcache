@@ -189,6 +189,295 @@ TEST_F(TestMmcMetaManager, PendingGetDoesNotDependOnRewarmWorkerAvailability)
     metaMng->Stop();
 }
 
+TEST_F(TestMmcMetaManager, BatchAllocWithParentsRejectsMalformedPaths)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint8_t replicaCount = 1U;
+    constexpr size_t duplicateKeyCount = 2U;
+
+    auto proxy = MmcMakeRef<MmcMetaMgrProxy>(MetaNetServerPtr{});
+    ASSERT_NE(proxy, nullptr);
+    ASSERT_EQ(proxy->Start(defaultTtlMs, highWatermark, lowWatermark), MMC_OK);
+
+    const std::vector<std::string> keys{"duplicated_k", "duplicated_k"};
+    const std::vector<std::string> parents{"root_k"};
+    const AllocOptions options(SIZE_32K, replicaCount, MEDIA_DRAM, {rank}, ALLOC_RANDOM);
+    const std::vector<AllocOptions> allocOptions{options, options};
+    BatchAllocWithParentsRequest request(keys, parents, allocOptions, 0, GenerateOperateId(rank), rank);
+    BatchAllocResponse response;
+
+    EXPECT_EQ(proxy->BatchAllocWithParents(request, response), MMC_INVALID_PARAM);
+    ASSERT_EQ(response.results_.size(), duplicateKeyCount);
+    EXPECT_EQ(response.results_[0], MMC_INVALID_PARAM);
+    EXPECT_EQ(response.results_[1], MMC_INVALID_PARAM);
+    EXPECT_EQ(response.blobs_.size(), duplicateKeyCount);
+    EXPECT_TRUE(response.blobs_[0].empty());
+    EXPECT_TRUE(response.blobs_[1].empty());
+
+    size_t keyCount = 0;
+    EXPECT_EQ(proxy->GetMetaManager()->GetKeyCount(keyCount), MMC_OK);
+    EXPECT_EQ(keyCount, 0U);
+    proxy->Stop();
+}
+
+TEST_F(TestMmcMetaManager, PrefixTreeLifecycleTracksSuccessfulParentAwareAllocations)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t capacity = 1048576U;
+    constexpr uint8_t replicaCount = 1U;
+    constexpr size_t expectedNodeCount = 2U;
+    constexpr size_t expectedRemainingNodeCount = 1U;
+    const MmcLocation location{rank, MEDIA_DRAM};
+    const AllocOptions options(SIZE_32K, replicaCount, MEDIA_DRAM, {rank}, ALLOC_RANDOM);
+    const uint64_t parentOperateId = GenerateOperateId(rank);
+    const uint64_t childOperateId = GenerateOperateId(rank);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    MmcMemMetaDesc parentMeta;
+    ASSERT_EQ(manager->Alloc("A_k", options, parentOperateId, defaultTtlMs, parentMeta), MMC_OK);
+    ASSERT_EQ(manager->RegisterPrefixPending("A_k", ""), MMC_OK);
+    MmcMemMetaDesc childMeta;
+    ASSERT_EQ(manager->Alloc("B_k", options, childOperateId, defaultTtlMs, childMeta), MMC_OK);
+    ASSERT_EQ(manager->RegisterPrefixPending("B_k", "A_k"), MMC_OK);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, expectedNodeCount);
+
+    ASSERT_EQ(manager->UpdateState("A_k", location, MMC_WRITE_OK, parentOperateId), MMC_OK);
+    ASSERT_EQ(manager->UpdateState("B_k", location, MMC_WRITE_OK, childOperateId), MMC_OK);
+    ASSERT_EQ(manager->Remove("B_k"), MMC_OK);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, expectedRemainingNodeCount);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, DisabledPrefixEvictionSkipsIndexMaintenance)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t capacity = 1048576U;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation location{rank, MEDIA_DRAM};
+    const AllocOptions options(SIZE_32K, replicaCount, MEDIA_DRAM, {rank}, ALLOC_RANDOM);
+    const uint64_t operateId = GenerateOperateId(rank);
+
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    MmcMemMetaDesc meta;
+    ASSERT_EQ(manager->Alloc("A_k", options, operateId, defaultTtlMs, meta), MMC_OK);
+    EXPECT_EQ(manager->RegisterPrefixPending("A_k", ""), MMC_OK);
+    ASSERT_EQ(manager->UpdateState("A_k", location, MMC_WRITE_OK, operateId), MMC_OK);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, 0U);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, CapacityExhaustionSynchronouslyReleasesPrefixLeafForAllocation)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t blobSize = 1024U * 1024U;
+    constexpr size_t initialKeyCount = 4U;
+    constexpr uint64_t capacity = blobSize * initialKeyCount;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation location{rank, MEDIA_HBM};
+    const AllocOptions options(blobSize, replicaCount, MEDIA_HBM, {rank}, ALLOC_RANDOM);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    for (size_t index = 0; index < initialKeyCount; ++index) {
+        const std::string key = "capacity_prefix_" + std::to_string(index);
+        const uint64_t operateId = GenerateOperateId(rank);
+        MmcMemMetaDesc meta;
+        ASSERT_EQ(manager->Alloc(key, options, operateId, defaultTtlMs, meta), MMC_OK);
+        ASSERT_EQ(manager->RegisterPrefixPending(key, ""), MMC_OK);
+        ASSERT_EQ(manager->UpdateState(key, location, MMC_WRITE_OK, operateId), MMC_OK);
+    }
+
+    const uint64_t replacementOperateId = GenerateOperateId(rank);
+    MmcMemMetaDesc replacementMeta;
+    ASSERT_EQ(manager->Alloc("capacity_prefix_replacement", options, replacementOperateId, defaultTtlMs,
+                             replacementMeta),
+              MMC_OK);
+    size_t keyCount = 0;
+    ASSERT_EQ(manager->GetKeyCount(keyCount), MMC_OK);
+    EXPECT_EQ(keyCount, initialKeyCount);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, initialKeyCount - 1U);
+    const CapacityEvictionStats capacityStats = manager->GetCapacityEvictionStats();
+    EXPECT_EQ(capacityStats.attemptCount, 1U);
+    EXPECT_EQ(capacityStats.prefixCandidatePopCount, 1U);
+    EXPECT_EQ(capacityStats.prefixReleaseAttemptCount, 1U);
+    EXPECT_EQ(capacityStats.prefixReleaseSuccessCount, 1U);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, CapacityRecoveryUsesExhaustedRankInsteadOfAggregateMediaFreeSpace)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t fullRank = 0U;
+    constexpr uint32_t freeRank = 1U;
+    constexpr uint64_t fullRankBaseGva = 0x100000U;
+    constexpr uint64_t freeRankBaseGva = 0x200000U;
+    constexpr uint64_t blobSize = 1024U * 1024U;
+    constexpr uint64_t freeRankCapacity = 4U * blobSize;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation fullLocation{fullRank, MEDIA_HBM};
+    const MmcLocation freeLocation{freeRank, MEDIA_HBM};
+    const AllocOptions options(blobSize, replicaCount, MEDIA_HBM, {fullRank}, ALLOC_FORCE_BY_RANK);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(fullLocation, {fullRankBaseGva, blobSize}, mountedBlobs), MMC_OK);
+    ASSERT_EQ(manager->Mount(freeLocation, {freeRankBaseGva, freeRankCapacity}, mountedBlobs), MMC_OK);
+
+    const uint64_t firstOperateId = GenerateOperateId(fullRank);
+    MmcMemMetaDesc firstMeta;
+    ASSERT_EQ(manager->Alloc("rank_local_old", options, firstOperateId, defaultTtlMs, firstMeta), MMC_OK);
+    ASSERT_EQ(manager->RegisterPrefixPending("rank_local_old", ""), MMC_OK);
+    ASSERT_EQ(manager->UpdateState("rank_local_old", fullLocation, MMC_WRITE_OK, firstOperateId), MMC_OK);
+    ASSERT_GT(GlobalAllocator(manager)->GetFreeSpace(MEDIA_HBM), blobSize);
+    EXPECT_EQ(GlobalAllocator(manager)->GetLocFreeSummary(fullLocation).first, 0U);
+
+    const uint64_t replacementOperateId = GenerateOperateId(fullRank);
+    MmcMemMetaDesc replacementMeta;
+    ASSERT_EQ(manager->Alloc("rank_local_new", options, replacementOperateId, defaultTtlMs, replacementMeta), MMC_OK);
+    ASSERT_EQ(replacementMeta.blobs_.size(), 1U);
+    EXPECT_EQ(replacementMeta.blobs_.front().rank_, fullRank);
+    EXPECT_EQ(GlobalAllocator(manager)->GetLocFreeSummary(freeLocation).first, freeRankCapacity);
+    EXPECT_EQ(manager->GetCapacityEvictionStats().prefixReleaseSuccessCount, 1U);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, WriteFailReleasesWriterLeaseAndCapacitySynchronously)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t capacity = 1024U * 1024U;
+    constexpr uint8_t replicaCount = 1U;
+    const std::string key = "failed_write";
+    const MmcLocation location{rank, MEDIA_HBM};
+    const AllocOptions options(capacity, replicaCount, MEDIA_HBM, {rank}, ALLOC_RANDOM);
+    const uint64_t operateId = GenerateOperateId(rank);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto manager = MmcMakeRef<MmcMetaManager>(defaultTtlMs, highWatermark, lowWatermark, extConfig);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    MmcMemMetaDesc meta;
+    ASSERT_EQ(manager->Alloc(key, options, operateId, defaultTtlMs, meta), MMC_OK);
+    ASSERT_EQ(manager->RegisterPrefixPending(key, ""), MMC_OK);
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(manager)->Get(key, object), MMC_OK);
+    ASSERT_NE(object, nullptr);
+    {
+        std::lock_guard<std::mutex> guard(object->Mutex());
+        const auto blobs = object->GetBlobs();
+        ASSERT_EQ(blobs.size(), 1U);
+        EXPECT_EQ(blobs.front()->State(), ALLOCATED);
+        EXPECT_EQ(blobs.front()->UseCount(), 1U);
+    }
+    ASSERT_EQ(GlobalAllocator(manager)->GetFreeSpace(MEDIA_HBM), 0U);
+
+    ASSERT_EQ(manager->UpdateState(key, location, MMC_WRITE_FAIL, operateId), MMC_OK);
+    EXPECT_EQ(GlobalAllocator(manager)->GetFreeSpace(MEDIA_HBM), capacity);
+    EXPECT_EQ(MetaContainer(manager)->Get(key, object), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, 0U);
+
+    manager->Stop();
+}
+
+TEST_F(TestMmcMetaManager, PartialParentAwareBatchWriteFailImmediatelyReclaimsSuccessfulAllocation)
+{
+    constexpr uint64_t defaultTtlMs = 2000U;
+    constexpr uint16_t highWatermark = 70U;
+    constexpr uint16_t lowWatermark = 60U;
+    constexpr uint32_t rank = 0U;
+    constexpr uint64_t baseGva = 0x100000U;
+    constexpr uint64_t capacity = 1024U * 1024U;
+    constexpr uint8_t replicaCount = 1U;
+    const MmcLocation location{rank, MEDIA_HBM};
+    const uint64_t operateId = GenerateOperateId(rank);
+
+    MmcMetaExtConfig extConfig;
+    extConfig.prefixEvictionEnabled = true;
+    auto proxy = MmcMakeRef<MmcMetaMgrProxy>(MetaNetServerPtr{});
+    ASSERT_NE(proxy, nullptr);
+    ASSERT_EQ(proxy->Start(defaultTtlMs, highWatermark, lowWatermark, extConfig), MMC_OK);
+    auto manager = proxy->GetMetaManager();
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mountedBlobs;
+    ASSERT_EQ(manager->Mount(location, {baseGva, capacity}, mountedBlobs), MMC_OK);
+
+    const std::vector<std::string> keys{"partial_batch_first", "partial_batch_second"};
+    const std::vector<std::string> parents{"", ""};
+    const AllocOptions options(capacity, replicaCount, MEDIA_HBM, {rank}, ALLOC_FORCE_BY_RANK);
+    BatchAllocWithParentsRequest allocRequest(keys, parents, {options, options}, 0, operateId, rank);
+    BatchAllocResponse allocResponse;
+    ASSERT_EQ(proxy->BatchAllocWithParents(allocRequest, allocResponse), MMC_OK);
+    ASSERT_EQ(allocResponse.results_.size(), keys.size());
+    ASSERT_EQ(allocResponse.results_[0], MMC_OK);
+    ASSERT_NE(allocResponse.results_[1], MMC_OK);
+    ASSERT_EQ(GlobalAllocator(manager)->GetFreeSpace(MEDIA_HBM), 0U);
+    EXPECT_GT(manager->GetCapacityEvictionStats().activeWriteLeaseCount, 0U);
+
+    BatchUpdateRequest updateRequest;
+    updateRequest.keys_.push_back(keys[0]);
+    updateRequest.ranks_.push_back(rank);
+    updateRequest.mediaTypes_.push_back(MEDIA_HBM);
+    updateRequest.actionResults_.push_back(MMC_WRITE_FAIL);
+    updateRequest.operateIds_.push_back(operateId);
+    BatchUpdateResponse updateResponse;
+    ASSERT_EQ(proxy->BatchUpdateState(updateRequest, updateResponse), MMC_OK);
+    ASSERT_EQ(updateResponse.results_.size(), 1U);
+    EXPECT_EQ(updateResponse.results_[0], MMC_OK);
+    EXPECT_EQ(GlobalAllocator(manager)->GetFreeSpace(MEDIA_HBM), capacity);
+    EXPECT_EQ(manager->GetPrefixTreeIndexStats().nodeCount, 0U);
+
+    proxy->Stop();
+}
+
 TEST_F(TestMmcMetaManager, BatchQuerySsdEvictionWakesPendingAndPreservesOtherKeys)
 {
     constexpr uint64_t defaultTtlMs = 2000U;

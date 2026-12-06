@@ -53,6 +53,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <random>
@@ -63,12 +64,14 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "mmc_blob_allocator.h"
 #include "mmc_blob_state.h"
 #include "mmc_def.h"
 #include "mmc_logger.h"
+#include "mmc_meta_metric_manager.h"
 #include "mmc_meta_net_client.h"
 #include "mmc_meta_service.h"
 #include "mmc_msg_client_meta.h"
@@ -76,6 +79,7 @@
 #include "mmc_ptracer.h"
 #include "mmc_ref.h"
 #include "mmc_types.h"
+#include "prefix_workload.h"
 
 using namespace std;
 using namespace ock::mmc;
@@ -126,12 +130,24 @@ constexpr const char *kDefaultPerfDataFile = "perf.data";
 constexpr int kDefaultMetricsIntervalMs = 1000;
 constexpr int kMetricsConnectTimeoutMs = 500;
 constexpr int kMetricsReceiveBufferSize = 16 * 1024;
+constexpr uint32_t kDefaultPrefixRootCount = 4;
+constexpr uint32_t kDefaultPrefixDepth = 8;
+constexpr uint32_t kDefaultPrefixFanout = 8;
+constexpr uint32_t kDefaultSharedPrefixPercent = 80;
+constexpr uint32_t kDefaultSharedPrefixPages = 3;
+constexpr uint32_t kDefaultPrefixRequestPages = 6;
+constexpr uint32_t kDefaultPrefixComponentCount = 2;
+constexpr uint64_t kDefaultPrefixSeed = 42;
+constexpr size_t kMaxPrefixDepthMetrics = 64U;
 
 constexpr uint64_t kBytesPerMB = 1024 * 1024;
 
 int gTermFd = STDERR_FILENO;
 
-enum OpType : int { kOpPut = 0, kOpGet, kOpTypeCount };
+enum OpType : int { kOpPut = 0, kOpGet, kOpPrefixRequest, kOpTypeCount };
+
+enum class WorkloadMode : uint8_t { RANDOM, PREFIX_TREE };
+enum class PrefixAllocationMode : uint8_t { LEGACY, PARENT_AWARE };
 
 inline const char *OpTypeName(OpType t)
 {
@@ -140,9 +156,21 @@ inline const char *OpTypeName(OpType t)
             return "Put";
         case kOpGet:
             return "Get";
+        case kOpPrefixRequest:
+            return "Prefix";
         default:
             return "Unknown";
     }
+}
+
+const char *WorkloadModeName(WorkloadMode mode)
+{
+    return mode == WorkloadMode::PREFIX_TREE ? "prefix_tree" : "random";
+}
+
+const char *PrefixAllocationModeName(PrefixAllocationMode mode)
+{
+    return mode == PrefixAllocationMode::LEGACY ? "legacy" : "parent-aware";
 }
 
 struct BenchConfig {
@@ -160,7 +188,34 @@ struct BenchConfig {
     bool perfEnable = false;
     int perfFreq = kDefaultPerfFreq;
     int metricsIntervalMs = kDefaultMetricsIntervalMs;
+    WorkloadMode workloadMode = WorkloadMode::RANDOM;
+    uint32_t prefixRootCount = kDefaultPrefixRootCount;
+    uint32_t prefixDepth = kDefaultPrefixDepth;
+    uint32_t prefixFanout = kDefaultPrefixFanout;
+    uint32_t sharedPrefixPercent = kDefaultSharedPrefixPercent;
+    uint32_t sharedPrefixPages = kDefaultSharedPrefixPages;
+    uint32_t prefixRequestPages = kDefaultPrefixRequestPages;
+    uint32_t prefixComponentCount = kDefaultPrefixComponentCount;
+    uint64_t prefixSeed = kDefaultPrefixSeed;
+    bool prefixEvictionEnabled = false;
+    PrefixAllocationMode prefixAllocationMode = PrefixAllocationMode::PARENT_AWARE;
+    bool requireEviction = false;
+    bool validatePrefixWorkload = false;
 };
+
+bench::PrefixWorkloadConfig ToPrefixWorkloadConfig(const BenchConfig &cfg)
+{
+    bench::PrefixWorkloadConfig config;
+    config.rootCount = cfg.prefixRootCount;
+    config.maxDepth = cfg.prefixDepth;
+    config.fanout = cfg.prefixFanout;
+    config.sharedPrefixPercent = cfg.sharedPrefixPercent;
+    config.sharedPrefixPages = cfg.sharedPrefixPages;
+    config.requestPages = cfg.prefixRequestPages;
+    config.componentCount = cfg.prefixComponentCount;
+    config.seed = cfg.prefixSeed;
+    return config;
+}
 
 void TermLog(const char *fmt, ...)
 {
@@ -283,6 +338,22 @@ struct ThreadStats {
     uint64_t failureCount[kOpTypeCount] = {0};
     LatencySamples latency[kOpTypeCount];
     LatencyHistogram histogram[kOpTypeCount];
+    struct PrefixStats {
+        uint64_t requestCount{0};
+        uint64_t fullHitCount{0};
+        uint64_t pageHitCount{0};
+        uint64_t pageMissCount{0};
+        uint64_t pageWriteCount{0};
+        uint64_t componentWriteCount{0};
+        uint64_t partialPageCount{0};
+        uint64_t lookupFailureCount{0};
+        uint64_t writeFailureCount{0};
+        int32_t lastWriteFailureResult{MMC_OK};
+        std::array<uint64_t, kMaxPrefixDepthMetrics> fullHitsByDepth{};
+        std::array<uint64_t, kMaxPrefixDepthMetrics> missesByDepth{};
+        std::array<uint64_t, kMaxPrefixDepthMetrics> partialPagesByDepth{};
+        std::array<uint64_t, kMaxPrefixDepthMetrics + 1U> contiguousPrefixLengthCount{};
+    } prefix;
 };
 
 struct PerOpResult {
@@ -302,8 +373,30 @@ struct ProcessResult {
     int pid;
     int valid;
     PerOpResult ops[kOpTypeCount];
+    ThreadStats::PrefixStats prefix;
     double durationSec;
     int padding[8];
+};
+
+struct MetaServiceMetricsResult {
+    int valid;
+    uint64_t evictCount;
+    uint64_t leaseWaitTimeoutCount;
+    uint64_t prefixTreeNodeCount;
+    uint64_t prefixTreeOrphanCount;
+    uint64_t prefixTreeStaleHeapPopCount;
+    uint64_t prefixTreeStaleHeapInvalidationCount;
+    uint64_t prefixTreeHeapAccessRefreshCount;
+    uint64_t prefixTreeHeapPushCount;
+    uint64_t prefixTreeHeapPopCount;
+    uint64_t prefixTreeTouchUpdateCount;
+    uint64_t prefixTreeCandidateValidationCount;
+    uint64_t prefixTreeLeafCandidateCount;
+    uint64_t prefixEvictionAttemptCount;
+    uint64_t prefixEvictionSuccessCount;
+    uint64_t prefixEvictionLruFallbackCount;
+    PrefixTreeIndexStats prefixTreeDiagnostics;
+    CapacityEvictionStats capacityEviction;
 };
 
 inline double NowUs();
@@ -375,7 +468,14 @@ public:
                   << ", batch_alloc=" << Delta("memcache_batch_alloc_requests_total")
                   << ", batch_get=" << Delta("memcache_batch_get_requests_total") << "\n"
                   << "Stored keys: first=" << ValueOrZero(first, "memcache_stored_keys")
-                  << ", last=" << ValueOrZero(last, "memcache_stored_keys") << "\n";
+                  << ", last=" << ValueOrZero(last, "memcache_stored_keys") << "\n"
+                  << "Prefix tree: nodes=" << ValueOrZero(last, "memcache_prefix_tree_nodes")
+                  << ", orphans=" << ValueOrZero(last, "memcache_prefix_tree_orphans")
+                  << ", parent_conflicts=" << ValueOrZero(last, "memcache_prefix_tree_parent_conflicts")
+                  << ", stale_heap_pops=" << ValueOrZero(last, "memcache_prefix_tree_stale_heap_pops") << "\n"
+                  << "Prefix eviction: attempts=" << Delta("memcache_prefix_eviction_attempts_total")
+                  << ", successes=" << Delta("memcache_prefix_eviction_success_total")
+                  << ", lru_fallbacks=" << Delta("memcache_prefix_eviction_lru_fallback_total") << "\n";
     }
 
 private:
@@ -558,6 +658,57 @@ void PrintAggReport(const std::vector<ProcessResult> &results, const BenchConfig
     std::cout << "Max duration (wall): " << std::fixed << std::setprecision(2) << maxDuration << " sec\n";
     std::cout << "Throughput:         " << std::fixed << std::setprecision(2) << throughput << " ops/sec\n\n";
 
+    if (cfg.workloadMode == WorkloadMode::PREFIX_TREE) {
+        ThreadStats::PrefixStats prefix{};
+        for (const auto &result : results) {
+            prefix.requestCount += result.prefix.requestCount;
+            prefix.fullHitCount += result.prefix.fullHitCount;
+            prefix.pageHitCount += result.prefix.pageHitCount;
+            prefix.pageMissCount += result.prefix.pageMissCount;
+            prefix.pageWriteCount += result.prefix.pageWriteCount;
+            prefix.componentWriteCount += result.prefix.componentWriteCount;
+            prefix.partialPageCount += result.prefix.partialPageCount;
+            prefix.lookupFailureCount += result.prefix.lookupFailureCount;
+            prefix.writeFailureCount += result.prefix.writeFailureCount;
+            if (result.prefix.lastWriteFailureResult != MMC_OK) {
+                prefix.lastWriteFailureResult = result.prefix.lastWriteFailureResult;
+            }
+            for (size_t depth = 0; depth < kMaxPrefixDepthMetrics; ++depth) {
+                prefix.fullHitsByDepth[depth] += result.prefix.fullHitsByDepth[depth];
+                prefix.missesByDepth[depth] += result.prefix.missesByDepth[depth];
+                prefix.partialPagesByDepth[depth] += result.prefix.partialPagesByDepth[depth];
+            }
+            for (size_t depth = 0; depth <= kMaxPrefixDepthMetrics; ++depth) {
+                prefix.contiguousPrefixLengthCount[depth] += result.prefix.contiguousPrefixLengthCount[depth];
+            }
+        }
+        const uint64_t totalPages = prefix.pageHitCount + prefix.pageMissCount;
+        const double pageHitRate = totalPages == 0 ? 0.0
+                                                   : static_cast<double>(prefix.pageHitCount) /
+                                                         static_cast<double>(totalPages);
+        std::cout << "Prefix workload: requests=" << prefix.requestCount << ", full_hits=" << prefix.fullHitCount
+                  << ", page_hits=" << prefix.pageHitCount << ", page_misses=" << prefix.pageMissCount
+                  << ", page_hit_rate=" << std::fixed << std::setprecision(2) << pageHitRate * kPercentileDivisor
+                  << "%\n"
+                  << "                 pages_written=" << prefix.pageWriteCount
+                  << ", components_written=" << prefix.componentWriteCount
+                   << ", partial_pages=" << prefix.partialPageCount
+                   << ", lookup_failures=" << prefix.lookupFailureCount
+                   << ", write_failures=" << prefix.writeFailureCount
+                   << ", last_write_error=" << prefix.lastWriteFailureResult << "\n\n";
+        const size_t reportedDepthCount = std::min<size_t>(cfg.prefixRequestPages, kMaxPrefixDepthMetrics);
+        std::cout << "Prefix depth telemetry (full_hits/misses/partial):\n";
+        for (size_t depth = 0; depth < reportedDepthCount; ++depth) {
+            std::cout << "  depth " << depth << ": " << prefix.fullHitsByDepth[depth] << "/"
+                      << prefix.missesByDepth[depth] << "/" << prefix.partialPagesByDepth[depth] << "\n";
+        }
+        std::cout << "Contiguous prefix lengths:";
+        for (size_t depth = 0; depth <= reportedDepthCount; ++depth) {
+            std::cout << " " << depth << "=" << prefix.contiguousPrefixLengthCount[depth];
+        }
+        std::cout << "\n\n";
+    }
+
     std::cout << "Per-process summary:\n";
     std::cout << "  " << std::left << std::setw(6) << "Rank" << " | " << std::right << std::setw(8) << "PID" << " | "
               << std::right << std::setw(8) << "Ops" << " | " << std::right << std::setw(8) << "Succ" << " | "
@@ -574,6 +725,116 @@ void PrintAggReport(const std::vector<ProcessResult> &results, const BenchConfig
                   << std::right << std::setw(10) << r.durationSec << "\n";
     }
     std::cout << "\n";
+}
+
+void PrintDirectMetaServiceMetrics(const MetaServiceMetricsResult &metrics)
+{
+    if (metrics.valid == 0) {
+        return;
+    }
+    const auto averageNs = [](uint64_t totalNs, uint64_t sampleCount) {
+        return sampleCount == 0U ? 0.0 : static_cast<double>(totalNs) / static_cast<double>(sampleCount);
+    };
+    const auto &prefixDiagnostics = metrics.prefixTreeDiagnostics;
+    std::cout << "\n========== MetaService Metrics (direct final snapshot) ==========\n"
+              << "Eviction: operations=" << metrics.evictCount
+              << ", lease_wait_timeouts=" << metrics.leaseWaitTimeoutCount << "\n"
+              << "Prefix tree: nodes=" << metrics.prefixTreeNodeCount << ", orphans="
+              << metrics.prefixTreeOrphanCount << ", stale_heap_pops=" << metrics.prefixTreeStaleHeapPopCount
+              << " (invalid=" << metrics.prefixTreeStaleHeapInvalidationCount
+              << "), access_refreshes=" << metrics.prefixTreeHeapAccessRefreshCount
+              << ", heap_pushes=" << metrics.prefixTreeHeapPushCount
+              << ", heap_pops=" << metrics.prefixTreeHeapPopCount
+              << ", touches=" << metrics.prefixTreeTouchUpdateCount
+              << ", candidate_validations=" << metrics.prefixTreeCandidateValidationCount
+              << ", leaf_candidates=" << metrics.prefixTreeLeafCandidateCount << "\n"
+              << "Prefix tree occupancy: ready_leaves=" << prefixDiagnostics.readyLeafCount
+              << ", queued_leaves=" << prefixDiagnostics.queuedLeafCount
+              << ", heap_size=" << prefixDiagnostics.heapSize
+              << ", max_heap_size=" << prefixDiagnostics.maxHeapSize << "\n"
+              << "Prefix tree sampled timing(ns): interval=" << prefixDiagnostics.timingSampleInterval
+              << ", touch_samples=" << prefixDiagnostics.touchTimingSampleCount
+              << ", touch_avg="
+              << averageNs(prefixDiagnostics.touchTimingDurationNs, prefixDiagnostics.touchTimingSampleCount)
+              << ", pop_samples=" << prefixDiagnostics.popTimingSampleCount
+              << ", pop_avg="
+              << averageNs(prefixDiagnostics.popTimingDurationNs, prefixDiagnostics.popTimingSampleCount)
+              << ", requeue_samples=" << prefixDiagnostics.requeueTimingSampleCount
+              << ", requeue_avg="
+              << averageNs(prefixDiagnostics.requeueTimingDurationNs, prefixDiagnostics.requeueTimingSampleCount)
+              << ", validation_samples=" << prefixDiagnostics.validationTimingSampleCount
+              << ", validation_avg="
+              << averageNs(prefixDiagnostics.validationTimingDurationNs,
+                           prefixDiagnostics.validationTimingSampleCount)
+              << ", push_samples=" << prefixDiagnostics.pushTimingSampleCount
+              << ", push_avg="
+              << averageNs(prefixDiagnostics.pushTimingDurationNs, prefixDiagnostics.pushTimingSampleCount) << "\n"
+              << "Prefix tree sampled locks(ns): shard_samples=" << prefixDiagnostics.shardLockTimingSampleCount
+              << ", shard_wait_avg="
+              << averageNs(prefixDiagnostics.shardLockWaitDurationNs, prefixDiagnostics.shardLockTimingSampleCount)
+              << ", shard_hold_avg="
+              << averageNs(prefixDiagnostics.shardLockHoldDurationNs, prefixDiagnostics.shardLockTimingSampleCount)
+              << ", heap_samples=" << prefixDiagnostics.heapLockTimingSampleCount
+              << ", heap_wait_avg="
+              << averageNs(prefixDiagnostics.heapLockWaitDurationNs, prefixDiagnostics.heapLockTimingSampleCount)
+              << ", heap_hold_avg="
+              << averageNs(prefixDiagnostics.heapLockHoldDurationNs, prefixDiagnostics.heapLockTimingSampleCount)
+              << "\n"
+              << "Prefix eviction: attempts=" << metrics.prefixEvictionAttemptCount
+              << ", successes=" << metrics.prefixEvictionSuccessCount
+              << ", lru_fallbacks=" << metrics.prefixEvictionLruFallbackCount << "\n"
+              << "Capacity eviction: attempts=" << metrics.capacityEviction.attemptCount
+              << ", precondition_rejected=" << metrics.capacityEviction.preconditionRejectedCount
+              << ", lock_acquired=" << metrics.capacityEviction.lockAcquiredCount
+              << ", lock_timeouts=" << metrics.capacityEviction.lockTimeoutCount
+              << ", no_candidates=" << metrics.capacityEviction.noCandidateCount
+              << ", prefix_alloc_success=" << metrics.capacityEviction.prefixAllocationSuccessCount
+              << ", lru_fallback_attempts=" << metrics.capacityEviction.lruFallbackAttemptCount
+              << ", lru_alloc_success=" << metrics.capacityEviction.lruAllocationSuccessCount
+              << ", exhausted_failures=" << metrics.capacityEviction.exhaustedFailureCount
+              << ", alloc_retries=" << metrics.capacityEviction.allocationRetryCount
+              << ", alloc_retry_successes=" << metrics.capacityEviction.allocationRetrySuccessCount
+              << ", prefix_popped=" << metrics.capacityEviction.prefixCandidatePopCount
+              << ", prefix_heap_inspections=" << metrics.capacityEviction.prefixHeapInspectionCount
+              << ", prefix_invalid=" << metrics.capacityEviction.prefixCandidateInvalidCount
+              << ", prefix_requeued=" << metrics.capacityEviction.prefixCandidateRequeueCount
+              << ", prefix_release_attempts=" << metrics.capacityEviction.prefixReleaseAttemptCount
+              << ", prefix_release_successes=" << metrics.capacityEviction.prefixReleaseSuccessCount
+              << ", lru_release_attempts=" << metrics.capacityEviction.lruReleaseAttemptCount
+              << ", lru_release_successes=" << metrics.capacityEviction.lruReleaseSuccessCount << "\n"
+              << "Force release: missing=" << metrics.capacityEviction.missingKeyCount
+              << ", rank_media_mismatch=" << metrics.capacityEviction.rankMediaMismatchCount
+              << ", active_write_lease=" << metrics.capacityEviction.activeWriteLeaseCount
+              << ", active_read_lease=" << metrics.capacityEviction.activeReadLeaseCount
+              << ", blob_release_failure=" << metrics.capacityEviction.blobReleaseFailureCount
+              << ", success=" << metrics.capacityEviction.successfulReleaseCount
+              << ", other_error=" << metrics.capacityEviction.otherErrorCount << "\n"
+              << "Capacity eviction time(us): total=" << metrics.capacityEviction.totalDurationUs
+              << ", prefix=" << metrics.capacityEviction.prefixDurationUs
+              << ", lru=" << metrics.capacityEviction.lruDurationUs
+              << ", heap_pop=" << metrics.capacityEviction.heapPopDurationUs
+              << ", validation=" << metrics.capacityEviction.candidateValidationDurationUs
+              << ", requeue=" << metrics.capacityEviction.candidateRequeueDurationUs
+              << ", force_release=" << metrics.capacityEviction.forceReleaseDurationUs
+              << ", evict_lock_wait=" << metrics.capacityEviction.evictLockWaitDurationUs
+              << ", evict_lock_hold=" << metrics.capacityEviction.evictLockHoldDurationUs << "\n"
+              << "Object lock time(ns): force_release_wait="
+              << metrics.capacityEviction.forceReleaseObjectLockWaitDurationNs
+              << ", force_release_scope=" << metrics.capacityEviction.forceReleaseObjectLockScopeDurationNs
+              << ", callback_wait=" << metrics.capacityEviction.evictionCallbackObjectLockWaitDurationNs
+              << ", callback_hold=" << metrics.capacityEviction.evictionCallbackObjectLockHoldDurationNs << "\n"
+              << "Eviction coordination: watermark_started="
+              << metrics.capacityEviction.watermarkEvictionStartedCount
+              << ", watermark_skipped=" << metrics.capacityEviction.watermarkEvictionSkippedCount
+              << ", watermark_time_us=" << metrics.capacityEviction.watermarkEvictionDurationUs
+              << ", fragmentation_started=" << metrics.capacityEviction.fragmentationEvictionStartedCount
+              << ", fragmentation_skipped=" << metrics.capacityEviction.fragmentationEvictionSkippedCount
+              << ", fragmentation_time_us=" << metrics.capacityEviction.fragmentationEvictionDurationUs
+              << ", defrag_started=" << metrics.capacityEviction.defragEvictionStartedCount
+              << ", defrag_skipped=" << metrics.capacityEviction.defragEvictionSkippedCount
+              << ", defrag_time_us=" << metrics.capacityEviction.defragEvictionDurationUs << "\n"
+              << "Eviction callback: count=" << metrics.capacityEviction.evictionCallbackCount
+              << ", time_us=" << metrics.capacityEviction.evictionCallbackDurationUs << "\n";
 }
 
 Result RegisterMockBm(MetaNetClient &client, uint32_t rank, uint64_t gva, uint64_t capacity)
@@ -632,7 +893,7 @@ Result DoBatchPut(MetaNetClient &client, const std::vector<std::string> &keys, u
     for (size_t i = 0; i < keys.size(); ++i) {
         options.push_back(AllocOptions(blobSize, 1, MEDIA_HBM, {rank}, 0));
     }
-    BatchAllocRequest allocReq(keys, options, 0, operateId);
+    BatchAllocRequest allocReq(keys, options, 0, operateId, rank);
     BatchAllocResponse allocResp;
     if (client.SyncCall(allocReq, allocResp, kRpcTimeoutMs) != MMC_OK)
         return MMC_ERROR;
@@ -656,21 +917,363 @@ Result DoBatchPut(MetaNetClient &client, const std::vector<std::string> &keys, u
     return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
 }
 
+Result FinishRead(MetaNetClient &client, const std::string &key, const std::vector<MmcMemBlobDesc> &blobs,
+                  uint64_t operateId)
+{
+    if (blobs.empty()) {
+        return MMC_OK;
+    }
+    BatchUpdateRequest updateReq{};
+    for (const auto &blob : blobs) {
+        updateReq.keys_.push_back(key);
+        updateReq.ranks_.push_back(blob.rank_);
+        updateReq.mediaTypes_.push_back(blob.mediaType_);
+        updateReq.actionResults_.push_back(MMC_READ_FINISH);
+        updateReq.operateIds_.push_back(operateId);
+    }
+    BatchUpdateResponse updateResp;
+    return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+}
+
+Result FinishBatchRead(MetaNetClient &client, const std::vector<std::string> &keys, const BatchAllocResponse &response,
+                       uint64_t operateId)
+{
+    if (response.blobs_.size() != keys.size()) {
+        return MMC_ERROR;
+    }
+    BatchUpdateRequest updateReq{};
+    for (size_t index = 0; index < keys.size(); ++index) {
+        for (const auto &blob : response.blobs_[index]) {
+            updateReq.keys_.push_back(keys[index]);
+            updateReq.ranks_.push_back(blob.rank_);
+            updateReq.mediaTypes_.push_back(blob.mediaType_);
+            updateReq.actionResults_.push_back(MMC_READ_FINISH);
+            updateReq.operateIds_.push_back(operateId);
+        }
+    }
+    if (updateReq.keys_.empty()) {
+        return MMC_OK;
+    }
+    BatchUpdateResponse updateResp;
+    return client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+}
+
 Result DoGet(MetaNetClient &client, const std::string &key, uint32_t rank)
 {
-    GetRequest req(key, rank, GenerateOperateId(rank), true);
+    const uint64_t operateId = GenerateOperateId(rank);
+    GetRequest req(key, rank, operateId, true);
     AllocResponse resp;
-    return client.SyncCall(req, resp, kRpcTimeoutMs);
+    const Result getRet = client.SyncCall(req, resp, kRpcTimeoutMs);
+    if (getRet != MMC_OK) {
+        return getRet;
+    }
+    return FinishRead(client, key, resp.blobs_, operateId);
 }
 
 Result DoBatchGet(MetaNetClient &client, const std::vector<std::string> &keys, uint32_t rank)
 {
-    BatchGetRequest req(keys, rank, GenerateOperateId(rank));
+    const uint64_t operateId = GenerateOperateId(rank);
+    BatchGetRequest req(keys, rank, operateId);
     BatchAllocResponse resp;
-    return client.SyncCall(req, resp, kRpcTimeoutMs);
+    const Result getRet = client.SyncCall(req, resp, kRpcTimeoutMs);
+    if (getRet != MMC_OK) {
+        return getRet;
+    }
+    return FinishBatchRead(client, keys, resp, operateId);
 }
 
-void Worker(MetaNetClient &client, const BenchConfig &cfg, ThreadStats &stats, int tid, uint32_t rank)
+Result DoBatchGetResults(MetaNetClient &client, const std::vector<std::string> &keys, uint32_t rank,
+                         std::vector<Result> &results)
+{
+    const uint64_t operateId = GenerateOperateId(rank);
+    BatchGetRequest req(keys, rank, operateId);
+    BatchAllocResponse resp;
+    const Result ret = client.SyncCall(req, resp, kRpcTimeoutMs);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    if (resp.results_.size() != keys.size()) {
+        return MMC_ERROR;
+    }
+    const Result finishRet = FinishBatchRead(client, keys, resp, operateId);
+    if (finishRet != MMC_OK) {
+        return finishRet;
+    }
+    results = std::move(resp.results_);
+    return MMC_OK;
+}
+
+Result DoBatchPutWithParents(MetaNetClient &client, const std::vector<std::string> &keys,
+                             const std::vector<std::string> &parents, uint32_t rank, uint64_t blobSize,
+                             size_t *writtenComponentCount = nullptr)
+{
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = 0;
+    }
+    if (keys.empty() || parents.empty() || keys.size() % parents.size() != 0) {
+        return MMC_INVALID_PARAM;
+    }
+
+    const uint64_t operateId = GenerateOperateId(rank);
+    std::vector<AllocOptions> options;
+    options.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        options.emplace_back(blobSize, 1, MEDIA_HBM, std::vector<uint32_t>{rank}, 0);
+    }
+    BatchAllocWithParentsRequest allocReq(keys, parents, options, 0, operateId, rank);
+    BatchAllocResponse allocResp;
+    const Result allocRet = client.SyncCall(allocReq, allocResp, kRpcTimeoutMs);
+    if (allocRet != MMC_OK || allocResp.results_.size() != keys.size() || allocResp.blobs_.size() != keys.size()) {
+        return allocRet == MMC_OK ? MMC_ERROR : allocRet;
+    }
+
+    Result allocationFailure = MMC_OK;
+    size_t successfulAllocations = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (allocResp.results_[i] == MMC_OK) {
+            if (allocResp.blobs_[i].empty()) {
+                allocationFailure = MMC_ERROR;
+                break;
+            }
+            continue;
+        }
+        if (allocResp.results_[i] != MMC_DUPLICATED_OBJECT) {
+            allocationFailure = allocResp.results_[i];
+            break;
+        }
+    }
+
+    // Every successful allocation must complete its write lease, including a request that ultimately fails because a
+    // later component could not be allocated. This prevents a failed partial request from leaving allocated entries
+    // unreadable until lease expiry.
+    const BlobActionResult updateAction = allocationFailure == MMC_OK ? MMC_WRITE_OK : MMC_WRITE_FAIL;
+    BatchUpdateRequest updateReq{};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (allocResp.results_[i] != MMC_OK) {
+            continue;
+        }
+        for (const auto &blob : allocResp.blobs_[i]) {
+            updateReq.keys_.push_back(keys[i]);
+            updateReq.ranks_.push_back(blob.rank_);
+            updateReq.mediaTypes_.push_back(blob.mediaType_);
+            updateReq.actionResults_.push_back(updateAction);
+            updateReq.operateIds_.push_back(operateId);
+        }
+        ++successfulAllocations;
+    }
+    if (updateReq.keys_.empty()) {
+        return allocationFailure;
+    }
+    BatchUpdateResponse updateResp;
+    const Result updateRet = client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+    if (updateRet != MMC_OK) {
+        return updateRet;
+    }
+    if (updateResp.results_.size() != updateReq.keys_.size()) {
+        return MMC_ERROR;
+    }
+    for (const Result result : updateResp.results_) {
+        if (result != MMC_OK) {
+            return result;
+        }
+    }
+    if (allocationFailure != MMC_OK) {
+        return allocationFailure;
+    }
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = successfulAllocations;
+    }
+    return MMC_OK;
+}
+
+Result DoBatchPutLegacy(MetaNetClient &client, const std::vector<std::string> &keys, uint32_t rank, uint64_t blobSize,
+                        size_t *writtenComponentCount = nullptr)
+{
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = 0;
+    }
+    if (keys.empty()) {
+        return MMC_INVALID_PARAM;
+    }
+    const uint64_t operateId = GenerateOperateId(rank);
+    std::vector<AllocOptions> options;
+    options.reserve(keys.size());
+    for (size_t index = 0; index < keys.size(); ++index) {
+        options.emplace_back(blobSize, 1, MEDIA_HBM, std::vector<uint32_t>{rank}, 0);
+    }
+    BatchAllocRequest allocReq(keys, options, 0, operateId, rank);
+    BatchAllocResponse allocResp;
+    const Result allocRet = client.SyncCall(allocReq, allocResp, kRpcTimeoutMs);
+    if (allocRet != MMC_OK || allocResp.results_.size() != keys.size() || allocResp.blobs_.size() != keys.size()) {
+        return allocRet == MMC_OK ? MMC_ERROR : allocRet;
+    }
+
+    Result allocationFailure = MMC_OK;
+    for (size_t index = 0; index < keys.size(); ++index) {
+        if (allocResp.results_[index] == MMC_OK) {
+            if (allocResp.blobs_[index].empty()) {
+                allocationFailure = MMC_ERROR;
+                break;
+            }
+        } else if (allocResp.results_[index] != MMC_DUPLICATED_OBJECT) {
+            allocationFailure = allocResp.results_[index];
+            break;
+        }
+    }
+
+    const BlobActionResult updateAction = allocationFailure == MMC_OK ? MMC_WRITE_OK : MMC_WRITE_FAIL;
+    BatchUpdateRequest updateReq{};
+    size_t successfulAllocations = 0;
+    for (size_t index = 0; index < keys.size(); ++index) {
+        if (allocResp.results_[index] != MMC_OK) {
+            continue;
+        }
+        for (const auto &blob : allocResp.blobs_[index]) {
+            updateReq.keys_.push_back(keys[index]);
+            updateReq.ranks_.push_back(blob.rank_);
+            updateReq.mediaTypes_.push_back(blob.mediaType_);
+            updateReq.actionResults_.push_back(updateAction);
+            updateReq.operateIds_.push_back(operateId);
+        }
+        ++successfulAllocations;
+    }
+    if (updateReq.keys_.empty()) {
+        return allocationFailure;
+    }
+    BatchUpdateResponse updateResp;
+    const Result updateRet = client.SyncCall(updateReq, updateResp, kRpcTimeoutMs);
+    if (updateRet != MMC_OK || updateResp.results_.size() != updateReq.keys_.size()) {
+        return updateRet == MMC_OK ? MMC_ERROR : updateRet;
+    }
+    for (const Result result : updateResp.results_) {
+        if (result != MMC_OK) {
+            return result;
+        }
+    }
+    if (allocationFailure != MMC_OK) {
+        return allocationFailure;
+    }
+    if (writtenComponentCount != nullptr) {
+        *writtenComponentCount = successfulAllocations;
+    }
+    return MMC_OK;
+}
+
+struct PrefixRequestOutcome {
+    Result ret{MMC_ERROR};
+    uint64_t pageHits{0};
+    uint64_t pageMisses{0};
+    uint64_t pageWrites{0};
+    uint64_t componentWrites{0};
+    uint64_t partialPages{0};
+    size_t contiguousPrefixLength{0};
+    std::array<uint64_t, kMaxPrefixDepthMetrics> fullHitsByDepth{};
+    std::array<uint64_t, kMaxPrefixDepthMetrics> missesByDepth{};
+    std::array<uint64_t, kMaxPrefixDepthMetrics> partialPagesByDepth{};
+};
+
+PrefixRequestOutcome DoPrefixRequest(MetaNetClient &client, const bench::PrefixWorkload &workload,
+                                      const bench::PrefixRequest &request, uint32_t rank, uint64_t blobSize,
+                                      PrefixAllocationMode allocationMode)
+{
+    PrefixRequestOutcome outcome;
+    if (request.pages.empty()) {
+        outcome.ret = MMC_INVALID_PARAM;
+        return outcome;
+    }
+    const std::vector<std::string> keys = workload.MakePageMajorPhysicalKeys(request);
+    if (keys.empty() || keys.size() % request.pages.size() != 0) {
+        outcome.ret = MMC_INVALID_PARAM;
+        return outcome;
+    }
+    std::vector<Result> getResults;
+    outcome.ret = DoBatchGetResults(client, keys, rank, getResults);
+    if (outcome.ret != MMC_OK) {
+        return outcome;
+    }
+
+    const size_t componentCount = keys.empty() ? 0 : keys.size() / request.pages.size();
+    size_t cachedPageCount = 0;
+    bool contiguousPrefix = true;
+    for (size_t pageIndex = 0; pageIndex < request.pages.size(); ++pageIndex) {
+        size_t readableComponents = 0;
+        for (size_t componentIndex = 0; componentIndex < componentCount; ++componentIndex) {
+            if (getResults[pageIndex * componentCount + componentIndex] == MMC_OK) {
+                ++readableComponents;
+            }
+        }
+        if (readableComponents == componentCount) {
+            if (pageIndex < kMaxPrefixDepthMetrics) {
+                ++outcome.fullHitsByDepth[pageIndex];
+            }
+            if (contiguousPrefix) {
+                ++cachedPageCount;
+                ++outcome.pageHits;
+            }
+            continue;
+        }
+        if (pageIndex < kMaxPrefixDepthMetrics) {
+            ++outcome.missesByDepth[pageIndex];
+            if (readableComponents != 0) {
+                ++outcome.partialPagesByDepth[pageIndex];
+            }
+        }
+        if (contiguousPrefix) {
+            if (readableComponents != 0) {
+                ++outcome.partialPages;
+            }
+            contiguousPrefix = false;
+        }
+    }
+    outcome.contiguousPrefixLength = cachedPageCount;
+    outcome.pageMisses = request.pages.size() - cachedPageCount;
+    if (cachedPageCount == request.pages.size()) {
+        outcome.ret = MMC_OK;
+        return outcome;
+    }
+
+    const bench::PhysicalWritePlan writePlan = workload.MakeWritePlan(request, cachedPageCount);
+    size_t writtenComponentCount = 0;
+    outcome.ret = allocationMode == PrefixAllocationMode::LEGACY
+                      ? DoBatchPutLegacy(client, writePlan.keys, rank, blobSize, &writtenComponentCount)
+                      : DoBatchPutWithParents(client, writePlan.keys, writePlan.parents, rank, blobSize,
+                                              &writtenComponentCount);
+    if (outcome.ret == MMC_OK) {
+        outcome.pageWrites = request.pages.size() - cachedPageCount;
+        outcome.componentWrites = writtenComponentCount;
+    }
+    return outcome;
+}
+
+void AddPrefixOutcome(ThreadStats::PrefixStats &stats, const PrefixRequestOutcome &outcome)
+{
+    ++stats.requestCount;
+    stats.pageHitCount += outcome.pageHits;
+    stats.pageMissCount += outcome.pageMisses;
+    stats.pageWriteCount += outcome.pageWrites;
+    stats.componentWriteCount += outcome.componentWrites;
+    stats.partialPageCount += outcome.partialPages;
+    const size_t boundedPrefixLength = std::min(outcome.contiguousPrefixLength, kMaxPrefixDepthMetrics);
+    ++stats.contiguousPrefixLengthCount[boundedPrefixLength];
+    for (size_t depth = 0; depth < kMaxPrefixDepthMetrics; ++depth) {
+        stats.fullHitsByDepth[depth] += outcome.fullHitsByDepth[depth];
+        stats.missesByDepth[depth] += outcome.missesByDepth[depth];
+        stats.partialPagesByDepth[depth] += outcome.partialPagesByDepth[depth];
+    }
+    if (outcome.ret != MMC_OK) {
+        if (outcome.pageHits == 0 && outcome.pageMisses == 0) {
+            ++stats.lookupFailureCount;
+        } else {
+            ++stats.writeFailureCount;
+            stats.lastWriteFailureResult = outcome.ret;
+        }
+    } else if (outcome.pageMisses == 0) {
+        ++stats.fullHitCount;
+    }
+}
+
+void Worker(MetaNetClient &client, const BenchConfig &cfg, ThreadStats &stats, int tid, uint32_t rank,
+            const bench::PrefixWorkload *prefixWorkload)
 {
     std::mt19937 rng(
         static_cast<unsigned int>(std::hash<std::thread::id>()(std::this_thread::get_id()) ^ static_cast<size_t>(tid)));
@@ -681,6 +1284,27 @@ void Worker(MetaNetClient &client, const BenchConfig &cfg, ThreadStats &stats, i
     uint64_t putCounter = 0;
 
     for (int i = 0; i < cfg.opsPerThread; ++i) {
+        if (prefixWorkload != nullptr) {
+            const uint64_t requestId =
+                (static_cast<uint64_t>(rank) * static_cast<uint64_t>(cfg.threadCount) + static_cast<uint64_t>(tid)) *
+                    static_cast<uint64_t>(cfg.opsPerThread) +
+                static_cast<uint64_t>(i);
+            const bench::PrefixRequest request = prefixWorkload->MakeRequest(requestId);
+            const double startUs = NowUs();
+            const PrefixRequestOutcome outcome = DoPrefixRequest(client, *prefixWorkload, request, rank, cfg.blobSize,
+                                                                  cfg.prefixAllocationMode);
+            const double endUs = NowUs();
+            if (outcome.ret == MMC_OK) {
+                ++stats.successCount[kOpPrefixRequest];
+            } else {
+                ++stats.failureCount[kOpPrefixRequest];
+            }
+            stats.latency[kOpPrefixRequest].Record(endUs - startUs);
+            stats.histogram[kOpPrefixRequest].Record(endUs - startUs);
+            AddPrefixOutcome(stats.prefix, outcome);
+            continue;
+        }
+
         bool isPut = rd(rng) <= cfg.putPercent;
         int batchSize = bd(rng);
         OpType op = isPut ? kOpPut : kOpGet;
@@ -769,7 +1393,7 @@ void StopPerf(pid_t perfPid)
 }
 
 int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const std::string &metricsUrl,
-                   const std::string &logFile, uint64_t capacityMB)
+                   const std::string &logFile, const BenchConfig &benchConfig, MetaServiceMetricsResult *metricsResult)
 {
     RedirectLogsToFile(logFile);
 
@@ -778,7 +1402,9 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     CopyStr(bmUrl, cfg.configStoreURL, sizeof(cfg.configStoreURL));
     CopyStr(metricsUrl, cfg.httpURL, sizeof(cfg.httpURL));
     cfg.haEnable = false;
+    cfg.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
     cfg.lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT;
+    cfg.prefixEvictionEnabled = benchConfig.prefixEvictionEnabled;
     cfg.logLevel = WARN_LEVEL;
     cfg.evictThresholdHigh = kEvictThresholdHigh;
     cfg.evictThresholdLow = kEvictThresholdLow;
@@ -822,6 +1448,28 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
         if (countRet != MMC_OK) {
             TermLog("[meta_service] Failed to print final shard distribution: %d\n", countRet);
         }
+        if (metricsResult != nullptr) {
+            const MmcMetaMetricSnapshot metrics = MmcMetaMetricManager::GetInstance().GetSnapshot();
+            const PrefixTreeIndexStats prefixStats = metaMgrProxy->GetMetaManager()->GetPrefixTreeIndexStats();
+            metricsResult->evictCount = metrics.evictCount;
+            metricsResult->leaseWaitTimeoutCount = metrics.leaseWaitTimeoutCount;
+            metricsResult->prefixTreeNodeCount = prefixStats.nodeCount;
+            metricsResult->prefixTreeOrphanCount = prefixStats.orphanCount;
+            metricsResult->prefixTreeStaleHeapPopCount = prefixStats.staleHeapPopCount;
+            metricsResult->prefixTreeStaleHeapInvalidationCount = prefixStats.staleHeapInvalidationCount;
+            metricsResult->prefixTreeHeapAccessRefreshCount = prefixStats.heapAccessRefreshCount;
+            metricsResult->prefixTreeHeapPushCount = prefixStats.heapPushCount;
+            metricsResult->prefixTreeHeapPopCount = prefixStats.heapPopCount;
+            metricsResult->prefixTreeTouchUpdateCount = prefixStats.touchUpdateCount;
+            metricsResult->prefixTreeCandidateValidationCount = prefixStats.candidateValidationCount;
+            metricsResult->prefixTreeLeafCandidateCount = prefixStats.leafCandidateCount;
+            metricsResult->prefixEvictionAttemptCount = metrics.prefixEvictionAttemptCount;
+            metricsResult->prefixEvictionSuccessCount = metrics.prefixEvictionSuccessCount;
+            metricsResult->prefixEvictionLruFallbackCount = metrics.prefixEvictionLruFallbackCount;
+            metricsResult->prefixTreeDiagnostics = prefixStats;
+            metricsResult->capacityEviction = metaMgrProxy->GetMetaManager()->GetCapacityEvictionStats();
+            metricsResult->valid = 1;
+        }
     }
     svc->Stop();
     ptracer_uninit();
@@ -864,11 +1512,24 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     TermLog("[client %d] Connected, rank=%u, capacity=%llu MB\n", clientIndex, rank,
             static_cast<unsigned long long>(cfg.capacityMB));
 
-    int warmupPerClient = cfg.warmupKeyCount / cfg.processCount;
-    int warmupStart = clientIndex * warmupPerClient;
-    for (int i = 0; i < warmupPerClient; ++i) {
-        std::string key = MakeKey(warmupStart + i);
-        DoPut(*client.Get(), key, rank, cfg.blobSize);
+    if (cfg.workloadMode == WorkloadMode::RANDOM) {
+        int warmupPerClient = cfg.warmupKeyCount / cfg.processCount;
+        int warmupStart = clientIndex * warmupPerClient;
+        for (int i = 0; i < warmupPerClient; ++i) {
+            std::string key = MakeKey(warmupStart + i);
+            DoPut(*client.Get(), key, rank, cfg.blobSize);
+        }
+    }
+
+    std::unique_ptr<bench::PrefixWorkload> prefixWorkload;
+    if (cfg.workloadMode == WorkloadMode::PREFIX_TREE) {
+        prefixWorkload = std::make_unique<bench::PrefixWorkload>(ToPrefixWorkloadConfig(cfg));
+        std::string error;
+        if (!prefixWorkload->IsValid(error)) {
+            TermLog("[client %d] Invalid prefix workload: %s\n", clientIndex, error.c_str());
+            client->Stop();
+            return 1;
+        }
     }
 
     std::vector<ThreadStats> threadStats(static_cast<size_t>(cfg.threadCount));
@@ -878,7 +1539,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     double startUs = NowUs();
     for (int t = 0; t < cfg.threadCount; ++t) {
         workers.emplace_back(Worker, std::ref(*client.Get()), std::ref(cfg),
-                             std::ref(threadStats[static_cast<size_t>(t)]), t, rank);
+                             std::ref(threadStats[static_cast<size_t>(t)]), t, rank, prefixWorkload.get());
     }
     for (auto &w : workers)
         w.join();
@@ -893,9 +1554,30 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
             merged.latency[i].MergeFrom(ts.latency[i]);
             merged.histogram[i].MergeFrom(ts.histogram[i]);
         }
+        merged.prefix.requestCount += ts.prefix.requestCount;
+        merged.prefix.fullHitCount += ts.prefix.fullHitCount;
+        merged.prefix.pageHitCount += ts.prefix.pageHitCount;
+        merged.prefix.pageMissCount += ts.prefix.pageMissCount;
+        merged.prefix.pageWriteCount += ts.prefix.pageWriteCount;
+        merged.prefix.componentWriteCount += ts.prefix.componentWriteCount;
+        merged.prefix.partialPageCount += ts.prefix.partialPageCount;
+        merged.prefix.lookupFailureCount += ts.prefix.lookupFailureCount;
+        merged.prefix.writeFailureCount += ts.prefix.writeFailureCount;
+        if (ts.prefix.lastWriteFailureResult != MMC_OK) {
+            merged.prefix.lastWriteFailureResult = ts.prefix.lastWriteFailureResult;
+        }
+        for (size_t depth = 0; depth < kMaxPrefixDepthMetrics; ++depth) {
+            merged.prefix.fullHitsByDepth[depth] += ts.prefix.fullHitsByDepth[depth];
+            merged.prefix.missesByDepth[depth] += ts.prefix.missesByDepth[depth];
+            merged.prefix.partialPagesByDepth[depth] += ts.prefix.partialPagesByDepth[depth];
+        }
+        for (size_t depth = 0; depth <= kMaxPrefixDepthMetrics; ++depth) {
+            merged.prefix.contiguousPrefixLengthCount[depth] += ts.prefix.contiguousPrefixLengthCount[depth];
+        }
     }
 
     WriteResult(*resultSlot, merged, durationSec, static_cast<int>(rank), getpid());
+    resultSlot->prefix = merged.prefix;
 
     uint64_t totalSucc = 0, totalFail = 0;
     for (int i = 0; i < kOpTypeCount; ++i) {
@@ -938,11 +1620,46 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
                 << "  --perf-freq <hz>   perf record sample frequency                (default: " << kDefaultPerfFreq
                 << ")\n"
                 << "  --metrics-interval-ms <ms>  Sample /metrics every ms; 0 disables (default: "
-                << kDefaultMetricsIntervalMs << ")\n";
+                << kDefaultMetricsIntervalMs << ")\n"
+                << "  --workload <random|prefix_tree>       Workload mode (default: random)\n"
+                << "  --prefix-roots <count>                Prefix-tree root count (default: "
+                << kDefaultPrefixRootCount << ")\n"
+                << "  --prefix-depth <count>                Maximum prefix depth (default: "
+                << kDefaultPrefixDepth << ")\n"
+                << "  --prefix-fanout <count>               Maximum children per page (default: "
+                << kDefaultPrefixFanout << ")\n"
+                << "  --shared-prefix-percent <0-100>       Requests using hot shared prefix (default: "
+                << kDefaultSharedPrefixPercent << ")\n"
+                << "  --shared-prefix-pages <count>         Hot shared prefix length (default: "
+                << kDefaultSharedPrefixPages << ")\n"
+                << "  --request-pages <count>               Logical pages per request (default: "
+                << kDefaultPrefixRequestPages << ")\n"
+                << "  --components <count>                  Physical components per page (default: "
+                << kDefaultPrefixComponentCount << ")\n"
+                << "  --seed <value>                        Prefix workload seed (default: "
+                << kDefaultPrefixSeed << ")\n"
+                << "  --prefix-eviction                     Prefer prefix leaves before LRU eviction"
+                << " (default: off)\n"
+                << "  --prefix-allocation <legacy|parent-aware>  Allocation API for prefix workload"
+                << " (default: parent-aware)\n"
+                << "  --require-eviction                    Fail the benchmark if no eviction was observed\n"
+                << "  --validate-prefix-workload             Run prefix generator self-check and exit\n";
             return false;
         }
         if (a == "--perf") {
             cfg.perfEnable = true;
+            continue;
+        }
+        if (a == "--validate-prefix-workload") {
+            cfg.validatePrefixWorkload = true;
+            continue;
+        }
+        if (a == "--prefix-eviction") {
+            cfg.prefixEvictionEnabled = true;
+            continue;
+        }
+        if (a == "--require-eviction") {
+            cfg.requireEviction = true;
             continue;
         }
         if (i + 1 >= argc) {
@@ -981,6 +1698,41 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
             cfg.perfFreq = std::max(1, std::atoi(v.c_str()));
         else if (a == "--metrics-interval-ms")
             cfg.metricsIntervalMs = std::max(0, std::atoi(v.c_str()));
+        else if (a == "--workload") {
+            if (v == "random") {
+                cfg.workloadMode = WorkloadMode::RANDOM;
+            } else if (v == "prefix_tree") {
+                cfg.workloadMode = WorkloadMode::PREFIX_TREE;
+            } else {
+                std::cerr << "Invalid workload: " << v << "\n";
+                return false;
+            }
+        } else if (a == "--prefix-roots")
+            cfg.prefixRootCount = static_cast<uint32_t>(std::max(1, std::atoi(v.c_str())));
+        else if (a == "--prefix-depth")
+            cfg.prefixDepth = static_cast<uint32_t>(std::max(1, std::atoi(v.c_str())));
+        else if (a == "--prefix-fanout")
+            cfg.prefixFanout = static_cast<uint32_t>(std::max(1, std::atoi(v.c_str())));
+        else if (a == "--shared-prefix-percent")
+            cfg.sharedPrefixPercent = static_cast<uint32_t>(std::max(0, std::min(100, std::atoi(v.c_str()))));
+        else if (a == "--shared-prefix-pages")
+            cfg.sharedPrefixPages = static_cast<uint32_t>(std::max(0, std::atoi(v.c_str())));
+        else if (a == "--request-pages")
+            cfg.prefixRequestPages = static_cast<uint32_t>(std::max(1, std::atoi(v.c_str())));
+        else if (a == "--components")
+            cfg.prefixComponentCount = static_cast<uint32_t>(std::max(1, std::atoi(v.c_str())));
+        else if (a == "--seed")
+            cfg.prefixSeed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+        else if (a == "--prefix-allocation") {
+            if (v == "legacy") {
+                cfg.prefixAllocationMode = PrefixAllocationMode::LEGACY;
+            } else if (v == "parent-aware") {
+                cfg.prefixAllocationMode = PrefixAllocationMode::PARENT_AWARE;
+            } else {
+                std::cerr << "Invalid prefix allocation mode: " << v << "\n";
+                return false;
+            }
+        }
         else {
             std::cerr << "Unknown: " << a << "\n";
             return false;
@@ -995,6 +1747,28 @@ int main(int argc, char *argv[])
     BenchConfig cfg;
     if (!ParseArgs(argc, argv, cfg))
         return 1;
+
+    if (cfg.validatePrefixWorkload) {
+        std::string error;
+        if (!bench::ValidatePrefixWorkload(error)) {
+            std::cerr << "Prefix workload self-check failed: " << error << std::endl;
+            return 1;
+        }
+        std::cout << "Prefix workload self-check passed." << std::endl;
+        return 0;
+    }
+    if (cfg.workloadMode == WorkloadMode::PREFIX_TREE) {
+        if (cfg.prefixEvictionEnabled && cfg.prefixAllocationMode != PrefixAllocationMode::PARENT_AWARE) {
+            std::cerr << "Prefix eviction requires --prefix-allocation parent-aware\n";
+            return 1;
+        }
+        bench::PrefixWorkload workload(ToPrefixWorkloadConfig(cfg));
+        std::string error;
+        if (!workload.IsValid(error)) {
+            std::cerr << "Invalid prefix workload: " << error << std::endl;
+            return 1;
+        }
+    }
 
     gTermFd = dup(STDERR_FILENO);
     if (gTermFd < 0)
@@ -1012,7 +1786,10 @@ int main(int argc, char *argv[])
               << "  Threads/proc: " << cfg.threadCount << "\n"
               << "  Ops/thread:   " << cfg.opsPerThread << "\n"
               << "  Total ops:    " << (cfg.processCount * cfg.threadCount * cfg.opsPerThread) << "\n"
-              << "  Key space:    " << cfg.keySpaceSize << "\n"
+               << "  Key space:    " << cfg.keySpaceSize << "\n"
+               << "  Workload:     " << WorkloadModeName(cfg.workloadMode) << "\n"
+               << "  Prefix eviction: " << (cfg.prefixEvictionEnabled ? "on" : "off") << "\n"
+               << "  Prefix allocation: " << PrefixAllocationModeName(cfg.prefixAllocationMode) << "\n"
               << "  Blob size:    " << cfg.blobSize << " bytes\n"
               << "  Warmup keys:  " << cfg.warmupKeyCount << "\n"
               << "  Put percent:  " << cfg.putPercent << "%\n"
@@ -1026,11 +1803,22 @@ int main(int argc, char *argv[])
               << "\n"
               << std::endl;
 
+    if (cfg.workloadMode == WorkloadMode::PREFIX_TREE) {
+        std::cout << "Prefix config: roots=" << cfg.prefixRootCount << ", depth=" << cfg.prefixDepth
+                  << ", fanout=" << cfg.prefixFanout << ", shared=" << cfg.sharedPrefixPercent << "%/"
+                  << cfg.sharedPrefixPages << " pages, request_pages=" << cfg.prefixRequestPages
+                  << ", components=" << cfg.prefixComponentCount << ", seed=" << cfg.prefixSeed << "\n\n";
+    }
+
     std::string metaUrl = "tcp://127.0.0.1:" + std::to_string(kMetaServicePort);
     std::string bmUrl = "tcp://127.0.0.1:" + std::to_string(kConfigStorePort);
     std::string metricsUrl = "http://127.0.0.1:" + std::to_string(kMetricsPort);
 
-    size_t shmSize = sizeof(ProcessResult) * static_cast<size_t>(cfg.processCount);
+    const size_t processResultsSize = sizeof(ProcessResult) * static_cast<size_t>(cfg.processCount);
+    const size_t metricsAlignment = alignof(MetaServiceMetricsResult);
+    const size_t metricsOffset =
+        (processResultsSize + metricsAlignment - 1U) / metricsAlignment * metricsAlignment;
+    const size_t shmSize = metricsOffset + sizeof(MetaServiceMetricsResult);
     auto *sharedResults =
         static_cast<ProcessResult *>(mmap(nullptr, shmSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     if (sharedResults == MAP_FAILED) {
@@ -1038,11 +1826,13 @@ int main(int argc, char *argv[])
         return 1;
     }
     std::memset(sharedResults, 0, shmSize);
+    auto *metricsResult = reinterpret_cast<MetaServiceMetricsResult *>(
+        reinterpret_cast<char *>(sharedResults) + metricsOffset);
 
     std::cout << "[1/3] Starting meta_service process..." << std::endl;
     pid_t metaPid = fork();
     if (metaPid == 0) {
-        return RunMetaService(metaUrl, bmUrl, metricsUrl, cfg.logFile, cfg.capacityMB);
+        return RunMetaService(metaUrl, bmUrl, metricsUrl, cfg.logFile, cfg, metricsResult);
     }
     if (metaPid < 0) {
         std::cerr << "Failed to fork meta_service!" << std::endl;
@@ -1118,9 +1908,18 @@ int main(int argc, char *argv[])
     } else {
         std::cerr << "No valid results collected!" << std::endl;
     }
-    metricsSampler.PrintReport();
+    if (metricsResult->valid != 0) {
+        PrintDirectMetaServiceMetrics(*metricsResult);
+    } else {
+        metricsSampler.PrintReport();
+    }
 
+    const bool evictionRequiredButMissing = cfg.requireEviction &&
+                                            (metricsResult->valid == 0 || metricsResult->evictCount == 0U);
+    if (evictionRequiredButMissing) {
+        std::cerr << "Benchmark expected eviction, but MetaService recorded none.\n";
+    }
     munmap(sharedResults, shmSize);
     std::cout << "Benchmark finished." << std::endl;
-    return 0;
+    return evictionRequiredButMissing ? 1 : 0;
 }
