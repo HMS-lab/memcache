@@ -41,14 +41,11 @@ echo 3 > /proc/sys/vm/drop_caches
 
 假设在上一步中扫描得知环境上至少有600GB可用内存。
 
-MetaService、memcache独立进程与推理进程共用同一份mmc.conf，在配置文件中将 ock.mmc.local_service.dram.size 设置为独立进程的内存申请量，然后增加配置项 ock.mmc.local_service.max.dram.size = 1024GB
+MetaService、memcache独立进程与推理进程共用同一份mmc.conf，在配置文件中将 ock.mmc.local_service.dram.size 设置为独立进程的内存申请量。
 
 ```ini
 # 修改配置
 ock.mmc.local_service.dram.size = 600GB
-
-# 增加配置
-ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
 推理进程不再单独准备配置文件，拉起时通过环境变量 `MMC_LOCAL_SERVICE_DRAM_SIZE=0` 表示自身不贡献内存（该环境变量优先于配置文件）；memcache独立进程与MetaService不设置该变量，沿用文件中的容量。

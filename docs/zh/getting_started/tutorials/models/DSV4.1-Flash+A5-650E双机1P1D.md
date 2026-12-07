@@ -213,9 +213,6 @@ ock.mmc.local_service.protocol = device_urma
 
 ## DRAM space usage
 ock.mmc.local_service.dram.size = 128GB
-
-ock.mmc.local_service.max.dram.size = 2048GB
-## 新增配置
 ```
 
 注意：其中2处 P0_node_ip 需改为启动meta_service服务节点IP。

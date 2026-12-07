@@ -195,9 +195,6 @@ ock.mmc.local_service.protocol = device_sdma
 ## 根据实际情况修改dram的size
 ock.mmc.local_service.dram.size = 100GB
 
-## max DRAM space usage
-ock.mmc.local_service.max.dram.size = 1024GB
-
 ## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
 ```
 

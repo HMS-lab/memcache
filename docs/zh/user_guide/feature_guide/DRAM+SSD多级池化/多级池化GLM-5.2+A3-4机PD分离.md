@@ -304,9 +304,6 @@ ock.mmc.local_service.protocol = device_sdma
 ## DRAM space usage
 ock.mmc.local_service.dram.size = 0GB
 ## 由独立进程进行空间占用，此处设置为0GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
-## 新增配置
 ```
 
 > [!TIP] 注意

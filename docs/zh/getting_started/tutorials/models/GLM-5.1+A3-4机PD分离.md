@@ -203,8 +203,6 @@ ock.mmc.local_service.protocol = device_sdma
 
 ## 独立启动的LocalService提供600GB内存
 ock.mmc.local_service.dram.size = 600GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
 更多配置可以参考官方文档[MemCache Configs](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md)。

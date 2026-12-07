@@ -225,9 +225,6 @@ ock.mmc.local_service.protocol = device_sdma
 ## DRAM space usage
 ## 独立启动的LocalService提供600GB内存
 ock.mmc.local_service.dram.size = 600GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
-## 新增配置
 ```
 
 > [!TIP] 注意
