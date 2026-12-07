@@ -20,6 +20,7 @@ INCREMENTAL="OFF"
 BUILD_UBSIO="ON"
 BUILD_CPP_EXAMPLE="OFF"
 BUILD_PYTHON_WHL_TYPE="release"
+BUILD_DATE=""
 
 show_help() {
     echo "Usage: $0 [options]"
@@ -31,6 +32,7 @@ show_help() {
     echo "  --build_cpp_example <ON/OFF> Enable/disable in-tree C++ examples, default: OFF"
     echo "  --build_python_whl_type <release/daily/custom> Python whl build type, default: release"
     echo "                          custom: format like b010 (b + exactly 3 digits)"
+    echo "  --build_date <YYYYMMDD> Override the daily wheel version date"
     echo "  --help                  Show this help message"
     echo ""
     echo "Example:"
@@ -68,6 +70,14 @@ while [[ "$#" -gt 0 ]]; do
             BUILD_PYTHON_WHL_TYPE="$2"
             shift 2
             ;;
+        --build_date)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--build_date requires a value in YYYYMMDD format" >&2
+                exit 1
+            fi
+            BUILD_DATE="$2"
+            shift 2
+            ;;
         --help)
             show_help
             exit 0
@@ -94,10 +104,11 @@ echo "BUILD_PYTHON: $BUILD_PYTHON"
 echo "BUILD_UBSIO: $BUILD_UBSIO"
 echo "BUILD_CPP_EXAMPLE: $BUILD_CPP_EXAMPLE"
 echo "BUILD_PYTHON_WHL_TYPE: $BUILD_PYTHON_WHL_TYPE"
+echo "BUILD_DATE: ${BUILD_DATE:-current date}"
 
 cd "${ROOT_PATH}"
 
-bash build.sh "${BUILD_MODE}" OFF OFF "${BUILD_PYTHON}" ON "${INCREMENTAL}" "${BUILD_UBSIO}" "${BUILD_CPP_EXAMPLE}" "${LOWER_PYTHON_WHL_TYPE}"
+bash build.sh "${BUILD_MODE}" OFF OFF "${BUILD_PYTHON}" ON "${INCREMENTAL}" "${BUILD_UBSIO}" "${BUILD_CPP_EXAMPLE}" "${LOWER_PYTHON_WHL_TYPE}" "${BUILD_DATE}"
 
 bash run_pkg_maker/make_run.sh "${BUILD_TEST}" "${BUILD_UBSIO}"
 
