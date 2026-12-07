@@ -562,13 +562,18 @@ TEST_F(TestMmcConfiguration, ParseMemSizeTest)
     ASSERT_EQ(ret, TB_MEM_BYTES);
 }
 
+// Leaving max.dram.size unset uses 3 TiB for the effective LocalService DRAM limit.
 TEST_F(TestMmcConfiguration, MissingMaxDramSizeUsesDefault)
 {
     ClientConfig clientConfig;
     clientConfig.LoadConfigurations();
 
     ASSERT_TRUE(clientConfig.Initialized());
-    ASSERT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE), "1TB");
+    ASSERT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE), "3TB");
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, GB_MEM_BYTES);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, clientConfig.ParseMemSize("3TB"));
 }
 
 TEST_F(TestMmcConfiguration, SetupWithErrorHandlingTest)
