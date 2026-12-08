@@ -107,10 +107,12 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     extConfig.haEnable = options_.haEnable;
     extConfig.prefetchEnabled = options.prefetchEnabled;
     extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
-    MMC_RETURN_ERROR(metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow,
-                                          extConfig, options.evictYieldInterval, options.evictYieldDurationUs,
-                                          options_.lruShardCount, static_cast<MetaLruType>(options_.lruType)),
-                     "Failed to start meta mgr proxy of meta service " << name_);
+    MMC_RETURN_ERROR(
+        metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow, extConfig,
+                             options.evictYieldInterval, options.evictYieldDurationUs, options_.lruShardCount,
+                             static_cast<MetaLruType>(options_.lruType),
+                             options_.worldSize == 0 ? MMC_DEFAULT_META_RANK_CAPACITY : options_.worldSize),
+        "Failed to start meta mgr proxy of meta service " << name_);
     MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
                      "Failed to apply defrag evict waste percent threshold of meta service " << name_);
 
@@ -504,16 +506,19 @@ void MmcMetaService::Stop()
         UnregisterPeriodicTask("metrics_report");
         started_ = false;
     }
-    // 无锁阶段：执行含 join 的停止。metaNetServer_->Stop() 会 join net worker，
-    // 若上方仍持 mutex_，worker 处理断链时在 ClearResource:219 等 mutex_ 即永久挂死。
-    metaBackUpMgrPtr_->Stop();
-    metaMgrProxy_->Stop();
-    metaNetServer_->Stop();
-    // 反注册 broken handler：置空 confStore_ 前先清掉 MF 侧 externalBrokenHandler_，
-    // 避免 worker 线程在析构期间仍回调本对象的 lambda（访问 this->confStore_）触发崩溃。
+    // 反注册 broken handler：停机期间断链不再触发 ClearResource（started_=false 也会早退，
+    // 但这里先解绑可避免停机过程中反复进入 ClearResource 抢 mutex_）。
     if (confStore_ != nullptr) {
         confStore_->RegisterServerBrokenHandler(nullptr);
     }
+    // 先停网络层并 join 在途 worker：HandleAlloc/HandleXxx 可能仍持有 FindLocList 返回的裸指针，
+    // 必须等它们退出后再让 MetaMgrProxy::Stop -> MmcMetaManager::Stop 清空索引，否则会 UAF。
+    if (metaNetServer_ != nullptr) {
+        metaNetServer_->Stop();
+    }
+    // 网络层已无在途请求，再停备份与管理器（manager Stop 内部会 blobIndex_.Clear()）。
+    metaBackUpMgrPtr_->Stop();
+    metaMgrProxy_->Stop();
     confStore_ = nullptr;
     metadata_.clear();
     ock::smem::StoreFactory::DestroyStore(options_.configStoreURL);

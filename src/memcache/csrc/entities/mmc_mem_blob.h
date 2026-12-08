@@ -70,6 +70,8 @@ struct MemObjQueryInfo {
 
 class MmcMemBlob;
 using MmcMemBlobPtr = MmcRef<MmcMemBlob>;
+class MmcMemObjMeta;
+class MmcRankBlobIndex;
 
 struct MmcBlobFilter : public MmcReferable {
     uint32_t rank_{UINT32_MAX};
@@ -90,7 +92,26 @@ public:
         : rank_(rank), gva_(gva), size_(size), mediaType_(mediaType), state_(state), allocSize_(allocSize),
           metaLeaseManager_(defaultTtlMs)
     {}
-    ~MmcMemBlob() override = default;
+    ~MmcMemBlob() override;
+
+    /**
+     * @brief 是否挂在 (rank, media) 反向索引链上（挂在链上时 blob 持有 owner 强引用）。
+     *        仅在持有对应 loc 锁时用于状态判断；锁外读取会与 DetachChunk 的锁内清 owner
+     *        构成 C++ 数据竞争（对象锁无法同步该写）。
+     */
+    bool InRankBlobIndex() const
+    {
+        return rankBlobOwner_ != nullptr;
+    }
+
+    /**
+     * @brief 索引链上 blob 的 owner meta；未挂载时为 nullptr。
+     * 链上 blob 的 owner 必存活（链上约束见 MmcRankBlobIndex），仅供清理/对账与测试使用。
+     */
+    MmcMemObjMeta *RankBlobOwner() const
+    {
+        return rankBlobOwner_;
+    }
 
     /**
      * @brief Update the state of the blob
@@ -212,6 +233,34 @@ private:
     /**
      * 原则：blob由 MmcMemObjMeta 维护生命周期及锁的保护，不涉及被并发处理的情况
      */
+    friend class MmcRankBlobIndex;
+
+    void SetRankBlobOwner(MmcMemObjMeta *owner)
+    {
+        rankBlobOwner_ = owner;
+    }
+    void SetRankBlobLinks(MmcMemBlob *prev, MmcMemBlob *next)
+    {
+        rankBlobPrev_ = prev;
+        rankBlobNext_ = next;
+    }
+    void SetRankBlobNext(MmcMemBlob *next)
+    {
+        rankBlobNext_ = next;
+    }
+    void SetRankBlobPrev(MmcMemBlob *prev)
+    {
+        rankBlobPrev_ = prev;
+    }
+    MmcMemBlob *RankBlobPrev() const
+    {
+        return rankBlobPrev_;
+    }
+    MmcMemBlob *RankBlobNext() const
+    {
+        return rankBlobNext_;
+    }
+
     const uint32_t rank_;              /* rank id of the blob located */
     const uint64_t gva_;               /* global virtual address */
     const uint64_t size_;              /* data size of the blob */
@@ -222,6 +271,12 @@ private:
     uint32_t flags_{0};                /* bit 0: rewarm flag */
     MmcMetaLeaseManager metaLeaseManager_;
     static const StateTransTable stateTransTable_;
+    /* (rank, media) 反向索引内嵌双向链字段：由 MmcRankBlobIndex 在 Attach/Unhook 中维护，
+     * 仅当 InRankBlobIndex() 为真时有效；非 const：挂入/摘除在 blob 生命周期内切换 */
+    /* owning meta kept alive by a strong ref while linked；读写均须持有对应 loc 锁 */
+    MmcMemObjMeta *rankBlobOwner_{nullptr};
+    MmcMemBlob *rankBlobPrev_{nullptr}; /* prev blob in the embedded doubly-linked list */
+    MmcMemBlob *rankBlobNext_{nullptr}; /* next blob in the embedded doubly-linked list */
 };
 
 inline uint32_t MmcMemBlob::Rank() const

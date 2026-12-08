@@ -92,6 +92,7 @@ mmc_meta_service_config_t create_default_meta_config()
     config.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
     config.lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT;
     config.netPoolBase = MMC_DEFAULT_META_NET_POOL_BASE;
+    config.worldSize = MMC_DEFAULT_META_RANK_CAPACITY;
     config.kvEvents.enable = false;
     config.kvEvents.transportType = static_cast<int32_t>(KV_EVENT_TRANSPORT::ZMQ);
     SafeCopy("", config.kvEvents.endpoint, sizeof(config.kvEvents.endpoint));

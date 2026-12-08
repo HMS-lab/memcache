@@ -36,6 +36,7 @@
 #include "mmc_meta_container.h"
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
+#include "mmc_rank_blob_index.h"
 #include "mmc_thread_pool.h"
 #include "kv_event/mmc_kv_event_runtime.h"
 
@@ -282,17 +283,19 @@ struct DrainEvictionResult {
 
 class MmcMetaManager : public MmcReferable {
     friend class TestMmcMetaManager;
+    friend class TestRankBlobIndexFallback;
 
 public:
     explicit MmcMetaManager(uint64_t defaultTtl, uint16_t evictThresholdHigh, uint16_t evictThresholdLow,
                             const MmcMetaExtConfig &extConfig = {}, uint32_t evictYieldInterval = 0,
                             uint32_t evictYieldDurationUs = 100,
                             uint32_t lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT,
-                            MetaLruType lruType = MetaLruType::LRU)
+                            MetaLruType lruType = MetaLruType::LRU,
+                            uint32_t rankCapacity = MMC_DEFAULT_META_RANK_CAPACITY)
         : defaultTtlMs_(defaultTtl == 0 ? MMC_DATA_TTL_MS : defaultTtl),
           evictThresholds_(PackEvictThresholds(evictThresholdHigh, evictThresholdLow)), extConfig_(extConfig),
           evictYieldInterval_(evictYieldInterval), evictYieldDurationUs_(evictYieldDurationUs),
-          lruShardCount_(lruShardCount), lruType_(lruType)
+          lruShardCount_(lruShardCount), lruType_(lruType), rankCapacity_(rankCapacity)
     {}
     // evictYieldInterval: number of evicted objects between yields (0=disabled, default=0)
     // evictYieldDurationUs: sleep duration per yield in microseconds (default=100us)
@@ -318,11 +321,12 @@ public:
             MMC_LOG_TRACE("MmcMetaMgrProxyDefault already started");
             return MMC_OK;
         }
-        globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>();
+        globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>(rankCapacity_);
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
+        blobIndex_.SetRankStoppedFn([this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
         auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
         metaContainer_ =
-            MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
         MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -396,6 +400,10 @@ public:
         rewarmThreadPool_->Destroy();
         removeThreadPool_->Destroy();
         MmcMemBlob::ssdPreFreeHandler_ = nullptr;
+        // 停机后容器析构只释放容器自身对 meta 的引用，索引链上 blob 持有的 owner 强引用若不归还，
+        // meta 与其 blobs_ 会形成引用环永不析构。这里先清空索引（Unhook 归 owner 引用），
+        // 后续容器/meta 按正常引用计数析构；只拆链不摘 blobs_，不涉及分配器空间归还。
+        blobIndex_.Clear();
         // 事件通道最后关：先对所有已注册 rank 发 cleared，再用写锁等掉在途广播，最后销毁 runtime
         PublishClearedForAllRanks();
         {
@@ -490,6 +498,15 @@ public:
      * @brief Get all segment info: rank, medium, size, used size...
      */
     nlohmann::json GetAllSegmentInfo() const;
+
+    /**
+     * @brief 对账容器侧 blob 总数与反向索引侧 blob 总数。
+     * 两者瞬时差异可来自"已入容器但尚未完成发布补挂链"的短暂窗口（容器侧计数略高；
+     * 在途创建对象不挂链，不再产生索引侧多计），
+     * 静默状态下应相等；持续偏差说明 AddBlob/DetachBlobs 统一出入口漏挂/漏摘，须告警定位。
+     * @return {容器侧 blob 总数, 索引侧 blob 总数}
+     */
+    std::pair<uint64_t, uint64_t> AuditRankBlobIndex();
 
     /**
      * @brief Prefetch keys from SSD to DRAM.
@@ -851,6 +868,36 @@ private:
     Result RemoveBlobs(uint32_t rank, MediaType mediaType);
     Result RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType);
 
+    /**
+     * @brief meta 对象统一创建入口：注入 (rank, media) 反向索引并记录 key。
+     * 所有进入容器的 MmcMemObjMeta 必须经此创建，否则其 blob 不进索引，
+     * 断链清理将退化为全表扫描兜底路径。
+     */
+    MmcMemObjMetaPtr NewMemObjMeta(const std::string &key);
+
+    /**
+     * @brief 沿 (rank, media) 反向索引链 drain，代价 O(该 rank 的 blob 数)。
+     * 与正常淘汰的竞态以"认领"方式解决：Unhook 成功者负责摘除与收尾，失败者直接跳过，杜绝双重释放。
+     * @param returnSpace true=常规断链清理（FinalizeBlobs 归还分配器空间）；
+     *                    false=死节点（不迁移状态机、不摘备份、不归还分配器，整段随 ForceUnmount 丢弃）
+     */
+    void DrainRankBlobIndex(uint32_t rank, MediaType mediaType, const MmcBlobFilterPtr &filter, bool returnSpace,
+                            std::atomic<uint64_t> &handledBlobs, std::atomic<uint64_t> &erasedKeys);
+
+    /* drain 辅助：单个 owner 的 DetachBlobs + FinalizeBlobs，空壳 key 追加到 emptyKeys 由调用方分批 flush */
+    void DrainOneBlobOwner(const MmcMemObjMetaPtr &owner, const MmcBlobFilterPtr &filter, bool returnSpace,
+                           std::atomic<uint64_t> &handledBlobs, std::vector<std::string> &emptyKeys);
+
+    /* drain 辅助：一次容器写锁批量删除空壳 meta（谓词在写锁内二次判空） */
+    void FlushEmptyMetaKeys(std::vector<std::string> &emptyKeys, std::atomic<uint64_t> &erasedKeys);
+
+    /**
+     * @brief 旧全表扫描路径（EraseIf），仅作兜底：当 (rank, media) drain 后分配器仍持有
+     * 未归还空间（存在未接入反向索引的历史路径 blob）时使用。正常情况下不会被触发。
+     */
+    void RemoveBlobsScanFallback(const MmcBlobFilterPtr &filter, std::atomic<uint64_t> &freedBlobs,
+                                 std::atomic<uint64_t> &erasedKeys);
+
     bool CheckActiveLease(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter);
 
     /* Remove 辅助：返回 true 表示请求已处理完毕(ret 为最终结果)，false 表示继续走普通删除路径。
@@ -1192,7 +1239,11 @@ private:
     // 同一时刻最多一个淘汰在执行，避免两者并发重复释放 key
     std::atomic<bool> evictCheck_{false}; /* if any evict worker (check-and-evict or force evict) is running */
 
-    MmcRef<MmcMetaContainer<std::string, MmcMemObjMetaPtr>> metaContainer_;
+    // (rank, media) 反向索引。必须先于 metaContainer_ 声明：成员逆序析构，
+    // 保证容器（连同其中 meta/blob）析构时索引对象仍存活（blob 统一出入口摘除会访问索引）
+    MmcRankBlobIndex blobIndex_;
+    // key 以 string_view 存入容器，指向 MmcMemObjMeta::key_（每 key 仅保留一份字符串）
+    MmcRef<MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>> metaContainer_;
     MmcGlobalAllocatorPtr globalAllocator_;
     // std::unordered_set<std::string> evictMap_;
     // ReadWriteLock evictMapLock_;
@@ -1205,6 +1256,7 @@ private:
     uint32_t evictYieldDurationUs_; /* GC eviction yield sleep duration in microseconds */
     uint32_t lruShardCount_;
     MetaLruType lruType_;
+    uint32_t rankCapacity_{MMC_DEFAULT_META_RANK_CAPACITY};
     // 碎片整理式异步淘汰的单飞行标志：与 evictCheck_ 独立，
     // 避免周期任务内 CheckAndEvict 异步未完成时碎片整理始终被跳过；
     // 与其他淘汰并发释放同一 key 时由 objMeta 锁内 GetBlobs 空检查兜底

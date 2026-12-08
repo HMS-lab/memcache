@@ -17,6 +17,15 @@ namespace mmc {
 const StateTransTable MmcMemBlob::stateTransTable_ = BlobStateMachine::GetGlobalTransTable();
 SsdPreFreeHandler MmcMemBlob::ssdPreFreeHandler_ = nullptr;
 
+MmcMemBlob::~MmcMemBlob()
+{
+    if (InRankBlobIndex()) {
+        // 兜底：链上 blob 因 owner 持引用不可能走到析构，走到即说明链表摘除遗漏，
+        // 记录 ERROR 便于对账定位（此时索引链上的残留链接已不可安全访问）
+        MMC_LOG_ERROR("MmcMemBlob destroyed while still linked in rank blob index, blob: " << GetDesc());
+    }
+}
+
 void MmcMemBlob::SsdPreFree(const std::string &key, const MmcMemBlobDesc &desc)
 {
     if (ssdPreFreeHandler_ != nullptr && desc.mediaType_ == MEDIA_SSD) {
@@ -50,9 +59,15 @@ Result MmcMemBlob::UpdateState(const std::string &key, uint32_t rankId, uint32_t
         const uint64_t leaseWaitStartMs = ock::dagger::Monotonic::TimeUs() / 1000U;
         auto res = retIter->second.action_(metaLeaseManager_, rankId, operateId);
         if (res == MMC_TIMEOUT) {
-            MMC_LOG_WARN("Lease wait timeout on removal, key:"
-                         << key << ", gva=" << gva_ << ", type=" << mediaType_
-                         << ", waitedMs=" << ock::dagger::Monotonic::TimeUs() / 1000U - leaseWaitStartMs);
+            // 租约本就已到期（waitedMs==0）是删除过期 key 的正常路径，降为 DEBUG，避免每 blob 一条同步 WARN
+            const uint64_t waitedMs = ock::dagger::Monotonic::TimeUs() / 1000U - leaseWaitStartMs;
+            if (waitedMs > 0) {
+                MMC_LOG_WARN("Lease wait timeout on removal, key:" << key << ", gva=" << gva_ << ", type=" << mediaType_
+                                                                   << ", waitedMs=" << waitedMs);
+            } else {
+                MMC_LOG_DEBUG("Lease already expired on removal, key:" << key << ", gva=" << gva_
+                                                                       << ", type=" << mediaType_);
+            }
         } else if (res != MMC_OK) {
             MMC_LOG_ERROR("Blob update current state is " << std::to_string(state_) << " by ret(" << std::to_string(ret)
                                                           << ") failed! key=" << key << ", gva=" << gva_

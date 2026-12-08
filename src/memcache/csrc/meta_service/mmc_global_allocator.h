@@ -41,7 +41,9 @@ inline std::ostream &operator<<(std::ostream &os, const std::vector<MmcMemBlobPt
 
 class MmcGlobalAllocator : public MmcReferable {
 public:
-    MmcGlobalAllocator() = default;
+    explicit MmcGlobalAllocator(uint32_t rankCapacity = MMC_DEFAULT_META_RANK_CAPACITY)
+        : drainingFlags_(rankCapacity), unavailableFlags_(rankCapacity)
+    {}
 
     /**
      * @brief
@@ -70,13 +72,12 @@ public:
             allocReq.mediaType_ = static_cast<uint16_t>(GetTopLayerMediumType());
         }
         std::unordered_set<uint32_t> excludeRanks;
-        AppendDrainingRanks(excludeRanks);
         // ForceAssign 不接收 excludeRanks（见米 MmcLocalityStrategy::ForceAssign），只能前置拒绝；
         // 其余 flag（ARRANGE/RANDOM/LOCAL_FIRST）的候选过滤由 InnerAlloc 内部的 excludeRanks 完成，
         // 不能在这里整单拒绝，否则 LOCAL_FIRST 的同节点候选里只要有一个 draining rank 就会误杀。
         if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
             for (const auto rank : allocReq.preferredRank_) {
-                if (excludeRanks.find(rank) != excludeRanks.end()) {
+                if (IsRankExcluded(rank, excludeRanks)) {
                     // 返回 -3016（容量不足）而非 MMC_ERROR：drain 的 worker 只对 -3016 换目标重试，
                     // 这样"目标 rank 在迁移途中被别的 drain 标成 draining"时能自动改投别的 rank，
                     // 也堵住"数据被复制到已 draining 的 rank、该 rank 不再被任何人迁移"的窗口
@@ -102,7 +103,6 @@ public:
             globalAllocLock_.LockRead();
             excludeRanks.clear();
             // 回退到全 ranks 随机时仍然要避开 draining rank，否则 drain 期间会把数据又写回源节点
-            AppendDrainingRanks(excludeRanks);
             AllocOptions randomReq = allocReq;
             randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
             randomReq.preferredRank_.clear();
@@ -214,6 +214,11 @@ public:
 
     Result Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo, bool enableMaxValueMode = false)
     {
+        if (loc.rank_ >= drainingFlags_.size()) {
+            MMC_LOG_ERROR("rank " << loc.rank_ << " exceeds rank state table size " << drainingFlags_.size()
+                                  << ", reject mount");
+            return MMC_INVALID_PARAM;
+        }
         globalAllocLock_.LockWrite();
         auto iter = allocators_.find(loc);
         if (iter != allocators_.end()) {
@@ -681,7 +686,9 @@ public:
     void StartDraining(const std::vector<uint32_t> &ranks)
     {
         std::lock_guard<std::mutex> guard(drainingMutex_);
-        drainingRanks_.insert(ranks.begin(), ranks.end());
+        for (const auto rank : ranks) {
+            SetRankFlag(drainingFlags_, rank);
+        }
     }
 
     /**
@@ -696,7 +703,10 @@ public:
         std::vector<uint32_t> claimed;
         claimed.reserve(ranks.size());
         for (const auto rank : ranks) {
-            if (drainingRanks_.insert(rank).second) { // second=false 表示已被别的 drain 领走
+            if (IsRankFlagSet(unavailableFlags_, rank)) {
+                continue; // 已进入卸载流程，不再作为迁移源
+            }
+            if (SetRankFlag(drainingFlags_, rank)) {
                 claimed.push_back(rank);
             }
         }
@@ -710,7 +720,7 @@ public:
     {
         std::lock_guard<std::mutex> guard(drainingMutex_);
         for (const auto rank : ranks) {
-            drainingRanks_.erase(rank);
+            ClearRankFlag(drainingFlags_, rank);
         }
     }
 
@@ -719,8 +729,7 @@ public:
      */
     bool IsDraining(uint32_t rank) const
     {
-        std::lock_guard<std::mutex> guard(drainingMutex_);
-        return drainingRanks_.find(rank) != drainingRanks_.end();
+        return IsRankFlagSet(drainingFlags_, rank);
     }
 
     /**
@@ -728,15 +737,77 @@ public:
      */
     std::unordered_set<uint32_t> GetDrainingRanks() const
     {
+        std::unordered_set<uint32_t> ranks;
+        for (size_t rank = 0; rank < drainingFlags_.size(); ++rank) {
+            if (drainingFlags_[rank].load(std::memory_order_relaxed)) {
+                ranks.insert(rank);
+            }
+        }
+        return ranks;
+    }
+
+    /**
+     * @brief 标记 rank 不可读写：drain/卸载入口调用后，新的 Alloc 在入口即拒绝，
+     *        已分配未发布的在途 Alloc 在发布前二次检查并回滚；直到该 rank 重新 Mount 才清除。
+     * @return true 表示本次新插入（调用方失败回滚时据此恢复）
+     */
+    bool MarkUnavailable(uint32_t rank)
+    {
         std::lock_guard<std::mutex> guard(drainingMutex_);
-        return drainingRanks_;
+        return SetRankFlag(unavailableFlags_, rank);
+    }
+
+    /**
+     * @brief rank 重新注册（Mount 成功）后恢复可读写
+     */
+    void ClearUnavailable(uint32_t rank)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        ClearRankFlag(unavailableFlags_, rank);
+    }
+
+    /**
+     * @brief rank 是否已进入 drain/卸载流程（不可读写）
+     */
+    bool IsUnavailable(uint32_t rank) const
+    {
+        return IsRankFlagSet(unavailableFlags_, rank);
     }
 
 private:
-    void AppendDrainingRanks(std::unordered_set<uint32_t> &excludeRanks) const
+    static bool IsRankFlagSet(const std::vector<std::atomic<bool>> &flags, uint32_t rank)
     {
-        std::lock_guard<std::mutex> guard(drainingMutex_);
-        excludeRanks.insert(drainingRanks_.begin(), drainingRanks_.end());
+        return rank < flags.size() && flags[rank].load(std::memory_order_acquire);
+    }
+
+    static bool SetRankFlag(std::vector<std::atomic<bool>> &flags, uint32_t rank)
+    {
+        if (rank >= flags.size()) {
+            MMC_LOG_ERROR("rank " << rank << " exceeds rank state table size " << flags.size()
+                                  << ", drain/unavailable state is not recorded");
+            return false;
+        }
+        return !flags[rank].exchange(true, std::memory_order_acq_rel);
+    }
+
+    static void ClearRankFlag(std::vector<std::atomic<bool>> &flags, uint32_t rank)
+    {
+        if (rank >= flags.size()) {
+            MMC_LOG_ERROR("rank " << rank << " exceeds rank state table size " << flags.size() << ", clear is ignored");
+            return;
+        }
+        flags[rank].store(false, std::memory_order_release);
+    }
+
+    bool IsRankExcluded(uint32_t rank, const std::unordered_set<uint32_t> &excludeRanks) const
+    {
+        if (excludeRanks.find(rank) != excludeRanks.end()) {
+            return true;
+        }
+        if (rank < drainingFlags_.size() && drainingFlags_[rank].load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return rank < unavailableFlags_.size() && unavailableFlags_[rank].load(std::memory_order_relaxed);
     }
 
     static void SubSat(std::atomic<uint64_t> &value, uint64_t delta)
@@ -756,7 +827,8 @@ private:
         Result ret;
         switch (allocReq.flags_ & 0xFF) {
             case ALLOC_ARRANGE:
-                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                           unavailableFlags_);
                 break;
 
             case ALLOC_FORCE_BY_RANK:
@@ -764,15 +836,18 @@ private:
                 break;
 
             case ALLOC_RANDOM:
-                ret = MmcLocalityStrategy::RandomAssign(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::RandomAssign(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                        unavailableFlags_);
                 break;
 
             case ALLOC_LOCAL_FIRST:
-                ret = MmcLocalityStrategy::LocalFirstAssign(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::LocalFirstAssign(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                            unavailableFlags_);
                 break;
 
             default:
-                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                           unavailableFlags_);
                 break;
         }
         // Count every blob produced by this call, including partially allocated
@@ -791,9 +866,9 @@ private:
     std::atomic<bool> enableMaxValueMode_{false};
     MmcAllocators allocators_;
     ReadWriteLock globalAllocLock_;
-    // drain 期间不允许分配的 rank 集合；与 globalAllocLock_ 分开一把小锁，避免分配热路径写锁竞争
     mutable std::mutex drainingMutex_;
-    std::unordered_set<uint32_t> drainingRanks_;
+    std::vector<std::atomic<bool>> drainingFlags_;
+    std::vector<std::atomic<bool>> unavailableFlags_;
     // Approximate per-media usage, updated on the allocation/free hot path so
     // watermark checks no longer need to lock and walk every rank allocator.
     std::atomic<uint64_t> usedSize_[MEDIA_NONE]{};

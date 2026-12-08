@@ -39,6 +39,8 @@ constexpr uint64_t kShardHashBits = 64;
 template<typename Key, typename Value>
 class MmcMetaContainerShardedLRU : public MmcMetaContainer<Key, Value> {
 public:
+    using typename MmcMetaContainer<Key, Value>::OwnedKey;
+
     explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount)
         : shardSelectShift_(kShardHashBits - GetShardSelectBits(lruShardCount))
     {
@@ -76,6 +78,26 @@ public:
     Result EraseIfEmpty(const Key &key, std::function<bool(const Value &)> isEmptyFunc) override
     {
         return ShardOf(key).EraseIfEmpty(key, isEmptyFunc);
+    }
+
+    size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
+                             const std::function<bool(const Value &)> &isEmptyFunc) override
+    {
+        if (keys.empty() || shards_.empty()) {
+            return 0;
+        }
+        // 按 shard 归组后逐片一次写锁处理，避免逐 key 取写锁
+        std::vector<std::vector<OwnedKey>> perShard(shards_.size());
+        for (const auto &key : keys) {
+            perShard[ShardIndex(key)].push_back(key);
+        }
+        size_t erased = 0;
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            if (!perShard[i].empty()) {
+                erased += shards_[i]->EraseIfEmptyBatch(perShard[i], isEmptyFunc);
+            }
+        }
+        return erased;
     }
 
     Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) override
@@ -125,7 +147,7 @@ public:
     }
 
     void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
-                   std::map<Key, Value> &matchedValues) override
+                   std::map<OwnedKey, Value> &matchedValues) override
     {
         const size_t shardCount = shards_.size();
         if (shardCount == 0) {
@@ -140,7 +162,7 @@ public:
 
         // 并行遍历：每个 shard 写自己的结果 map，避免并发写同一个 std::map；
         // 合并阶段单线程执行，语义与串行版本一致（matchFunc 需线程安全，见头文件约定）。
-        std::vector<std::map<Key, Value>> shardResults(shardCount);
+        std::vector<std::map<OwnedKey, Value>> shardResults(shardCount);
         std::vector<std::future<void>> futures;
         futures.reserve(shardCount);
         for (size_t i = 0; i < shardCount; ++i) {
@@ -165,7 +187,7 @@ public:
         }
     }
 
-    void GetAllKeys(std::vector<Key> &keys) override
+    void GetAllKeys(std::vector<OwnedKey> &keys) override
     {
         for (size_t i = 0; i < shards_.size(); ++i) {
             shards_[i]->GetAllKeys(keys);
@@ -194,9 +216,9 @@ public:
         return keyCount;
     }
 
-    std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) override
+    std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) override
     {
-        std::vector<Key> keys;
+        std::vector<OwnedKey> keys;
         if (mediaType >= MEDIA_NONE || mediaType == MEDIA_SSD || count == 0 || shards_.empty()) {
             return keys;
         }
@@ -578,6 +600,7 @@ private:
 };
 
 template class MmcMetaContainerShardedLRU<std::string, MmcMemObjMetaPtr>;
+template class MmcMetaContainerShardedLRU<std::string_view, MmcMemObjMetaPtr>;
 
 template<typename Key, typename Value>
 MmcRef<MmcMetaContainer<Key, Value>>
@@ -595,6 +618,7 @@ MmcMetaContainerFactory<Key, Value>::Create(MetaLruType lruType, std::function<M
 }
 
 template class MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>;
+template class MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>;
 
 } // namespace mmc
 } // namespace ock

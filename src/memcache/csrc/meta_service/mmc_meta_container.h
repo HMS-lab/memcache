@@ -19,6 +19,8 @@
 #include "mmc_ref.h"
 #include "mmc_thread_pool.h"
 
+#include <string_view>
+
 namespace ock {
 namespace mmc {
 
@@ -27,9 +29,34 @@ enum class MetaLruType : uint32_t {
     SHARDED_LRU = MMC_META_LRU_TYPE_SHARDED_LRU,
 };
 
+/**
+ * @brief 元数据容器接口。
+ * @tparam Key  key 类型。生产路径使用 std::string_view（非拥有，指向 Value 内部持有的 key，
+ *              即 MmcMemObjMeta::key_），避免每个 key 在容器内再保存一份字符串；
+ *              测试/独立使用可用 std::string（拥有）。非拥有模式下的生命周期契约：
+ *              视图必须指向 Value 内部稳定存储（对象在容器中存活期间不得重新赋值/释放），
+ *              禁止指向请求参数等临时字符串。
+ * @tparam Value 值类型。
+ * 注：需要把 key 带出容器的接口（GetAllKeys / IterateIf / GetEvictCandidateKeys）统一返回
+ *     OwnedKey（Key=std::string_view 时为 std::string 拷贝），调用方可在容器锁外安全使用。
+ */
+
+// 容器锁外持有一个 key 所需的类型：默认沿用 Key；非拥有视图必须拷贝成拥有类型。
+template<typename K>
+struct MmcOwnedKey {
+    using type = K;
+};
+
+template<>
+struct MmcOwnedKey<std::string_view> {
+    using type = std::string;
+};
+
 template<typename Key, typename Value>
 class MmcMetaContainer : public MmcReferable {
 public:
+    using OwnedKey = typename MmcOwnedKey<Key>::type;
+
     virtual ~MmcMetaContainer() = default;
     virtual Result Insert(const Key &key, const Value &value) = 0;
     virtual Result Get(const Key &key, Value &value) = 0;
@@ -39,6 +66,11 @@ public:
     // 失败路径判定（如「无 SSD 副本则整体删除」）必须绑定到判定时的对象版本，避免删掉并发重建的新对象
     virtual Result EraseIfMatch(const Key &key, const Value &expected) = 0;
     virtual Result EraseIfEmpty(const Key &key, std::function<bool(const Value &)> isEmptyFunc) = 0;
+    // 批量判空删除：一次容器写锁内处理多个 key（断链清理热路径，避免逐 key 取写锁）。
+    // 语义与逐个 EraseIfEmpty 等价：谓词在写锁内二次判空，未命中/非空的 key 跳过。
+    // @return 实际删除的 key 数
+    virtual size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
+                                     const std::function<bool(const Value &)> &isEmptyFunc) = 0;
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
     // shard 级并行池（ShardLruPool）：EraseIf / IterateIf 共用，由 meta manager 启动时注入；
@@ -50,11 +82,11 @@ public:
     // 注：注入线程池后各 shard 并行遍历，matchFunc 会被并发调用，
     // 传入的 lambda 若修改共享状态需自行加锁（只读快照类判断天然安全）。
     virtual void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
-                           std::map<Key, Value> &matchedValues) = 0;
-    virtual void GetAllKeys(std::vector<Key> &keys) = 0;
+                           std::map<OwnedKey, Value> &matchedValues) = 0;
+    virtual void GetAllKeys(std::vector<OwnedKey> &keys) = 0;
     virtual size_t GetKeyCount() = 0;
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
-    virtual std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
+    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
     virtual Result Promote(const Key &key) = 0;
     // 批量提升冷热：一次持锁处理一批 key，替代逐 key Promote 的 O(N) 次锁申请/释放。
     // exist/查询等批量场景（如 batch_is_exist）先收集命中 key，再统一调用本接口。

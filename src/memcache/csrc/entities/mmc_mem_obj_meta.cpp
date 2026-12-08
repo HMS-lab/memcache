@@ -15,13 +15,14 @@
 #include "mmc_global_allocator.h"
 #include "mmc_meta_metric_manager.h"
 #include "mmc_ptracer.h"
+#include "mmc_rank_blob_index.h"
 
 namespace ock {
 namespace mmc {
 
 static const uint16_t MAX_NUM_BLOB_CHAINS = 5; // to make sure MmcMemObjMeta <= 64 bytes
 
-Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob)
+Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob, bool attachToIndex)
 {
     if (blob == nullptr) {
         MMC_LOG_ERROR("add blob: blob is nullptr");
@@ -42,8 +43,34 @@ Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob)
         }
     }
     blobs_.emplace_back(blob);
+    // (rank, media) 反向索引统一出入口：默认与 blobs_ 挂接原子完成（调用方已持本对象 Mutex）；
+    // 在途创建路径传 attachToIndex=false，挂链延后到发布成功的 AttachLinkedBlobs()。
+    // rank 已 stop 时 Attach 拒绝挂链：必须回滚 blobs_ 并返回失败，调用方（如 CopyBlob）
+    // 才能归还目标空间、保留源副本，避免迁移后 key 失去唯一有效副本。
+    if (attachToIndex && rankBlobIndex_ != nullptr && !rankBlobIndex_->Attach(this, blob)) {
+        MMC_LOG_ERROR("AddBlob rejected: rank " << blob->Rank() << " stopped, blob: " << blob->GetDesc());
+        blobs_.pop_back();
+        return MMC_NOT_ENOUGH_MEMORY;
+    }
     numBlobs_++;
     size_ = blob->Size();
+    return MMC_OK;
+}
+
+Result MmcMemObjMeta::AttachLinkedBlobs()
+{
+    if (rankBlobIndex_ == nullptr) {
+        return MMC_OK;
+    }
+    std::unique_lock<std::mutex> guard(mutex_);
+    for (const auto &blob : blobs_) {
+        if (blob != nullptr && !rankBlobIndex_->Attach(this, blob)) {
+            // rank 已 stop：不再挂链，摘除本对象已挂的 blob，调用方负责撤回容器条目并归还空间
+            MMC_LOG_ERROR("AttachLinkedBlobs rejected: rank " << blob->Rank() << " stopped, rollback key=" << key_);
+            RemoveBlobs();
+            return MMC_NOT_ENOUGH_MEMORY;
+        }
+    }
     return MMC_OK;
 }
 
@@ -54,6 +81,11 @@ Result MmcMemObjMeta::RemoveBlobs(const MmcBlobFilterPtr &filter, bool revert)
     for (auto iter = blobs_.begin(); iter != blobs_.end();) {
         auto &blob = *iter;
         if ((blob != nullptr) && (blob->MatchFilter(filter) ^ revert)) {
+            // 统一出入口摘除：与从 blobs_ 移除原子完成（调用方已持本对象 Mutex）；
+            // Unhook 幂等，结果与本路径无关（已被断链清理认领时即 no-op）
+            if (rankBlobIndex_ != nullptr) {
+                (void)rankBlobIndex_->Unhook(blob);
+            }
             iter = blobs_.erase(iter);
             numBlobs_--;
         } else {

@@ -15,6 +15,7 @@
 #include "gtest/gtest.h"
 #include <thread>
 #include <vector>
+#include <map>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -34,6 +35,31 @@ protected:
         container = std::make_unique<Container>(GetTypeFunc);
     }
 };
+
+// 任意 Key 类型都应能使用批量导出/淘汰候选接口（OwnedKey 默认取 Key）
+TEST_F(TestMmcMetaContainerLRU, GenericIntKeyBatchInterfaces)
+{
+    auto GetTypeFunc = [](const int &) -> MediaType { return MEDIA_DRAM; };
+    MmcMetaContainerLRU<int, int> intContainer(GetTypeFunc);
+    ASSERT_EQ(intContainer.Insert(7, 700), MMC_OK);
+    ASSERT_EQ(intContainer.Insert(8, 800), MMC_OK);
+
+    std::vector<int> keys;
+    intContainer.GetAllKeys(keys);
+    EXPECT_EQ(keys.size(), 2U);
+
+    auto candidates = intContainer.GetEvictCandidateKeys(MEDIA_DRAM, 2U);
+    EXPECT_EQ(candidates.size(), 2U);
+
+    std::map<int, int> matched;
+    intContainer.IterateIf([](const int &, const int &) { return true; }, matched);
+    EXPECT_EQ(matched.size(), 2U);
+
+    std::vector<int> toErase{7};
+    EXPECT_EQ(intContainer.EraseIfEmptyBatch(toErase, [](const int &) { return true; }), 1U);
+    int value = 0;
+    EXPECT_EQ(intContainer.Get(7, value), MMC_UNMATCHED_KEY);
+}
 
 TEST_F(TestMmcMetaContainerLRU, InsertAndGet)
 {

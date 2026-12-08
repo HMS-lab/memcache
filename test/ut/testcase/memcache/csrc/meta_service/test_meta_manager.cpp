@@ -101,8 +101,8 @@ protected:
         constexpr uint16_t kWatermarkLow = 0;
         std::vector<std::pair<uint16_t, uint16_t>> watermarks(MEDIA_NONE, {kWatermarkLow, kWatermarkLow});
         watermarks[MEDIA_DRAM] = {kWatermarkHigh, kWatermarkLow};
-        auto moveFunc = [&mgr](const std::string &key, const MmcMemObjMetaPtr &object, MediaType media) {
-            return mgr->EvictCallBackFunction(key, object, media);
+        auto moveFunc = [&mgr](const std::string_view &key, const MmcMemObjMetaPtr &object, MediaType media) {
+            return mgr->EvictCallBackFunction(std::string(key), object, media);
         };
         mgr->metaContainer_->MultiLevelElimination(watermarks, {MEDIA_DRAM}, {kWatermarkHigh}, moveFunc);
     }
@@ -1317,8 +1317,8 @@ TEST_F(TestMmcMetaManager, EvictCallback_ReleasesCompletedWriteLease)
         MmcMemMetaDesc descriptor;
         ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, 0}, operateId, 0, descriptor), MMC_OK);
         auto &container = MetaContainer(manager);
-        auto evict = [&manager](const std::string &candidate, const MmcMemObjMetaPtr &object, MediaType media) {
-            return EvictObject(manager, candidate, object, media);
+        auto evict = [&manager](const std::string_view &candidate, const MmcMemObjMetaPtr &object, MediaType media) {
+            return EvictObject(manager, std::string(candidate), object, media);
         };
         EXPECT_EQ(container->EvictDefragTargets({key}, evict, MEDIA_DRAM), 0U);
         MmcMemObjMetaPtr object;
@@ -1353,8 +1353,8 @@ TEST_F(TestMmcMetaManager, EvictCallback_ReleasesCompletedReadLease)
         MmcMemMetaDesc descriptor;
         ASSERT_EQ(manager->Alloc(key, {SIZE_32K, 1, MEDIA_DRAM, {0}, 0}, operateId, 0, descriptor), MMC_OK);
         auto &container = MetaContainer(manager);
-        auto evict = [&manager](const std::string &candidate, const MmcMemObjMetaPtr &object, MediaType media) {
-            return EvictObject(manager, candidate, object, media);
+        auto evict = [&manager](const std::string_view &candidate, const MmcMemObjMetaPtr &object, MediaType media) {
+            return EvictObject(manager, std::string(candidate), object, media);
         };
         ASSERT_EQ(manager->UpdateState(key, dramLoc, MMC_WRITE_OK, operateId), MMC_OK);
         const uint64_t readOperateId = 2;

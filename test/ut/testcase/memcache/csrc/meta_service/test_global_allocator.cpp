@@ -1083,3 +1083,58 @@ TEST_F(TestMmcGlobalAllocator, GetFragmentedRanksOnlyReturnsFragmentedRank)
     LayoutFragmentedBoard(plainAllocator, 0U, false, true);
     EXPECT_TRUE(plainAllocator->GetFragmentedRanks(MEDIA_DRAM, FRAG_SMALL_SIZE).empty());
 }
+
+// rank 状态表（rank 即下标）：读路径无锁，写语义与旧集合实现一致（新增/领取/清除、越界 rank）
+TEST_F(TestMmcGlobalAllocator, RankStateTableSemantics)
+{
+    auto allocator = MmcMakeRef<MmcGlobalAllocator>();
+    ASSERT_NE(allocator, nullptr);
+
+    for (uint32_t rank = 0; rank < 130U; ++rank) {
+        EXPECT_FALSE(allocator->IsDraining(rank));
+        EXPECT_FALSE(allocator->IsUnavailable(rank));
+    }
+
+    // unavailable：首次置位返回 true，重复置位 false，清除后恢复
+    EXPECT_TRUE(allocator->MarkUnavailable(5U));
+    EXPECT_FALSE(allocator->MarkUnavailable(5U));
+    EXPECT_TRUE(allocator->IsUnavailable(5U));
+    allocator->ClearUnavailable(5U);
+    EXPECT_FALSE(allocator->IsUnavailable(5U));
+
+    // draining：批量置位幂等；TryStartDraining 只领取本次新标记的 rank
+    allocator->StartDraining({1U, 2U, 64U});
+    EXPECT_TRUE(allocator->IsDraining(1U));
+    EXPECT_TRUE(allocator->IsDraining(64U));
+    EXPECT_EQ(allocator->TryStartDraining({2U, 3U, 64U}).size(), 1U); // 只有 3 是本次新领到的
+    // 已 unavailable 的 rank 不再作为迁移源
+    EXPECT_TRUE(allocator->MarkUnavailable(9U));
+    EXPECT_TRUE(allocator->TryStartDraining({9U}).empty());
+
+    auto draining = allocator->GetDrainingRanks();
+    EXPECT_EQ(draining.count(1U), 1U);
+    EXPECT_EQ(draining.count(3U), 1U);
+    EXPECT_EQ(draining.count(9U), 0U);
+
+    allocator->StopDraining({1U, 2U, 3U, 64U});
+    EXPECT_FALSE(allocator->IsDraining(1U));
+    EXPECT_FALSE(allocator->IsDraining(64U));
+
+    // 超出 kMaxTrackedRanks 的 rank 不记录状态（打 ERROR），读判定恒为 false
+    constexpr uint32_t kOutOfRangeRank = 5000U;
+    EXPECT_FALSE(allocator->MarkUnavailable(kOutOfRangeRank));
+    EXPECT_FALSE(allocator->IsUnavailable(kOutOfRangeRank));
+}
+
+// 容量按 world_size 一次性建表：容量内可置位，超容量不记录。
+TEST_F(TestMmcGlobalAllocator, RankStateTableCapacity)
+{
+    auto allocator = MmcMakeRef<MmcGlobalAllocator>(1024U);
+    ASSERT_NE(allocator, nullptr);
+    EXPECT_TRUE(allocator->MarkUnavailable(1023U));
+    EXPECT_TRUE(allocator->IsUnavailable(1023U));
+    EXPECT_FALSE(allocator->MarkUnavailable(1024U));
+    EXPECT_FALSE(allocator->IsUnavailable(1024U));
+    allocator->ClearUnavailable(1023U);
+    EXPECT_FALSE(allocator->IsUnavailable(1023U));
+}

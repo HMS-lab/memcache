@@ -552,6 +552,9 @@ void DefineMmcStructModule(py::module_ &m)
                 R"pbdoc(
              Enable or disable high availability deployment.
                 )pbdoc")
+            .def_readwrite("world_size", &mmc_meta_service_config_t::worldSize, R"pbdoc(
+             Cluster world size (number of ranks).
+                )pbdoc")
             .def_property(
                 "log_level",
                 [](const mmc_meta_service_config_t &config) { return MetaLogLevelToString(config.logLevel); },

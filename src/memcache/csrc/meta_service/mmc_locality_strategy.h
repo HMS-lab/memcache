@@ -12,6 +12,7 @@
 #ifndef MEM_FABRIC_MMC_LOCALITY_STRATEGY_H
 #define MEM_FABRIC_MMC_LOCALITY_STRATEGY_H
 
+#include <atomic>
 #include <vector>
 #include <set>
 #include <random>
@@ -37,8 +38,23 @@ using MmcAllocators = std::map<MmcLocation, MmcBlobAllocatorPtr>;
 
 class MmcLocalityStrategy : public MmcReferable {
 public:
+    static bool IsRankExcluded(uint32_t rank, const std::unordered_set<uint32_t> &excludeRanks,
+                               const std::vector<std::atomic<bool>> &drainingFlags,
+                               const std::vector<std::atomic<bool>> &unavailableFlags)
+    {
+        if (excludeRanks.find(rank) != excludeRanks.end()) {
+            return true;
+        }
+        if (rank < drainingFlags.size() && drainingFlags[rank].load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return rank < unavailableFlags.size() && unavailableFlags[rank].load(std::memory_order_relaxed);
+    }
+
     static Result ArrangeLocality(const MmcAllocators &allocators, const AllocOptions &allocReq,
-                                  std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks)
+                                  std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks,
+                                  const std::vector<std::atomic<bool>> &drainingFlags,
+                                  const std::vector<std::atomic<bool>> &unavailableFlags)
     {
         if (allocators.empty()) {
             MMC_LOG_ERROR("Cannot allocate blob, allocators empty");
@@ -49,7 +65,8 @@ public:
             return MMC_ERROR;
         }
         size_t allocatedCount = 0;
-        if (!allocReq.preferredRank_.empty() && excludeRanks.find(allocReq.preferredRank_[0]) == excludeRanks.end()) {
+        if (!allocReq.preferredRank_.empty() &&
+            !IsRankExcluded(allocReq.preferredRank_[0], excludeRanks, drainingFlags, unavailableFlags)) {
             MmcLocation location{};
             location.mediaType_ = static_cast<MediaType>(allocReq.mediaType_);
             location.rank_ = allocReq.preferredRank_[0];
@@ -73,11 +90,13 @@ public:
         tmpAllocReq.numBlobs_ = allocReq.numBlobs_ - allocatedCount;
         tmpAllocReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
 
-        return RandomAssign(allocators, tmpAllocReq, blobs, excludeRanks);
+        return RandomAssign(allocators, tmpAllocReq, blobs, excludeRanks, drainingFlags, unavailableFlags);
     }
 
     static Result LocalFirstAssign(const MmcAllocators &allocators, const AllocOptions &allocReq,
-                                   std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks)
+                                   std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks,
+                                   const std::vector<std::atomic<bool>> &drainingFlags,
+                                   const std::vector<std::atomic<bool>> &unavailableFlags)
     {
         if (allocators.empty()) {
             MMC_LOG_ERROR("Cannot allocate blob, allocators empty");
@@ -89,7 +108,7 @@ public:
         }
         size_t allocatedCount = 0;
         for (const uint32_t rank : allocReq.preferredRank_) {
-            if (excludeRanks.find(rank) != excludeRanks.end()) {
+            if (IsRankExcluded(rank, excludeRanks, drainingFlags, unavailableFlags)) {
                 continue;
             }
             MmcLocation location{};
@@ -168,7 +187,9 @@ public:
     }
 
     static Result RandomAssign(const MmcAllocators &allocators, const AllocOptions &allocReq,
-                               std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks)
+                               std::vector<MmcMemBlobPtr> &blobs, std::unordered_set<uint32_t> &excludeRanks,
+                               const std::vector<std::atomic<bool>> &drainingFlags,
+                               const std::vector<std::atomic<bool>> &unavailableFlags)
     {
         if (allocators.empty()) {
             MMC_LOG_ERROR("Cannot allocate blob, allocators empty");
@@ -205,7 +226,7 @@ public:
         for (size_t i = 0; i < numCandidates; ++i) {
             auto it = first;
             std::advance(it, indices[i]);
-            if (excludeRanks.find(it->first.rank_) != excludeRanks.end()) {
+            if (IsRankExcluded(it->first.rank_, excludeRanks, drainingFlags, unavailableFlags)) {
                 continue;
             }
             MmcMemBlobPtr blob = it->second->Alloc(allocReq.blobSize_);
