@@ -1575,6 +1575,202 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
         }
     }
 
+    return PublishAllocated(key, allocOpt, operateId, leaseTtlMs, tempMetaObj, blobs, objMeta);
+}
+
+namespace {
+
+Result FillAllocatedMetaDesc(const std::string &key, const AllocOptions &allocOpt, uint32_t opRankId, uint32_t opSeq,
+                             const MmcMemObjMetaPtr &metaObj, Result ret, MmcMemMetaDesc &objMeta)
+{
+    if (metaObj == nullptr) {
+        return ret;
+    }
+    const bool isGvaMalloc = (allocOpt.flags_ & ALLOC_FLAGS_GVA_MALLOC_MASK) != 0;
+    if (ret != MMC_OK && !(ret == MMC_DUPLICATED_OBJECT && isGvaMalloc)) {
+        return ret;
+    }
+    std::unique_lock<std::mutex> guard(metaObj->Mutex());
+    if (ret == MMC_DUPLICATED_OBJECT) {
+        for (auto &blob : metaObj->GetBlobs()) {
+            if (blob != nullptr && blob->Type() != MEDIA_SSD) {
+                auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_REPEAT_ALLOC);
+                if (leaseRet != MMC_OK) {
+                    MMC_LOG_WARN("Alloc: grant write lease failed, key=" << key << ", ret=" << leaseRet);
+                }
+            }
+        }
+    }
+    objMeta.prot_ = metaObj->Prot();
+    objMeta.priority_ = metaObj->Priority();
+    objMeta.size_ = metaObj->Size();
+    metaObj->GetBlobsDesc(objMeta.blobs_);
+    objMeta.numBlobs_ = objMeta.blobs_.size();
+    return isGvaMalloc ? MMC_OK : ret;
+}
+
+} // namespace
+
+void MmcMetaManager::AllocBatch(const std::vector<std::string> &keys, const std::vector<AllocOptions> &options,
+    uint64_t operateId, uint64_t leaseTtlMs, std::vector<MmcMemMetaDesc> &metadata, std::vector<Result> &results)
+{
+    metadata.clear();
+    metadata.resize(keys.size());
+    results.assign(keys.size(), MMC_ERROR);
+    if (keys.size() != options.size() || keys.empty()) {
+        return;
+    }
+
+    const uint32_t opRankId = GetRankIdByOperateId(operateId);
+    const uint32_t opSeq = GetSequenceByOperateId(operateId);
+    auto hasBasicValidOption = [&](size_t idx) {
+        return options[idx].blobSize_ > 0 && options[idx].numBlobs_ > 0;
+    };
+
+    // 1-kluczowa sonda prefiksowa: dla paczek bez duplikatów koszt to 1 lekki odczyt (ReadGuard);
+    // gdy keys[0] już istnieje (np. prefix cache), odfiltrowujemy istniejące klucze o poprawnych
+    // opcjach przed alokacją, chroniąc nowe klucze przed fałszywym OOM.
+    std::vector<size_t> allocIndices;
+    std::vector<AllocOptions> allocOptions;
+    const std::vector<AllocOptions> *targetOptions = &options;
+    MmcMemObjMetaPtr probeObj;
+    if (hasBasicValidOption(0) && metaContainer_->Get(keys[0], probeObj) == MMC_OK && probeObj != nullptr) {
+        allocIndices.reserve(keys.size());
+        allocOptions.reserve(keys.size());
+        results[0] = FillAllocatedMetaDesc(keys[0], options[0], opRankId, opSeq, probeObj,
+                                           MMC_DUPLICATED_OBJECT, metadata[0]);
+        for (size_t i = 1; i < keys.size(); ++i) {
+            MmcMemObjMetaPtr existingObj;
+            if (hasBasicValidOption(i) && metaContainer_->Get(keys[i], existingObj) == MMC_OK &&
+                existingObj != nullptr) {
+                results[i] = FillAllocatedMetaDesc(keys[i], options[i], opRankId, opSeq, existingObj,
+                                                   MMC_DUPLICATED_OBJECT, metadata[i]);
+            } else {
+                allocIndices.push_back(i);
+                allocOptions.push_back(options[i]);
+            }
+        }
+        if (allocOptions.empty()) {
+            return;
+        }
+        targetOptions = &allocOptions;
+    }
+
+    auto publishBatchResults = [&](const std::vector<size_t> *indexMap,
+                                   std::vector<std::vector<MmcMemBlobPtr>> &batchBlobs,
+                                   const std::vector<Result> &batchResults) {
+        try {
+            for (size_t j = 0; j < batchResults.size(); ++j) {
+                const size_t origIdx = (indexMap != nullptr) ? (*indexMap)[j] : j;
+                if (batchResults[j] != MMC_OK) {
+                    results[origIdx] = batchResults[j];
+                    continue;
+                }
+                auto object = MmcMakeRef<MmcMemObjMeta>();
+                if (object == nullptr) {
+                    globalAllocator_->Free(batchBlobs[j]);
+                    results[origIdx] = MMC_MALLOC_FAILED;
+                    continue;
+                }
+                results[origIdx] = PublishAllocated(keys[origIdx], options[origIdx], operateId, leaseTtlMs,
+                                                    object, batchBlobs[j], metadata[origIdx]);
+                batchBlobs[j].clear();
+            }
+        } catch (...) {
+            for (auto &pending : batchBlobs) {
+                globalAllocator_->Free(pending);
+            }
+            throw;
+        }
+    };
+
+    std::vector<std::vector<MmcMemBlobPtr>> blobs;
+    std::vector<Result> batchResults;
+    globalAllocator_->AllocBatch(*targetOptions, blobs, batchResults);
+    publishBatchResults(allocIndices.empty() ? nullptr : &allocIndices, blobs, batchResults);
+
+    // Grupowy retry przy fragmentacji po (media, alignedSize) z bezpiecznikiem:
+    // najwyżej 1 synchroniczny AllocWithForceEvict na grupę (lub na docelowy rank przy FORCE_BY_RANK).
+    struct FragGroupKey {
+        MediaType media;
+        uint64_t alignedSize;
+        uint32_t forcedRank; // UINT32_MAX oznacza grupę nie-FORCE_BY_RANK
+        bool operator<(const FragGroupKey &other) const
+        {
+            if (media != other.media) { return media < other.media; }
+            if (alignedSize != other.alignedSize) { return alignedSize < other.alignedSize; }
+            return forcedRank < other.forcedRank;
+        }
+    };
+    std::map<FragGroupKey, std::vector<size_t>> fragGroups;
+    const size_t totalToCheck = allocIndices.empty() ? keys.size() : allocIndices.size();
+    for (size_t j = 0; j < totalToCheck; ++j) {
+        const size_t idx = allocIndices.empty() ? j : allocIndices[j];
+        if (results[idx] == MMC_OK || results[idx] == MMC_DUPLICATED_OBJECT || results[idx] == MMC_MALLOC_FAILED) {
+            continue;
+        }
+        MediaType media = static_cast<MediaType>(options[idx].mediaType_);
+        if (media == MEDIA_NONE) {
+            media = globalAllocator_->GetTopLayerMediumType();
+        }
+        const uint64_t alignedSize = MmcBlobAllocator::AllocSizeAlignUp(options[idx].blobSize_);
+        if (media != MEDIA_NONE && media != MEDIA_SSD && options[idx].blobSize_ > 0 && alignedSize != UINT64_MAX) {
+            uint32_t forcedRank = UINT32_MAX;
+            if ((options[idx].flags_ & 0xFF) == ALLOC_FORCE_BY_RANK) {
+                forcedRank = options[idx].preferredRank_.empty() ? 0U : options[idx].preferredRank_[0];
+            }
+            fragGroups[{media, alignedSize, forcedRank}].push_back(idx);
+        }
+    }
+
+    for (const auto &entry : fragGroups) {
+        const MediaType media = entry.first.media;
+        const auto &group = entry.second;
+        if (!globalAllocator_->IsFragmentation(media, options[group[0]].blobSize_)) {
+            continue;
+        }
+        // Wybieramy reprezentanta o najmniejszym numBlobs_, aby niemożliwe żądanie wieloreplikowe
+        // nie otworzyło bezpiecznika dla prostszych kluczy w tej samej grupie.
+        size_t repPos = 0;
+        for (size_t k = 1; k < group.size(); ++k) {
+            if (options[group[k]].numBlobs_ < options[group[repPos]].numBlobs_) {
+                repPos = k;
+            }
+        }
+
+        const size_t repIdx = group[repPos];
+        results[repIdx] = Alloc(keys[repIdx], options[repIdx], operateId, leaseTtlMs, metadata[repIdx]);
+        if (results[repIdx] != MMC_OK && results[repIdx] != MMC_DUPLICATED_OBJECT) {
+            // Bezpiecznik: ewikcja nie pomogła dla reprezentanta tej grupy — pomijamy resztę.
+            continue;
+        }
+        if (group.size() <= 1) {
+            continue;
+        }
+
+        std::vector<size_t> retryIndices;
+        std::vector<AllocOptions> retryOptions;
+        retryIndices.reserve(group.size() - 1);
+        retryOptions.reserve(group.size() - 1);
+        for (size_t k = 0; k < group.size(); ++k) {
+            if (k == repPos) {
+                continue;
+            }
+            retryIndices.push_back(group[k]);
+            retryOptions.push_back(options[group[k]]);
+        }
+        std::vector<std::vector<MmcMemBlobPtr>> retryBlobs;
+        std::vector<Result> retryResults;
+        globalAllocator_->AllocBatch(retryOptions, retryBlobs, retryResults);
+        publishBatchResults(&retryIndices, retryBlobs, retryResults);
+    }
+}
+
+Result MmcMetaManager::PublishAllocated(const std::string &key, const AllocOptions &allocOpt,
+    uint64_t operateId, uint64_t leaseTtlMs, MmcMemObjMetaPtr tempMetaObj,
+    std::vector<MmcMemBlobPtr> &blobs, MmcMemMetaDesc &objMeta)
+{
+    Result ret = MMC_OK;
     const uint64_t actualLeaseTtlMs = leaseTtlMs == 0 ? defaultTtlMs_.load(std::memory_order_relaxed) : leaseTtlMs;
     MMC_LOG_DEBUG("Alloc key=" << key << ", leaseTtlMs=" << leaseTtlMs
                                << ", defaultTtlMs_=" << defaultTtlMs_.load(std::memory_order_relaxed)
@@ -1595,6 +1791,11 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
     }
 
     ret = metaContainer_->Insert(key, tempMetaObj);
+    if (ret == MMC_OK) {
+        // Od tej chwili bloki należą do opublikowanego obiektu. Wyjątek przy budowie
+        // odpowiedzi nie może zwolnić pamięci, którą inni klienci mogą już widzieć.
+        blobs.clear();
+    }
     if (ret != MMC_OK) {
         globalAllocator_->Free(blobs);
         if (ret != MMC_DUPLICATED_OBJECT) {
@@ -1611,27 +1812,7 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
         }
     }
 
-    if (ret == MMC_OK || (ret == MMC_DUPLICATED_OBJECT && (allocOpt.flags_ & ALLOC_FLAGS_GVA_MALLOC_MASK))) {
-        std::unique_lock<std::mutex> guard(tempMetaObj->Mutex());
-        for (auto &blob : tempMetaObj->GetBlobs()) {
-            if (blob != nullptr && ret == MMC_DUPLICATED_OBJECT && blob->Type() != MEDIA_SSD) {
-                auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_REPEAT_ALLOC);
-                if (leaseRet != MMC_OK) {
-                    MMC_LOG_WARN("Alloc: grant write lease failed, key=" << key << ", ret=" << leaseRet);
-                }
-            }
-        }
-        objMeta.prot_ = tempMetaObj->Prot();
-        objMeta.priority_ = tempMetaObj->Priority();
-        objMeta.size_ = tempMetaObj->Size();
-        tempMetaObj->GetBlobsDesc(objMeta.blobs_);
-        objMeta.numBlobs_ = objMeta.blobs_.size();
-
-        if ((allocOpt.flags_ & ALLOC_FLAGS_GVA_MALLOC_MASK)) {
-            ret = MMC_OK;
-        }
-    }
-    return ret;
+    return FillAllocatedMetaDesc(key, allocOpt, opRankId, opSeq, tempMetaObj, ret, objMeta);
 }
 
 Result MmcMetaManager::UpdateState(const std::string &key, const MmcLocation &loc, const BlobActionResult &actRet,
