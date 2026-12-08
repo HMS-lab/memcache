@@ -12,8 +12,12 @@ nav:
                   - A2 单机: getting_started/tutorials/models/DSV4-Flash+A2单机.md
                   - A2 PD分离: getting_started/tutorials/models/DSV4-Flash+A2-PD分离.md
                   - A3 PD分离（备选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md
+                  - A5 single-node prefill and decode: getting_started/tutorials/models/DSV4-Flash+A5-single-node-PD.md
               - Disaggregated deployment:
                   - A3 PD分离（优选方案）: getting_started/tutorials/models/DSV4-Flash+A3-PD分离（优选方案）.md
+          - DSV4.1-Flash:
+              - Integrated deployment:
+                  - A5 650E dual-node 1P1D: getting_started/tutorials/models/DSV4.1-Flash+A5-650E-dual-node-1P1D.md
           - GLM-4.7:
               - Integrated deployment:
                   - A2 双机混部: getting_started/tutorials/models/GLM-4.7+A2双机混部.md

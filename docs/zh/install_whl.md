@@ -120,24 +120,29 @@ If the package is installed at `/usr/local/lib/python3.11/site-packages`, its co
 > [!NOTE]
 >
 > - MemCache 1.0.x does not include configuration files in the installation directory. Get them from the local [`config/`](../../config/) directory.
-> - MemCache 1.2.x and later wheels include UBSIO disk management by default. The `config` directory contains `mmc-meta.conf`, `mmc-local.conf`, and `ubsio.conf`.
+> - 1.2.X and the above version of the whl package has been compiled by default with the ubsio disk management function, and the config directory contains mmc.conf (a document that covers all of the MetaService, LocalService and SSD scenes), and the UBSIO directly reads the ubsio.* configuration of the file when SSD is enabled.
 
-The runtime configuration files `mmc-meta.conf` (MetaService settings), `mmc-local.conf` (LocalService settings), and `ubsio.conf` (UBSIO/SSD disk management settings) can be stored in any directory.
+When the software is running, the configuration file mmc.conf (MetaService shared with LocalService, covering the integration, separation and all SSD scenarios) can be located in any directory. Separate MetaService and LocalService parameters are still supported, but independent templates are no longer available with packages, and the required configurations need to be removed from mmc.conf.
 
-**It is recommended that these profiles be copied to other directories (e.g./usr/local) to prevent re-installation and overwrite**
+**It is recommended that the configuration file be copied to other directories (e.g./usr/local) to prevent re-installation and overwhelming**
 
-Before running, configure `mmc-meta.conf` and `mmc-local.conf` according to the [configuration reference](./memcache_config.md).
+You can do it before you run. [Profile Description](./memcache_config.md) Configure the profile.
 
 **2. Set environment variables**
 
 Use environment variables to specify the configuration file paths.
 
-- Three configuration files can be placed on any path, using the default installation path as an example. Please change to the actual path.
+- The configuration file can be placed on any path, using the default installation path as an example. Please change to the actual path.
 - Wheels include UBSIO disk management by default. To use SSDs, update the configuration and set this environment variable; see the SSD usage guide.
 
 ```bash
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+# Option 1 (recommended): Use a single shared configuration file.
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+
+# Option 2: Use separate files created from the relevant settings in mmc.conf.
+export MMC_META_CONFIG_PATH=/usr/local/memcache/mmc-meta.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache/mmc-local.conf
 ```
 
 **3. Start MetaService**

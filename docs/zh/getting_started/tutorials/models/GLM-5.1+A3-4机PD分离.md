@@ -48,12 +48,14 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| Independent LocalService | One process per node | `mmc-local-standalone.conf` | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
-| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| MetaService | Select any node | `mmc.conf` (three components shared) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| Independent LocalService | One process per node | `mmc.conf` (three components shared) | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc.conf` (three components shared) | `ock.mmc.meta_service_url`、`MMC_LOCAL_SERVICE_DRAM_SIZE = 0` |
 | Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
-> Note: `ock.mmc.local_service.dram.size` in `mmc-local.conf` on the side of the client (vLLM process) needs to be visiblely set to `0`: the default value for this configuration is not 0, and does not set it to add an additional DRAM to the reasoning process.
+> Note: The reasoning process (VLLM built-in LocalService) requires an environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` to indicate that it does not contribute DRAM, which takes precedence over the configuration file; the independent LocalService process does not set the variable and follows the size of the file.
+>
+> A single file can also be shared when the SSD cache (`ock.mmc.local_service.storage.enabled = true`) is enabled: When the reasoned process is set to `MMC_LOCAL_SERVICE_DRAM_SIZE=0`, the application will automatically close the process's SSD switch, and only the independent LocalService that contributes to DRAM will actually enable SSD.
 
 ## 测试结果总结
 
@@ -139,7 +141,7 @@ Installation of other non-official release versions for direct source compilatio
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下 （通过 pip show memcache_hybrid 查看具体的路径）
+The configuration of MetaService and LocalService is imported from the same `mmc.conf` at startup, and the default profile is in the mmcache whl package config directory (see specific paths by pip show memcache_hybrid).
 
 ```text
 /usr/local/lib/python3.11/site-packages/memcache_hybrid/config
@@ -150,7 +152,7 @@ For a detailed description of the programme, please refer to[MemCache disaggrega
 
 #### 准备 MetaService 配置文件
 
-任选一个节点作为MetaService启动节点，将配置中ock.mmc.meta_service_url、ock.mmc.meta_service.config_store_url修改为节点IP，保存为mmc-meta.conf
+Select any node to be the starting node for MetaService to modify the configuration to the IP of the cock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url and to preserve it as mmc.conf (the three components are the same).
 
 ```ini
 ## IP 需要修改为MetaService启动节点IP
@@ -166,30 +168,11 @@ ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
 ock.mmc.log_level = info
 ```
 
-#### 准备不提供内存的 LocalService 配置文件
+#### The reasoning process no longer prepares the configuration file alone
 
-将如下配置中的IP替换为MetaService节点IP，在每个节点上保存为mmc-local.conf
+The LocalService embedded in the reasoning process shares the `mmc.conf` with the independent LocalService, moving to the environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` to indicate that it does not contribute memory, as specified in the later text of `run_dp_template.sh`.
 
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
-## 超节点内sdma传输为A3典型配置
-ock.mmc.local_service.protocol = device_sdma
-
-## 跟随推理进程启动的LocalService不申请内存
-ock.mmc.local_service.dram.size = 0GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
-```
-
-#### 准备提供内存的 LocalService 配置文件
+#### Add a separate configuration for LocalService
 
 运行[mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/smem/python/memfabric_hybrid/memfabric_hybrid/mem_scan.py)脚本扫描可用的物理内存：
 
@@ -210,25 +193,16 @@ echo 3 > /proc/sys/vm/drop_caches
 
 If it is still small, it may be the memory debris that causes the restoration of the environment.[MemCache Extension A3 Available Memory Space](../../../user_guide/deployment_guide/MemCache扩大A3可用内存空间.md) Upgrade BIOS to expand available memory.
 
-Assuming that at least 600 GB memory is available in the environment as scanned in the previous step, replace IP with MetaService node IP in the following configuration, and save it to mmc-local-standalone.conf for each node.
+Assuming that at least 600 GB memory is available in the environment as scanned in the previous step, replace IP with MetaService node IP in the following configuration and add it to the same `mmc.conf` as a stand-alone LocalService capacity.
 
 ```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
+## Reuse ock.mmc.meta_service.config_store_url from the shared section of mmc.conf.
 
 ## 超节点内sdma传输为A3典型配置
 ock.mmc.local_service.protocol = device_sdma
 
 ## 独立启动的LocalService提供600GB内存
 ock.mmc.local_service.dram.size = 600GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
 ```
 
 More configuration to refer to official documents[MemCache Configs](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/memcache_config.md).
@@ -375,7 +349,8 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -467,7 +442,8 @@ export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -562,7 +538,8 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -655,7 +632,8 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 export PYTHONHASHSEED=0
 
 vllm serve /home/weights/GLM5.1-W8A8 \
@@ -724,8 +702,10 @@ vllm serve /home/weights/GLM5.1-W8A8 \
 1. Adds an environment variable.
 
     ```shell
-    # 导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+    # Import MemCache LocalService profile path (whl package default path, three components shared)
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+    # LocalService, embedded in the reasoning process, does not contribute memory, overwrites the capacity in the configuration file
+    export MMC_LOCAL_SERVICE_DRAM_SIZE=0
     # Sets the PythonHashi function random torrent to ensure that different examples receive the same request and generate the same key
     export PYTHONHASHSEED=0
     ```
@@ -750,8 +730,9 @@ node_p1_ip=141.61.39.235
 node_d0_ip=141.61.39.237
 node_d1_ip=141.61.39.238
 
+# Use port 8010 because MetaService metrics_url already uses port 8000 on this node.
 python load_balance_proxy_server_example.py \
-    --port 8000 \
+    --port 8010 \
     --host 0.0.0.0 \
     --prefiller-hosts \
         $node_p0_ip \
@@ -780,7 +761,8 @@ python load_balance_proxy_server_example.py \
 Raise MetaService metadata management services at the previously selected nodes:
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
+# Set the MemCache configuration path to the file shared with LocalService.
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 
@@ -809,7 +791,8 @@ if __name__ == "__main__":
 At each node, the MemCache independence process was triggered by the following order:
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
+# Share the file with MetaService and inference. Leave MMC_LOCAL_SERVICE_DRAM_SIZE unset to use the configured 600 GB.
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 memcache_standalone.py
 ```
 

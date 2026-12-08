@@ -35,6 +35,8 @@ constexpr uint64_t kLazyDemotedAccessSequence = 0;
 template<typename Key, typename Value>
 class MmcMetaContainerLRU : public MmcMetaContainer<Key, Value> {
 public:
+    using typename MmcMetaContainer<Key, Value>::OwnedKey;
+
     explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc) : getTypeFunc_(getTypeFunc)
     {
         for (size_t i = 0; i < static_cast<size_t>(MEDIA_NONE); ++i) {
@@ -43,31 +45,49 @@ public:
     }
 
     struct EvictionCandidate {
-        Key key;
+        // Candidate Key will take out the container lock (MultiLevelElimination phased) and must have a copy
+        OwnedKey key;
         uint64_t accessSequence;
     };
 
 private:
+    // Only the key(iter->first) pointer in the metaMap_node, no more copy of std::string:
+    // A key is reduced from a copy of two strings (map + chain) to one in the container. unordered_map is a nodal container.
+    // &iter->first remains stable after rehash, and the only time it lapses is when the entry is deleted and stability is therefore dependent on the following non-variant:
+    //   Any deletion path must " remove the watch node of the chain under the lruLock_lock before destroying the Map node".
+    // As a result, the chain nodes visible during the lruLock_reading lock are inescapable and can be safely dequoted.
+    // The above order must be observed when adding the deleted/emptied path (Erase/EraseIfMatch / EraseIfEmpty / EraseAll / EraseIf / ApplyEvictResult is listed here).
+    using LruKeyList = std::list<const Key *>;
     struct ValueLruItem {
         Value value_;
+        // lruiter_ does not point to any chain point when mediaType_ is MEDIA_NONE (SD/transitional) and mediaType_ must be judged first before use
+        typename LruKeyList::iterator lruIter_;
+        // Global sequence number of the last access.
+        uint64_t accessSequence_;
         // 访问时需持有 metaLock_ 写锁，或同时持有 metaLock_ 读锁和 lruLock_。
 	// Access requires holding the write lock for metaLock_, or holding both the read lock for metaLock_ and the lruLock_.
         MediaType mediaType_;
-        typename std::list<Key>::iterator lruIter_;
-        // 最后一次被访问 的全局顺序号
-	// Global sequence number of the last access
-        uint64_t accessSequence_;
         // Lazy-deletion flag: true means this entry is in the lazy suffix, awaiting priority eviction in FIFO order.
         bool lazy_ = false;
+
+        // The order of membership is deliberately value/iter/seq/media/lazy, with two 1 byte fields assembled at the end,
+        // 7B fill: sizeof 48B - > 40B after MediaType_and lazy_.
+        // The unordered_map node therefore requests 80B - > 72B, which falls into the 72-usable / 80B-chunk slot, 16B per key.
+        // The order of construction parameters is consistent with the existing call point ValueLruItem {value, mediaType,}, seq}
+        // Avoids an initialization of a position that is wrong when members are rearranged.
+        ValueLruItem() = default;
+        ValueLruItem(const Value &value, MediaType mediaType, typename LruKeyList::iterator lruIter, uint64_t seq)
+            : value_(value), lruIter_(lruIter), accessSequence_(seq), mediaType_(mediaType)
+        {}
     };
     std::unordered_map<Key, ValueLruItem> metaMap_;
-    std::list<Key> lruLists_[MEDIA_NONE];
+    LruKeyList lruLists_[MEDIA_NONE];
     // Lazy-suffix entry count for each memory medium; corresponds exactly to nodes with lazy_==true in lruLists_.
     size_t lazySuffixCounts_[MEDIA_NONE] = {};
     // First lazy-suffix node per memory medium (most recently Demoted key); end() when no lazy entries exist.
     // The lazy suffix is contiguous; maintaining its boundary makes insertion before it O(1), avoiding repeated
     // std::prev steps.
-    typename std::list<Key>::iterator lazySuffixBegin_[MEDIA_NONE];
+    typename LruKeyList::iterator lazySuffixBegin_[MEDIA_NONE];
     // 保护链表和 LRU 状态；同时加锁时必须先获取 metaLock_，再获取 lruLock_。
     MmcReadWriteLock lruLock_;
     MmcReadWriteLock metaLock_;
@@ -103,13 +123,13 @@ private:
     // When the boundary node leaves the lazy suffix (erase/promote), move the boundary to the next node.
     // The suffix is contiguous, so next is either another lazy entry or end().
     // Caller must hold the lruLock_ write lock and call before the actual erase/splice.
-    void AdvanceLazySuffixBegin(std::list<Key> &lruList, MediaType mediaType, typename std::list<Key>::iterator iter)
+    void AdvanceLazySuffixBegin(LruKeyList &lruList, MediaType mediaType, typename LruKeyList::iterator iter)
     {
         if (iter != lazySuffixBegin_[mediaType]) {
             return;
         }
         auto next = std::next(iter);
-        if (next != lruList.end() && !IsLazySuffixEntry(*next)) {
+        if (next != lruList.end() && !IsLazySuffixEntry(**next)) {
             // Boundary no longer matches the list; let the subsequent reverse-scan fallback rebuild it.
             next = lruList.end();
         }
@@ -119,12 +139,12 @@ private:
     // Fallback: reverse-scan the lazy suffix and correct its count/boundary. Log errors only for inconsistent internal
     // state.
     // Also handles orphan list nodes without map entries, where lazy state is unknown and a full recount is required.
-    typename std::list<Key>::iterator ScanLazySuffixBoundary(std::list<Key> &lruList, MediaType mediaType)
+    typename LruKeyList::iterator ScanLazySuffixBoundary(LruKeyList &lruList, MediaType mediaType)
     {
         const size_t previousCount = lazySuffixCounts_[mediaType];
         size_t lazyCount = 0;
         auto insertPos = lruList.end();
-        for (auto rit = lruList.rbegin(); rit != lruList.rend() && IsLazySuffixEntry(*rit); ++rit) {
+        for (auto rit = lruList.rbegin(); rit != lruList.rend() && IsLazySuffixEntry(**rit); ++rit) {
             insertPos = std::next(rit).base();
             ++lazyCount;
         }
@@ -138,7 +158,7 @@ private:
     }
 
     // Erase the lruLists_ node and update lazy count/boundary; MEDIA_NONE means the entry is not in any list.
-    void EraseLruEntry(MediaType mediaType, bool wasLazy, typename std::list<Key>::iterator iter)
+    void EraseLruEntry(MediaType mediaType, bool wasLazy, typename LruKeyList::iterator iter)
     {
         if (mediaType == MEDIA_NONE) {
             return;
@@ -193,21 +213,16 @@ public:
             MMC_LOG_ERROR("Failed to Insert, no medium registered. ");
             return MMC_ERROR;
         }
-        if (blobType != MEDIA_SSD) {
-            lruLists_[blobType].push_front(key);
-        }
-        ValueLruItem lruItem{value, blobType != MEDIA_SSD ? blobType : MEDIA_NONE,
-                             blobType != MEDIA_SSD ? lruLists_[blobType].begin() : lruLists_[MEDIA_NONE].end(),
-                             NextAccessSequence()};
+        const MediaType storedType = (blobType != MEDIA_SSD) ? blobType : MEDIA_NONE;
 
-        // insert into map
-        auto ret = metaMap_.emplace(key, lruItem);
-        if (ret.second) {
-            return MMC_OK;
+        // Map first and chain: The chain point is & Mapiter->first, pointing to objects that must exist first.
+        // The entrance has been locked in the same metalock_write to find unhit, emplace will be successful and no back-rolling path will be available
+        auto mapIter = metaMap_.emplace(key, ValueLruItem{value, storedType, {}, NextAccessSequence()}).first;
+        if (storedType != MEDIA_NONE) {
+            lruLists_[storedType].push_front(&mapIter->first);
+            mapIter->second.lruIter_ = lruLists_[storedType].begin();
         }
-        EraseLruEntry(lruItem.mediaType_, false, lruItem.lruIter_);
-        MMC_LOG_ERROR("Fail to insert " << key << " into MmcMetaContainer. ErrCode: " << MMC_ERROR);
-        return MMC_ERROR;
+        return MMC_OK;
     }
 
     Result Get(const Key &key, Value &value) override
@@ -238,13 +253,14 @@ public:
         }
         auto valueItem = iter->second;
         value = valueItem.value_;
-        if (metaMap_.erase(key) == 0) {
-            MMC_LOG_ERROR("Failed to erase " << key << " from MmcMetaContainer map. ErrCode: " << MMC_ERROR);
-            return MMC_ERROR;
-        }
+        // Decoding the chain before deleting the map node: chain node saves & iter->first, Map node after destruction of the pointer is staggered (see lruLists_ non-variant comment)
         if (valueItem.mediaType_ != MEDIA_NONE) {
             MmcWriteGuard lruLockGuard(lruLock_);
             EraseLruEntry(valueItem.mediaType_, valueItem.lazy_, valueItem.lruIter_);
+        }
+        if (metaMap_.erase(key) == 0) {
+            MMC_LOG_ERROR("Failed to erase " << key << " from MmcMetaContainer map. ErrCode: " << MMC_ERROR);
+            return MMC_ERROR;
         }
         return MMC_OK;
     }
@@ -262,13 +278,14 @@ public:
             return MMC_UNMATCHED_KEY;
         }
         auto valueItem = iter->second;
-        if (metaMap_.erase(key) == 0) {
-            MMC_LOG_ERROR("EraseIfMatch: failed to erase " << key << " from meta map. ErrCode: " << MMC_ERROR);
-            return MMC_ERROR;
-        }
+        // Remove chains and delete Map nodes (see lruLists_ non-variable comments)
         if (valueItem.mediaType_ != MEDIA_NONE) {
             MmcWriteGuard lruLockGuard(lruLock_);
             EraseLruEntry(valueItem.mediaType_, valueItem.lazy_, valueItem.lruIter_);
+        }
+        if (metaMap_.erase(key) == 0) {
+            MMC_LOG_ERROR("EraseIfMatch: failed to erase " << key << " from meta map. ErrCode: " << MMC_ERROR);
+            return MMC_ERROR;
         }
         return MMC_OK;
     }
@@ -289,12 +306,37 @@ public:
         auto mediaType = iter->second.mediaType_;
         auto lruIter = iter->second.lruIter_;
         const bool wasLazy = iter->second.lazy_;
-        metaMap_.erase(iter);
+        // Decrypt the chain before destroy the Map node (link node & iter->first, see lruLists_ without variable comments)
         if (mediaType != MEDIA_NONE) {
             MmcWriteGuard lruLockGuard(lruLock_);
             EraseLruEntry(mediaType, wasLazy, lruIter);
         }
+        metaMap_.erase(iter);
         return MMC_OK;
+    }
+
+    size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
+                             const std::function<bool(const Value &)> &isEmptyFunc) override
+    {
+        if (keys.empty()) {
+            return 0;
+        }
+        size_t erased = 0;
+        MmcWriteGuard lockGuard(metaLock_);
+        MmcWriteGuard lruLockGuard(lruLock_);
+        for (const auto &key : keys) {
+            auto iter = metaMap_.find(key);
+            if (iter == metaMap_.end() || !isEmptyFunc(iter->second.value_)) {
+                continue;
+            }
+            // Decrypt the chain before destroy the Map node (link node & iter->first, see lruLists_ without variable comments)
+            if (iter->second.mediaType_ != MEDIA_NONE) {
+                EraseLruEntry(iter->second.mediaType_, iter->second.lazy_, iter->second.lruIter_);
+            }
+            metaMap_.erase(iter);
+            ++erased;
+        }
+        return erased;
     }
 
     Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) override
@@ -306,12 +348,13 @@ public:
             removeFunc(pair.first, pair.second.value_);
         }
 
-        metaMap_.clear();
         for (MediaType type = MEDIA_HBM; type != MEDIA_NONE; type = MoveDown(type)) {
             lruLists_[type].clear();
             lazySuffixCounts_[type] = 0;
             lazySuffixBegin_[type] = lruLists_[type].end();
         }
+        // Clean-up before destruction of Map nodes (link node & iter->first; see lruLists_ without variable comments)
+        metaMap_.clear();
         return MMC_OK;
     }
 
@@ -330,23 +373,23 @@ public:
     }
 
     void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
-                   std::map<Key, Value> &matchedValues) override
+                   std::map<OwnedKey, Value> &matchedValues) override
     {
         MmcReadGuard lockGuard(metaLock_);
         for (auto iter = metaMap_.begin(); iter != metaMap_.end();) {
             if (matchFunc(iter->first, iter->second.value_)) {
-                matchedValues.emplace(std::make_pair(iter->first, iter->second.value_));
+                matchedValues.emplace(OwnedKey(iter->first), iter->second.value_);
             }
             ++iter;
         }
     }
 
-    void GetAllKeys(std::vector<Key> &keys) override
+    void GetAllKeys(std::vector<OwnedKey> &keys) override
     {
         MmcReadGuard lockGuard(metaLock_);
         keys.reserve(metaMap_.size());
         for (const auto &pair : metaMap_) {
-            keys.push_back(pair.first);
+            keys.emplace_back(pair.first);
         }
         MMC_LOG_DEBUG("Retrieved all keys, count=" << keys.size());
     }
@@ -366,9 +409,9 @@ public:
         return lruLists_[mediaType].size();
     }
 
-    std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) override
+    std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) override
     {
-        std::vector<Key> keys;
+        std::vector<OwnedKey> keys;
         if (mediaType >= MEDIA_NONE || mediaType == MEDIA_SSD || count == 0) {
             return keys;
         }
@@ -377,7 +420,7 @@ public:
         keys.reserve(std::min(count, lruLists_[mediaType].size()));
         for (auto iter = lruLists_[mediaType].rbegin(); iter != lruLists_[mediaType].rend() && keys.size() < count;
              ++iter) {
-            keys.push_back(*iter);
+            keys.emplace_back(**iter);
         }
         return keys;
     }
@@ -471,7 +514,8 @@ private:
         }
         auto &lruList = lruLists_[iter->second.mediaType_];
         lruList.erase(iter->second.lruIter_);
-        iter->second.lruIter_ = InsertBeforeLazySuffix(lruList, key, iter->second.mediaType_);
+        // Lazy post-insertion key that must take the Map node: input key from caller, life span does not guarantee overlink node
+        iter->second.lruIter_ = InsertBeforeLazySuffix(lruList, &iter->first, iter->second.mediaType_);
         iter->second.lazy_ = true;
         iter->second.accessSequence_ = kLazyDemotedAccessSequence;
         return MMC_OK;
@@ -495,7 +539,8 @@ private:
             iter->second.mediaType_ = MEDIA_NONE;
         }
         if (type != MEDIA_NONE && type != MEDIA_SSD) {
-            lruLists_[type].push_front(key);
+            // Key within Map node must be taken: input key from caller, life span does not guarantee overlink node
+            lruLists_[type].push_front(&iter->first);
             iter->second.mediaType_ = type;
             iter->second.lruIter_ = lruLists_[type].begin();
             iter->second.accessSequence_ = NextAccessSequence();
@@ -541,23 +586,23 @@ public:
             return false;
         }
         auto iter = std::prev(lruLists_[mediaType].end());
-        Key key = *iter;
+        const Key *keyPtr = *iter;
 
         // 1、查找value
-	// 1. Find value
-        auto mapIter = metaMap_.find(key);
+        auto mapIter = metaMap_.find(*keyPtr);
         if (mapIter == metaMap_.end()) {
+            // It's not possible for this branch to be varied by "Clean the chain first, then destroy the Map node"; recalculate by maintaining defensive chains and laziness.
+            // and does not remove the reference to keyPtr (which points to an object that may have been destroyed with the Map node)
             lruLists_[mediaType].erase(iter);
             // Orphan list node without a map entry: lazy state is unknown; recount the suffix to keep counts
             // consistent.
             ScanLazySuffixBoundary(lruLists_[mediaType], mediaType);
-            MMC_LOG_INFO("Key " << key << " not found in MmcMetaContainer.");
+            MMC_LOG_ERROR("EvictOneLeastRecentlyUsed: list node without map entry, dropped. mediaType=" << mediaType);
             return true;
         }
 
         // 2、回调处理并按结果做容器操作（REMOVE/MOVE_DOWN/SKIP）
-	// 2. Handle the callback and perform container operations (REMOVE/MOVE_DOWN/SKIP) based on the result.
-        return ApplyEvictResult(key, mapIter, moveFunc, mediaType);
+        return ApplyEvictResult(*keyPtr, mapIter, moveFunc, mediaType);
     }
 
     void CollectEvictionCandidates(const MediaType mediaType, const uint64_t cutoff, const bool olderOrEqual,
@@ -569,15 +614,15 @@ public:
         MmcReadGuard metaGuard(metaLock_);
         MmcReadGuard lruGuard(lruLock_);
         for (auto keyIter = lruLists_[mediaType].rbegin(); keyIter != lruLists_[mediaType].rend(); ++keyIter) {
-            const auto &key = *keyIter;
-            auto iter = metaMap_.find(key);
+            const Key *keyPtr = *keyIter;
+            auto iter = metaMap_.find(*keyPtr);
             if (iter == metaMap_.end() || iter->second.mediaType_ != mediaType) {
                 continue;
             }
             const bool selected =
                 olderOrEqual ? iter->second.accessSequence_ <= cutoff : iter->second.accessSequence_ > cutoff;
             if (selected) {
-                candidates.push_back({key, iter->second.accessSequence_});
+                candidates.emplace_back(EvictionCandidate{OwnedKey(*keyPtr), iter->second.accessSequence_});
             } else if (olderOrEqual) {
                 // 访问序列号从链表尾部到头部是递增的，因此后面的条目
                 // 不可能再满足这个 cutoff 条件。
@@ -609,8 +654,8 @@ public:
         sequences.reserve(sequences.size() + std::min(limit, lruLists_[mediaType].size()));
         for (auto keyIter = lruLists_[mediaType].rbegin();
              keyIter != lruLists_[mediaType].rend() && sequences.size() < limit; ++keyIter) {
-            const auto &key = *keyIter;
-            auto iter = metaMap_.find(key);
+            const Key *keyPtr = *keyIter;
+            auto iter = metaMap_.find(*keyPtr);
             if (iter != metaMap_.end() && iter->second.mediaType_ == mediaType) {
                 sequences.push_back(iter->second.accessSequence_);
             }
@@ -654,7 +699,8 @@ public:
                 mapIter->second.accessSequence_ == candidate.accessSequence) {
                 auto &lruList = lruLists_[mediaType];
                 if (wasLazy) {
-                    lruList.push_back(candidate.key);
+                    // Backlink pointed to key in Map node; candidate.key belongs to the call square array and does not overwrite the chain node for life
+                    lruList.push_back(&mapIter->first);
                     mapIter->second.lruIter_ = std::prev(lruList.end());
                     // The earliest Demoted key normally returns to the tail; it becomes the boundary only if the suffix
                     // was empty.
@@ -663,7 +709,7 @@ public:
                     }
                     IncreaseLazySuffixCount(mediaType);
                 } else {
-                    mapIter->second.lruIter_ = lruList.insert(lazySuffixBegin_[mediaType], candidate.key);
+                    mapIter->second.lruIter_ = lruList.insert(lazySuffixBegin_[mediaType], &mapIter->first);
                 }
                 mapIter->second.mediaType_ = mediaType;
                 mapIter->second.lazy_ = wasLazy;
@@ -793,24 +839,23 @@ private:
     // For an empty or all-lazy list, insert at tail/head, equivalent to push_back/push_front.
     // Caller must hold metaLock_ for reading and lruLock_ for writing; lazySuffixBegin_ provides O(1) positioning.
     // If boundary and list disagree, reverse-scan and correct them (at worst linear positioning, without misplacement).
-    typename std::list<Key>::iterator InsertBeforeLazySuffix(std::list<Key> &lruList, const Key &key,
-                                                             MediaType mediaType)
+    typename LruKeyList::iterator InsertBeforeLazySuffix(LruKeyList &lruList, const Key *keyPtr, MediaType mediaType)
     {
         auto insertPos = lazySuffixBegin_[mediaType];
         bool boundaryOk = false;
         if (insertPos == lruList.end()) {
             // Without lazy entries, consistency requires an empty list or a non-lazy tail.
-            boundaryOk = lazySuffixCounts_[mediaType] == 0 && (lruList.empty() || !IsLazySuffixEntry(lruList.back()));
+            boundaryOk = lazySuffixCounts_[mediaType] == 0 && (lruList.empty() || !IsLazySuffixEntry(*lruList.back()));
         } else {
             // Boundary must be lazy, and its predecessor must not be lazy.
-            boundaryOk = IsLazySuffixEntry(*insertPos) &&
-                         (insertPos == lruList.begin() || !IsLazySuffixEntry(*std::prev(insertPos)));
+            boundaryOk = IsLazySuffixEntry(**insertPos) &&
+                         (insertPos == lruList.begin() || !IsLazySuffixEntry(**std::prev(insertPos)));
         }
         if (!boundaryOk) {
             insertPos = ScanLazySuffixBoundary(lruList, mediaType);
         }
         ++lazySuffixCounts_[mediaType];
-        auto newIter = lruList.insert(insertPos, key);
+        auto newIter = lruList.insert(insertPos, keyPtr);
         lazySuffixBegin_[mediaType] = newIter;
         return newIter;
     }

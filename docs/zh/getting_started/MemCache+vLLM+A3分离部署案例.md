@@ -41,25 +41,16 @@ Run[mem_scan.py](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/src/sme
 
 It is assumed that at least 600 GB RAMs are available in the environment as scanned in the last step.
 
-In the `mmc-local.conf` used by the inference process, set `ock.mmc.local_service.dram.size` to `0` and add `ock.mmc.local_service.max.dram.size = 1024GB`.
-
-```ini
-# Update the configuration
-ock.mmc.local_service.dram.size = 0GB
-
-# Add the following configuration
-ock.mmc.local_service.max.dram.size = 1024GB
-```
-
-A profile of the reasoning process is then copied for use in the memcache independent process, assuming that it is named " mmc-local-standalone.conf " (which can be named by any name), and that ock.mmc.local_service.dram.size is modified to account for the application of the independent process memory.
+The MetaService, memcache independent processes share the same mmc.conf process, setting ock.mmc.local_service.dram.size in the configuration file as the memory application for the independent process.
 
 ```ini
 # Update the configuration
 ock.mmc.local_service.dram.size = 600GB
-
-# Add the following configuration
-ock.mmc.local_service.max.dram.size = 1024GB
 ```
+
+The reasoning process no longer prepares the configuration file on its own and pulls up with the environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` to indicate that it does not contribute memory (this environment variable has priority over the configuration file); the memcache independent process and MetaService do not set the variable and follow the file 's capacity.
+
+> Note: A single file can also be shared when the SSD cache (`ock.mmc.local_service.storage.enabled = true`) is enabled. After the reasoning process is set to `MMC_LOCAL_SERVICE_DRAM_SIZE=0`, the application will automatically close the process 's SSD switch, and only the independent LocalService that contributes to DRAM will actually enable SSD.
 
 ### 3. Prepare scripts.
 
@@ -88,17 +79,18 @@ if __name__ == "__main__":
 1. First, it pulls the metaservice from the original scheme.
 
     ```shell
-    export MMC_META_CONFIG_PATH=[mmc-meta.conf PATH]
+    export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf  # Replace with the actual path
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
 2. Then pull up the memcache independence process.
 
     ```shell
-    export MMC_LOCAL_CONFIG_PATH="mmc-local-standalone.conf"
+    # Share the file with MetaService and inference. Leave MMC_LOCAL_SERVICE_DRAM_SIZE unset to use the configured capacity.
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf  # Replace with the actual path
     python3 memcache_standalone.py
     ```
 
     **Wait for all nodes to start successfully (see print "Successfully printed memcache.")**
 
-3. Finally, the reasoning process started as it had been.
+3. Finally pulls up the reasoning process using the original method, which also uses `mmc.conf`, and sets up the environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` to indicate that it does not contribute to the memory.

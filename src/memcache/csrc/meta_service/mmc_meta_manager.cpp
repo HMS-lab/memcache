@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -157,12 +158,16 @@ struct BlobClassification {
     MmcMemBlobPtr pendingBlob;
 };
 
-static BlobClassification ClassifyBlobs(const MmcMemObjMetaPtr &objMeta, MmcBlobFilterPtr filter = nullptr)
+static BlobClassification ClassifyBlobs(const MmcMemObjMetaPtr &objMeta, MmcBlobFilterPtr filter = nullptr,
+                                        const std::function<bool(uint32_t)> &skipRank = nullptr)
 {
     BlobClassification result{};
     for (auto &blob : objMeta->GetBlobs(filter)) {
         if (blob == nullptr) {
             continue;
+        }
+        if (skipRank != nullptr && skipRank(blob->Rank())) {
+            continue; // rank no longer available for external reading
         }
         MediaType type = static_cast<MediaType>(blob->Type());
         bool isLowestTier = (MoveDown(type) == MEDIA_NONE);
@@ -250,7 +255,15 @@ Result MmcMetaManager::ResolveAndFillMetaDesc(const std::string &key, uint64_t o
     MMC_LOG_DEBUG("ResolveAndFillMetaDesc key=" << key);
 
     std::unique_lock<std::mutex> guard(memObj->Mutex());
-    auto classified = ClassifyBlobs(memObj, filterPtr);
+    auto classified =
+        ClassifyBlobs(memObj, filterPtr, [this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
+    // Maybe pick the rank that was just marked as unusable while waiting to warm up. Clear it out here.
+    if (classified.upperBlob != nullptr && globalAllocator_->IsUnavailable(classified.upperBlob->Rank())) {
+        classified.upperBlob = nullptr;
+    }
+    if (classified.lowerBlob != nullptr && globalAllocator_->IsUnavailable(classified.lowerBlob->Rank())) {
+        classified.lowerBlob = nullptr;
+    }
     auto selectedBlob = classified.upperBlob;
     auto lowerBlob = classified.lowerBlob;
     auto pendingBlob = classified.pendingBlob;
@@ -416,8 +429,9 @@ void MmcMetaManager::PrepareBatchRewarmBlob(size_t index, uint64_t storageSize, 
         return;
     }
 
-    auto memObj = MmcMakeRef<MmcMemObjMeta>();
-    if (memObj == nullptr || memObj->AddBlob(pendingBlob) != MMC_OK) {
+    auto memObj = NewMemObjMeta(key);
+    // AttachToIndex = false: unpublished objects in transit are not in the index chain and are updated after posting successfully (see AttachLinkedBlobs)
+    if (memObj == nullptr || memObj->AddBlob(pendingBlob, false) != MMC_OK) {
         pendingBlob->UpdateState(key, blobRank, 0, MMC_WRITE_FAIL);
         globalAllocator_->Free(newBlobs);
         MMC_LOG_WARN("Separated rewarm failed to create meta or add blob, key=" << key);
@@ -425,8 +439,13 @@ void MmcMetaManager::PrepareBatchRewarmBlob(size_t index, uint64_t storageSize, 
         return;
     }
 
-    ret = metaContainer_->Insert(key, memObj);
+    ret = metaContainer_->Insert(memObj->Key(), memObj);
     if (ret != MMC_OK) {
+        // Inserting failed path with Alloc: first unify exits and exits to remove blob, avoid meta ⁇ blob two-way strong reference leaks
+        {
+            std::unique_lock<std::mutex> detachGuard(memObj->Mutex());
+            memObj->DetachBlobs(nullptr);
+        }
         pendingBlob->UpdateState(key, blobRank, 0, MMC_WRITE_FAIL);
         globalAllocator_->Free(newBlobs);
         if (metaContainer_->Get(key, existingMeta) == MMC_OK && existingMeta != nullptr) {
@@ -435,6 +454,16 @@ void MmcMetaManager::PrepareBatchRewarmBlob(size_t index, uint64_t storageSize, 
             MMC_LOG_WARN("Separated rewarm meta insert failed, key=" << key << ", ret=" << ret);
             MmcMetaMetricManager::GetInstance().IncrementRewarmFailCounter(blobRank);
         }
+        return;
+    }
+    // Release success: index attached; rank reject chaining and rollback container entries and space when stop
+    ret = memObj->AttachLinkedBlobs();
+    if (ret != MMC_OK) {
+        (void)metaContainer_->EraseIfMatch(memObj->Key(), memObj);
+        pendingBlob->UpdateState(key, blobRank, 0, MMC_WRITE_FAIL);
+        globalAllocator_->Free(newBlobs);
+        MMC_LOG_WARN("Separated rewarm rollback: rank stopped before index attach, key=" << key);
+        MmcMetaMetricManager::GetInstance().IncrementRewarmFailCounter(blobRank);
         return;
     }
 
@@ -507,7 +536,8 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
         return;
     }
 
-    auto classified = ClassifyBlobs(memObj, filterPtr);
+    auto classified =
+        ClassifyBlobs(memObj, filterPtr, [this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
     auto &selectedBlob = classified.upperBlob;
     auto &pendingBlob = classified.pendingBlob;
     auto &lowerBlob = classified.lowerBlob;
@@ -1064,7 +1094,13 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
 
     // Batch-up cold heat: a lock-to-lock treatment of all hits, key-to-key, O(N) sublock application/release
     if (!existKeys.empty()) {
-        metaContainer_->BatchPromote(existKeys);
+        // Packaging key is a non-possession view: here the view points to strings in existKeys, only used during this call
+        std::vector<std::string_view> existKeyViews;
+        existKeyViews.reserve(existKeys.size());
+        for (const auto &existKey : existKeys) {
+            existKeyViews.emplace_back(existKey);
+        }
+        metaContainer_->BatchPromote(existKeyViews);
     }
 
     // 聚合预取：命中的低层介质 key 由同一后台任务按 rank 批量回温。
@@ -1097,15 +1133,15 @@ void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)
     if (!evictCheck_.compare_exchange_strong(expected, true)) {
         return;
     }
-    auto moveFunc = [this](const std::string &key, const MmcMemObjMetaPtr &objMeta,
+    auto moveFunc = [this](std::string_view key, const MmcMemObjMetaPtr &objMeta,
                            MediaType srcMediaType) -> EvictResult {
-        return this->EvictCallBackFunction(key, objMeta, srcMediaType);
+        return this->EvictCallBackFunction(std::string(key), objMeta, srcMediaType);
     };
 
     auto evictFuture = threadPool_->Enqueue(
         [&](const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarksL,
             const std::vector<MediaType> &needEvictListL, const std::vector<uint16_t> &nowMemoryThresholds,
-            const std::function<EvictResult(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType)>
+            const std::function<EvictResult(const std::string_view &key, const MmcMemObjMetaPtr &objMeta, MediaType)>
                 &moveFuncL) {
             metaContainer_->MultiLevelElimination(evictWatermarksL, needEvictListL, nowMemoryThresholds, moveFuncL,
                                                   evictYieldInterval_, evictYieldDurationUs_);
@@ -1419,7 +1455,7 @@ bool MmcMetaManager::BuildDefragBlobIndex(MediaType media, uint32_t rank,
     // Otherwise the IterateIf lock is released and the key in the reference container is suspended.
     std::map<std::string, MmcMemObjMetaPtr> matched;
     metaContainer_->IterateIf(
-        [media, rank](const std::string &, const MmcMemObjMetaPtr &objMeta) -> bool {
+        [media, rank](std::string_view, const MmcMemObjMetaPtr &objMeta) -> bool {
             if (objMeta == nullptr) {
                 return false;
             }
@@ -1518,12 +1554,17 @@ void MmcMetaManager::DefragEvictForRank(MediaType media, MmcLocation loc,
                                        << ", selected consecutive keys: " << targets.size());
 
     // 与 CheckAndEvict 同构：复用 EvictCallBackFunction 做 move-down
-    auto moveFunc = [this](const std::string &key, const MmcMemObjMetaPtr &objMeta,
+    auto moveFunc = [this](std::string_view key, const MmcMemObjMetaPtr &objMeta,
                            MediaType srcMediaType) -> EvictResult {
-        return this->EvictCallBackFunction(key, objMeta, srcMediaType);
+        return this->EvictCallBackFunction(std::string(key), objMeta, srcMediaType);
     };
+    std::vector<std::string_view> targetViews;
+    targetViews.reserve(targets.size());
+    for (const auto &target : targets) {
+        targetViews.emplace_back(target);
+    }
     const size_t evicted =
-        metaContainer_->EvictDefragTargets(targets, moveFunc, media, evictYieldInterval_, evictYieldDurationUs_);
+        metaContainer_->EvictDefragTargets(targetViews, moveFunc, media, evictYieldInterval_, evictYieldDurationUs_);
     const auto freeSegmentsAfter = globalAllocator_->GetFreeSegments(loc);
     const uint64_t afterFragmentedRate = GetDefragWastePercent(freeSegmentsAfter, minUsableBlockSize);
     MMC_LOG_INFO("DefragEvict done: media: " << media << ", rank: " << loc.rank_ << ", targets: " << targets.size()
@@ -1534,7 +1575,7 @@ void MmcMetaManager::DefragEvictForRank(MediaType media, MmcLocation loc,
 Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOpt, uint64_t operateId,
                              uint64_t leaseTtlMs, MmcMemMetaDesc &objMeta)
 {
-    MmcMemObjMetaPtr tempMetaObj = MmcMakeRef<MmcMemObjMeta>();
+    MmcMemObjMetaPtr tempMetaObj = NewMemObjMeta(key);
     if (tempMetaObj == nullptr) {
         MMC_LOG_ERROR("Fail to malloc tempMetaObj");
         return MMC_MALLOC_FAILED;
@@ -1570,8 +1611,23 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
             }
         }
         if (ret != MMC_OK) {
-            MMC_LOG_ERROR("Alloc " << allocOpt.blobSize_ << " failed, ret:" << ret);
+            if (ret == MMC_NOT_ENOUGH_MEMORY) {
+                // Drain/weak capacity is a regular path to try again. The entrance is already in WARN, do not repeat ERRO
+                MMC_LOG_DEBUG("Alloc " << allocOpt.blobSize_ << " failed, ret:" << ret);
+            } else {
+                MMC_LOG_ERROR("Alloc " << allocOpt.blobSize_ << " failed, ret:" << ret);
+            }
             return ret;
+        }
+    }
+
+    // Started: refused to be posted on an unusable rank, immediately returned the occupied space,
+    // Avoiding the "indexing trail and alloc hanging in" and thus eliminating the need for a full-scale bottom-scan.
+    for (const auto &blob : blobs) {
+        if (blob != nullptr && globalAllocator_->IsUnavailable(blob->Rank())) {
+            MMC_LOG_WARN("Alloc rejected: rank " << blob->Rank() << " is unavailable, key=" << key);
+            globalAllocator_->Free(blobs);
+            return static_cast<Result>(MMC_NOT_ENOUGH_MEMORY);
         }
     }
 
@@ -1584,7 +1640,8 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
     for (auto &blob : blobs) {
         blob->SetDefaultLeaseTtlMs(actualLeaseTtlMs);
         MMC_LOG_DEBUG("Blob allocated, key=" << key << ", size=" << blob->Size() << ", rank=" << blob->Rank());
-        tempMetaObj->AddBlob(blob);
+        // AttachToIndex=false:Insert not previously published in index chain (P1 Structural circumvention; see AttachLinkedBlobs)
+        tempMetaObj->AddBlob(blob, false);
         // Establish the write lease before publishing the object to the eviction container.
         auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_ALLOCATED_OK);
         if (leaseRet != MMC_OK) {
@@ -1594,11 +1651,39 @@ Result MmcMetaManager::Alloc(const std::string &key, const AllocOptions &allocOp
         }
     }
 
-    ret = metaContainer_->Insert(key, tempMetaObj);
+    // Release the previous second check: rank during creation may just be marked as not available
+    for (const auto &blob : blobs) {
+        if (blob != nullptr && globalAllocator_->IsUnavailable(blob->Rank())) {
+            MMC_LOG_WARN("Alloc rejected before publish: rank " << blob->Rank() << " is unavailable, key=" << key);
+            {
+                std::unique_lock<std::mutex> detachGuard(tempMetaObj->Mutex());
+                tempMetaObj->DetachBlobs(nullptr);
+            }
+            globalAllocator_->Free(blobs);
+            return static_cast<Result>(MMC_NOT_ENOUGH_MEMORY);
+        }
+    }
+    ret = metaContainer_->Insert(tempMetaObj->Key(), tempMetaObj);
     if (ret != MMC_OK) {
+        // Insertion failed: the attached blob must be removed by a single access point (release reverse index and blob->owner reference) and it is not possible to use a single entry or exit.
+        // Otherwise, the meta ⁇ blob two-way strong reference cannot be decomposed; removed and returned to space
+        {
+            std::unique_lock<std::mutex> detachGuard(tempMetaObj->Mutex());
+            tempMetaObj->DetachBlobs(nullptr);
+        }
         globalAllocator_->Free(blobs);
         if (ret != MMC_DUPLICATED_OBJECT) {
             MMC_LOG_ERROR("Fail to insert " << key << " into MmcMetaContainer. ret:" << ret);
+        }
+    } else {
+        // Release success: The index chain is attached. Attach checks before blob's rank is stopped;
+        // Retrieved chain when stop is refused, where container entries are withdrawn and space returned, avoiding the return of unmounted memory sections.
+        ret = tempMetaObj->AttachLinkedBlobs();
+        if (ret != MMC_OK) {
+            (void)metaContainer_->EraseIfMatch(tempMetaObj->Key(), tempMetaObj);
+            globalAllocator_->Free(blobs);
+            MMC_LOG_ERROR("Alloc rollback: rank stopped before index attach, key=" << key);
+            return ret;
         }
     }
 
@@ -2083,13 +2168,13 @@ Result MmcMetaManager::Remove(const std::string &key, uint32_t flags, RemoveOutc
 
 Result MmcMetaManager::RemoveAll()
 {
-    auto removeFunc = [this](const std::string &key, const MmcMemObjMetaPtr &objMeta) -> void {
+    auto removeFunc = [this](std::string_view key, const MmcMemObjMetaPtr &objMeta) -> void {
         if (objMeta == nullptr) {
             MMC_LOG_ERROR("objMeta is null in RemoveAll for key: " << key);
             return;
         }
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
-        this->PushRemoveList(key, objMeta, nullptr, true);
+        this->PushRemoveList(std::string(key), objMeta, nullptr, true);
     };
 
     MMC_RETURN_ERROR(metaContainer_->EraseAll(removeFunc), "RemoveAll: Fail to erase all from container!");
@@ -2108,7 +2193,11 @@ Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo 
     }
 
     if (blobList.empty()) {
-        return globalAllocator_->Start(loc);
+        ret = globalAllocator_->Start(loc);
+        if (ret == MMC_OK) {
+            globalAllocator_->ClearUnavailable(loc.rank_);
+        }
+        return ret;
     }
     ret = globalAllocator_->BuildFromBlobs(loc, blobList);
     if (ret != MMC_OK) {
@@ -2123,6 +2212,7 @@ Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo 
             return ret;
         }
     }
+    globalAllocator_->ClearUnavailable(loc.rank_);
     return MMC_OK;
 }
 
@@ -2173,6 +2263,16 @@ Result MmcMetaManager::Mount(const std::vector<MmcLocation> &locs,
     return ret;
 }
 
+MmcMemObjMetaPtr MmcMetaManager::NewMemObjMeta(const std::string &key)
+{
+    auto objMeta = MmcMakeRef<MmcMemObjMeta>();
+    if (objMeta != nullptr) {
+        objMeta->SetRankBlobIndex(&blobIndex_);
+        objMeta->SetKey(key);
+    }
+    return objMeta;
+}
+
 Result MmcMetaManager::RebuildMeta(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList)
 {
     Result ret;
@@ -2197,17 +2297,29 @@ Result MmcMetaManager::RebuildMeta(std::vector<std::pair<std::string, MmcMemBlob
             continue;
         }
 
-        objMeta = MmcMakeRef<MmcMemObjMeta>();
-        if (objMeta != nullptr) {
-            ret = objMeta->AddBlob(blobPtr);
+        MmcMemObjMetaPtr newMeta = NewMemObjMeta(key);
+        if (newMeta != nullptr) {
+            ret = newMeta->AddBlob(blobPtr, false); // AttachToIndex = false: to be completed after release, see AttachLinkedBlobs
             if (ret != MMC_OK) {
                 globalAllocator_->Free(blobPtr);
                 MMC_LOG_ERROR("Failed to add blob while rebuilding meta, key: " << key << ", ret: " << ret);
                 return ret;
             }
-            ret = metaContainer_->Insert(key, objMeta);
+            ret = metaContainer_->Insert(newMeta->Key(), newMeta);
             if (ret == MMC_OK) {
+                ret = newMeta->AttachLinkedBlobs();
+                if (ret != MMC_OK) {
+                    (void)metaContainer_->EraseIfMatch(newMeta->Key(), newMeta);
+                    globalAllocator_->Free(blobPtr);
+                    return ret;
+                }
                 continue;
+            }
+            // Inserting a competition failed: first unify the entry and exit to remove the blob (release the reverse index and blob->owner both-directionally).
+            // Allows newMeta to normalise, blobPtr to keep unconnected in order to follow the lower merge path
+            {
+                std::unique_lock<std::mutex> detachGuard(newMeta->Mutex());
+                newMeta->DetachBlobs(nullptr);
             }
         }
 
@@ -2240,7 +2352,114 @@ Result MmcMetaManager::RemoveBlobs(uint32_t rank, MediaType mediaType)
 
     std::atomic<uint64_t> freedBlobs{0};
     std::atomic<uint64_t> erasedKeys{0};
-    auto matchFunc = [this, &filter, &freedBlobs, &erasedKeys](const std::string &key,
+
+    // Along (rank, media) the reverse index chain strip, cost O (the rank number of blobs), no more EraseIf full table scan
+    DrainRankBlobIndex(rank, mediaType, filter, true, freedBlobs, erasedKeys);
+
+    // Scanning without a full surface: rank is not available with the sign at the dry entrance - the new Alloc entrance is refused and rolls back before the channel Alloc is released.
+    // If there are still very few blobs that have crossed the release check, retest the index (O (the runk blob)) instead of O (full table).
+    constexpr uint32_t kResidualRetryTimes = 100;
+    constexpr auto kResidualRetryInterval = std::chrono::milliseconds(10);
+    if (mediaType != MEDIA_SSD) {
+        for (uint32_t i = 0; i < kResidualRetryTimes && globalAllocator_->HasAllocatedBlobs(rank, mediaType); ++i) {
+            std::this_thread::sleep_for(kResidualRetryInterval);
+            DrainRankBlobIndex(rank, mediaType, filter, true, freedBlobs, erasedKeys);
+        }
+        if (globalAllocator_->HasAllocatedBlobs(rank, mediaType)) {
+            MMC_LOG_ERROR("RemoveBlobs: residual allocator space after drain, rank="
+                          << rank << ", media=" << static_cast<int>(mediaType)
+                          << ", in-flight alloc should have been rejected; no full scan performed");
+        }
+    }
+
+    KvEventCleared(rank, mediaType);
+    MMC_LOG_TRACE("Remove blobs for rank=" << rank << ", media=" << static_cast<int>(mediaType) << " done, freedBlobs="
+                                           << freedBlobs.load() << ", erasedKeys=" << erasedKeys.load());
+    return MMC_OK;
+}
+
+void MmcMetaManager::DrainOneBlobOwner(const MmcMemObjMetaPtr &owner, const MmcBlobFilterPtr &filter, bool returnSpace,
+                                       std::atomic<uint64_t> &handledBlobs, std::vector<std::string> &emptyKeys)
+{
+    std::unique_lock<std::mutex> guard(owner->Mutex());
+    // The recognition has been completed within the loc lock.DetachBlobs Inside Unhook is waiting no-op；
+    // If the other routes have been removed, we'll take them to the empty assembly, and they won't be released again.
+    std::vector<MmcMemBlobPtr> detached = owner->DetachBlobs(filter);
+    const bool metaEmpty = (owner->NumBlobs() == 0);
+    const std::string key = owner->Key();
+    guard.unlock();
+
+    if (!detached.empty()) {
+        handledBlobs += detached.size();
+        if (returnSpace) {
+            owner->FinalizeBlobs(key, globalAllocator_, detached, false);
+        } else {
+            // For a dead node, ForceUnmount releases the whole segment. Skip state changes, backup removal, and allocator release.
+            detached.clear();
+        }
+    }
+    if (metaEmpty && !key.empty()) {
+        emptyKeys.push_back(key);
+    }
+}
+
+void MmcMetaManager::FlushEmptyMetaKeys(std::vector<std::string> &emptyKeys, std::atomic<uint64_t> &erasedKeys)
+{
+    if (emptyKeys.empty()) {
+        return;
+    }
+    // The word follows the shard->obj locking order of the object, which corresponds to the EraseIf inside the container; the writing lock is emptied twice.
+    // Avoid newly mounted blobs for the window period to be deleted
+    const auto isEmpty = [](const MmcMemObjMetaPtr &current) -> bool {
+        if (current == nullptr) {
+            return true;
+        }
+        std::unique_lock<std::mutex> innerGuard(current->Mutex());
+        return current->NumBlobs() == 0;
+    };
+    erasedKeys += metaContainer_->EraseIfEmptyBatch(emptyKeys, isEmpty);
+    emptyKeys.clear();
+}
+
+void MmcMetaManager::DrainRankBlobIndex(uint32_t rank, MediaType mediaType, const MmcBlobFilterPtr &filter,
+                                        bool returnSpace, std::atomic<uint64_t> &handledBlobs,
+                                        std::atomic<uint64_t> &erasedKeys)
+{
+    // Batch recognition + batch removal of empty shell: original realization of PeekHead / Unhook (loc lock) + once EraseIfEmpty
+    // (Container writing locks), 25k blob, or 25k sub-container writing locks. Replace with chunk one-time loc locks to remove empty casings by batch.
+    constexpr size_t kDrainChunkSize = 1024;
+    std::vector<MmcMemBlobPtr> blobs;
+    std::vector<MmcMemObjMetaPtr> owners;
+    std::vector<std::string> emptyKeys;
+    blobs.reserve(kDrainChunkSize);
+    owners.reserve(kDrainChunkSize);
+    emptyKeys.reserve(kDrainChunkSize);
+
+    while (true) {
+        const size_t claimed = blobIndex_.DetachChunk(rank, mediaType, kDrainChunkSize, blobs, owners);
+        if (claimed == 0) {
+            break;
+        }
+        for (size_t i = 0; i < claimed; ++i) {
+            if (owners[i] == nullptr) {
+                // Defensive: blob on the chain will have an owner to quote, a nududity indicates that the chain's restraints are broken, and the remnants are scanned.
+                MMC_LOG_ERROR("DrainRankBlobIndex: linked blob has null owner, rank=" << rank);
+                continue;
+            }
+            DrainOneBlobOwner(owners[i], filter, returnSpace, handledBlobs, emptyKeys);
+            if (emptyKeys.size() >= kDrainChunkSize) {
+                FlushEmptyMetaKeys(emptyKeys, erasedKeys);
+            }
+        }
+        FlushEmptyMetaKeys(emptyKeys, erasedKeys);
+    }
+    FlushEmptyMetaKeys(emptyKeys, erasedKeys);
+}
+
+void MmcMetaManager::RemoveBlobsScanFallback(const MmcBlobFilterPtr &filter, std::atomic<uint64_t> &freedBlobs,
+                                             std::atomic<uint64_t> &erasedKeys)
+{
+    auto matchFunc = [this, &filter, &freedBlobs, &erasedKeys](std::string_view key,
                                                                const MmcMemObjMetaPtr &objMeta) -> bool {
         if (objMeta == nullptr) {
             MMC_LOG_ERROR("objMeta is null for key:" << key);
@@ -2249,7 +2468,7 @@ Result MmcMetaManager::RemoveBlobs(uint32_t rank, MediaType mediaType)
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
         auto blobs = objMeta->DetachBlobs(filter);
         guard.unlock();
-        objMeta->FinalizeBlobs(key, globalAllocator_, blobs, false);
+        objMeta->FinalizeBlobs(std::string(key), globalAllocator_, blobs, false);
         guard.lock();
         freedBlobs += blobs.size();
         const bool shouldErase = (objMeta->NumBlobs() == 0);
@@ -2262,10 +2481,6 @@ Result MmcMetaManager::RemoveBlobs(uint32_t rank, MediaType mediaType)
     TP_TRACE_BEGIN(TP_MMC_META_REMOVE_BLOBS);
     metaContainer_->EraseIf(matchFunc);
     TP_TRACE_END(TP_MMC_META_REMOVE_BLOBS, MMC_OK);
-    KvEventCleared(rank, mediaType);
-    MMC_LOG_TRACE("Remove blobs for rank=" << rank << ", media=" << static_cast<int>(mediaType) << " done, freedBlobs="
-                                           << freedBlobs.load() << ", erasedKeys=" << erasedKeys.load());
-    return MMC_OK;
 }
 
 Result MmcMetaManager::RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType)
@@ -2282,42 +2497,54 @@ Result MmcMetaManager::RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType
 
     std::atomic<uint64_t> droppedBlobs{0};
     std::atomic<uint64_t> erasedKeys{0};
-    auto matchFunc = [this, &filter, &droppedBlobs, &erasedKeys](const std::string &key,
-                                                                 const MmcMemObjMetaPtr &objMeta) -> bool {
-        if (objMeta == nullptr) {
-            return false;
-        }
-        std::unique_lock<std::mutex> guard(objMeta->Mutex());
-        auto blobs = objMeta->DetachBlobs(filter);
-        guard.unlock();
-        // 死节点：不迁移状态机、不摘备份、不归还分配器（整段随 ForceUnmount 丢弃）
-        droppedBlobs += blobs.size();
-        blobs.clear();
-        guard.lock();
-        const bool shouldErase = (objMeta->NumBlobs() == 0);
-        if (shouldErase) {
-            ++erasedKeys;
-        }
-        return shouldErase;
-    };
 
-    TP_TRACE_BEGIN(TP_MMC_META_REMOVE_BLOBS_DEAD);
-    metaContainer_->EraseIf(matchFunc);
-    TP_TRACE_END(TP_MMC_META_REMOVE_BLOBS_DEAD, MMC_OK);
+    // Same strategy as normal break-up clean-up: go ahead (rank, media) reverse index chain drain, cost O (the rank number of blobs).
+    // Death node does not migrate to the status machine, does not remove backups, does not return the partitioner (the whole section is discarded with ForceUnmount), guaranteed by returnSpace = false
+    DrainRankBlobIndex(rank, mediaType, filter, false, droppedBlobs, erasedKeys);
+
+    // If there are any residuals (and post them over-checked), then there will be no more than the following: no more than an index chain of dead nodes; and if there are any residuals (and post them over-checked), there will be no more than one person in the world.
+    // Do a border retest on the index. Residual space follows ForceUnmount discards and does not leak to the next Mount.
+    constexpr uint32_t kDeadResidueRetryTimes = 100;
+    constexpr auto kDeadResidueRetryInterval = std::chrono::milliseconds(10);
+    for (uint32_t i = 0; i < kDeadResidueRetryTimes && blobIndex_.Count(rank, mediaType) != 0; ++i) {
+        std::this_thread::sleep_for(kDeadResidueRetryInterval);
+        DrainRankBlobIndex(rank, mediaType, filter, false, droppedBlobs, erasedKeys);
+    }
+    const uint64_t drainResidue = blobIndex_.Count(rank, mediaType);
+    if (drainResidue != 0) {
+        MMC_LOG_ERROR("RemoveBlobsForDeadRank: index residue after drain, rank="
+                      << rank << ", media=" << static_cast<int>(mediaType) << ", residue=" << drainResidue
+                      << "; space will be discarded by ForceUnmount, no full scan performed");
+    }
+
     KvEventCleared(rank, mediaType);
+    MMC_LOG_TRACE("Remove blobs for dead rank=" << rank << ", media=" << static_cast<int>(mediaType)
+                                                << " done, droppedBlobs=" << droppedBlobs.load()
+                                                << ", erasedKeys=" << erasedKeys.load());
     return MMC_OK;
 }
 
 Result MmcMetaManager::Unmount(const MmcLocation &loc, bool deadRank)
 {
+    // Unreadable: Alloc arrived thereafter denied at the entrance, distributed unpublished inbound Alloc
+    // Checks and rolls back and forth before posting, ensuring that no new blobs will be posted on the index at the end of the dry.
+    const bool markedByThis = globalAllocator_->MarkUnavailable(loc.rank_);
     Result ret = globalAllocator_->Stop(loc);
     if (ret != MMC_OK) {
+        // Restor this tag when stop failed (e. g. target medium not mounted) to avoid being wrongly shielded from the same runk other media
+        if (markedByThis) {
+            globalAllocator_->ClearUnavailable(loc.rank_);
+        }
         return ret;
     }
     ret = deadRank ? RemoveBlobsForDeadRank(loc.rank_, loc.mediaType_) : RemoveBlobs(loc.rank_, loc.mediaType_);
     const Result removeBlobsRet = ret;
     if (removeBlobsRet != MMC_OK) {
         MMC_LOG_ERROR("Remove blobs failed for loc " << loc << ", ret=" << removeBlobsRet);
+    }
+    const uint64_t indexResidue = blobIndex_.Count(loc.rank_, loc.mediaType_);
+    if (indexResidue != 0) {
+        MMC_LOG_ERROR("Rank blob index residue after RemoveBlobs, loc " << loc << ", residue=" << indexResidue);
     }
     ret = deadRank ? globalAllocator_->ForceUnmount(loc) : globalAllocator_->Unmount(loc);
     if (ret != MMC_OK) {
@@ -2422,20 +2649,45 @@ Result MmcMetaManager::BatchLookupStorage(const std::vector<std::string> &keys, 
     return MMC_OK;
 }
 
-Result MmcMetaManager::CleanSsdBlobs(uint32_t rank)
+Result MmcMetaManager::CleanSsdBlobs(uint32_t rank, bool deadRank)
 {
-    // 未注册 storage 的 rank 不可能持有 SSD blob；RemoveBlobs 内部是 EraseIf 全表扫描，
-    // key 规模大时单次可达数十秒，这里必须短路，否则 0G rank 断链也会扫全表。
+    // Clears the blob in the reverse index for registered SSD rank only.
     if (!IsSsdAvailable(rank)) {
         MMC_LOG_DEBUG("CleanSsdBlobs skip, rank=" << rank << " has no SSD registered");
         return MMC_OK;
     }
-    return RemoveBlobs(rank, MEDIA_SSD);
+    return deadRank ? RemoveBlobsForDeadRank(rank, MEDIA_SSD) : RemoveBlobs(rank, MEDIA_SSD);
 }
 
 nlohmann::json MmcMetaManager::GetAllSegmentInfo() const
 {
     return globalAllocator_->GetAllSegmentInfo();
+}
+
+std::pair<uint64_t, uint64_t> MmcMetaManager::AuditRankBlobIndex()
+{
+    std::atomic<uint64_t> containerBlobs{0};
+    std::map<std::string, MmcMemObjMetaPtr> collected; // Count done within MatchFunc, always return false without collection
+    metaContainer_->IterateIf(
+        [&containerBlobs](std::string_view key, const MmcMemObjMetaPtr &objMeta) -> bool {
+            if (objMeta == nullptr) {
+                MMC_LOG_ERROR("AuditRankBlobIndex: null objMeta for key:" << key);
+                return false;
+            }
+            // As agreed with BuildDefragBlobIndex: Fields of meta in container reading lock must be locked with object (shard ⁇ obj locking order)
+            std::lock_guard<std::mutex> objGuard(objMeta->Mutex());
+            containerBlobs.fetch_add(objMeta->NumBlobs(), std::memory_order_relaxed);
+            return false;
+        },
+        collected);
+    const uint64_t indexBlobs = blobIndex_.TotalCount();
+    const uint64_t containerCount = containerBlobs.load(std::memory_order_relaxed);
+    if (containerCount != indexBlobs) {
+        MMC_LOG_WARN("AuditRankBlobIndex mismatch, containerBlobs="
+                     << containerCount << ", indexBlobs=" << indexBlobs
+                     << " (transient diffs may come from not-yet-inserted temp metas)");
+    }
+    return {containerCount, indexBlobs};
 }
 
 Result MmcMetaManager::PrefetchKeys(const std::vector<std::string> &keys, MediaType srcMedia, MediaType dstMedia,
@@ -2521,19 +2773,18 @@ Result MmcMetaManager::EvictKeys(std::vector<std::string> keys, MediaType srcMed
                                                                                      << ", dstMedia: " << dstMedia);
         return MMC_INVALID_PARAM;
     }
+    // The container Key is string_view: convert the string held in this function to a view (life-cycle over-cover the whole call),
+    // Revert string_view to re-use the EvictCallBackFunction internal after adjusting.
+    std::vector<std::string_view> keyViews;
+    keyViews.reserve(keys.size());
     for (const auto &key : keys) {
-        MmcMemObjMetaPtr objMeta;
-        auto ret = metaContainer_->Get(key, objMeta);
-        if (ret != MMC_OK || objMeta == nullptr) {
-            MMC_LOG_INFO("key not found: " << key << ", EvictKeys() skip");
-            continue;
-        }
-
-        // 先从 DRAM LRU 摘除，防止被自动淘汰并发处理
-        metaContainer_->RemoveFromLru(key, MEDIA_DRAM);
-
-        EvictCallBackFunction(key, objMeta, MEDIA_DRAM);
+        keyViews.emplace_back(key);
     }
+    auto moveFunc = [this](std::string_view key, const MmcMemObjMetaPtr &objMeta, MediaType mediaType) -> EvictResult {
+        return this->EvictCallBackFunction(std::string(key), objMeta, mediaType);
+    };
+    // Expulsion results are applied inside the container lock and the last blob is removed at the same time as the key is removed.
+    metaContainer_->EvictDefragTargets(keyViews, moveFunc, srcMedia);
     return MMC_OK;
 }
 
@@ -2996,7 +3247,7 @@ std::vector<DrainBlobTask> MmcMetaManager::CollectDrainTasks(const std::unordere
 {
     std::map<std::string, MmcMemObjMetaPtr> matched;
     metaContainer_->IterateIf(
-        [&srcRanks](const std::string &, const MmcMemObjMetaPtr &obj) {
+        [&srcRanks](std::string_view, const MmcMemObjMetaPtr &obj) {
             if (obj == nullptr) {
                 return false;
             }
@@ -3677,6 +3928,10 @@ Result MmcMetaManager::RegisterRank(uint32_t rank, const std::string &nodeLabel,
         MMC_LOG_ERROR("RegisterRank invalid rank: " << rank);
         return MMC_INVALID_PARAM;
     }
+    if (rank >= rankCapacity_) {
+        MMC_LOG_ERROR("RegisterRank rejected: rank " << rank << " exceeds rank state table capacity " << rankCapacity_);
+        return MMC_INVALID_PARAM;
+    }
     std::unique_lock<std::shared_mutex> guard(rankRegistryMutex_);
     auto &info = rankRegistry_[rank];
     const std::string oldBackendId = info.backendId;
@@ -3735,6 +3990,7 @@ Result MmcMetaManager::UnregisterRank(uint32_t rank)
     // Freezes the entire registration period of the rank. 0Gwriter has no medium to unmount, and must be unfrozen before the number is returned.
     if (globalAllocator_ != nullptr) {
         globalAllocator_->StopDraining({rank});
+        globalAllocator_->ClearUnavailable(rank);
     }
     MMC_LOG_TRACE("UnregisterRank rank=" << rank << ", node_label=" << it->second.nodeLabel);
     const std::string backendId = it->second.backendId;

@@ -34,7 +34,7 @@
 |--|--|
 | 步骤1：创建vLLM Ascend容器 |拉取vLLM Ascend镜像，创建容器  |
 | 步骤2：安装MemCache |容器内安装MemCache  |
-| 步骤3：拉起MetaService |配置mmc-meta.conf+mmc-local.conf文件，拉起MetaService |
+| Step 3: Pull up MetaService |Configure mmc.conf files (MetaService shared with LocalService), pull up MetaService |
 | 步骤4：拉起开启MemCache特性的vLLM Ascend服务 |拉起命令中，配置相关环境变量并配置开启MemCache |
 
 ### 2.3 detailed deployment operation
@@ -107,9 +107,9 @@ Description of key parameters for container creation:
 `pip install memcache_hybrid`
 Other means of installation available[Install](https://gitcode.com/Ascend/memcache/blob/master/docs/zh/install_whl.md).
 
-#### 2.3.3 configuration file + pull up MetaService service
+#### 2.3.3 Edit the configuration file and start MetaService
 
-MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配置。其中mmc-meta.conf需要在MetaService拉起前完成配置，mmc-local.conf需要在拉起vLLM Ascend前完成配置。
+This programme is for integration deployment.MetaService and LocalService Share a profile `mmc.conf`, the two components point to the same document through their respective environment variables, and the process automatically ignores each other's exclusive configurations.
 
 双机场景，双机使用相同的配置文件内容，并只需要在主机拉起MetaService。
 
@@ -122,23 +122,14 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
 
 2. 创建配置文件：
 
-    mmc-meta.conf配置文件
+    mmc.conf configuration file (MetaService shared with LocalService, configure NPU card numbers and DRAM memory size occupied by MemCache as required)
 
     ```ini
     # 双机场景，在主节点和从节点上，以下IP地址都需配置为主节点的IP地址
-    # 端口号可按需修改，需要同步修改mmc-local.conf，保持一致
+    # Port numbers can be modified as needed to ensure that the three addresses are configured in a consistent manner
     ock.mmc.meta_service_url = tcp://xx.xx.xx.xx:5000
     ock.mmc.meta_service.config_store_url = tcp://xx.xx.xx.xx:6000
     ock.mmc.meta_service.metrics_url = http://xx.xx.xx.xx:8000
-    ock.mmc.log_level = info
-    ```
-
-    mmc-local.conf配置文件，按需配置NPU卡数和MemCache占用的DRAM内存大小。
-
-    ```ini
-    # 以下IP地址，端口号都需和mmc-meta.conf保持一致
-    ock.mmc.meta_service_url = tcp://xx.xx.xx.xx:5000
-    ock.mmc.local_service.config_store_url = tcp://xx.xx.xx.xx:6000
     ock.mmc.log_level = info
 
     # 300I A2场景（单机），配置为host_shm
@@ -155,7 +146,8 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
 3. 拉起metaservice服务（双机部署时，只有主机需要拉起）。
 
     ```python
-    # 使用python脚本方式，拉起metaservice服务
+    # Specify the common profile path and pull up the metaservice service using python scripts
+    export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
     python3 metaservice.py
     ```
 
@@ -178,7 +170,7 @@ MemCache特性有2个配置文件（mmc-meta.conf和mmc-local.conf）需要配�
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
 export VLLM_USE_V1=1
 export ASCEND_RT_VISIBLE_DEVICES=2,3 # 使用的NPU卡号
 export ACL_OP_INIT_MODE=1
@@ -214,14 +206,14 @@ Description of key parameters:
 
 | Parameters | Description |
 |---|---|
-| `MMC_LOCAL_CONFIG_PATH` | Specify the path to the `mmc-local.conf` configuration file |
+| `MMC_LOCAL_CONFIG_PATH` | Specify the `mmc.conf` profile path to share with MetaService |
 | `ASCEND_RT_VISIBLE_DEVICES` | NPU card number for service |
 | `--model` | Model weight path, replace with the actual path |
 | `--kv-transfer-config` | Enables MemCache properties, `kv_connector` uses `AscendStoreConnector`, `backend` is `memcache` |
 
 开启MemCache特性的vLLM Ascend服务，在服务的运行日志中会新增External prefix cache hit rate关键字，用于指示MemCache命中率（优先显存命中，显存未命中而内存命中时，统计此命中率）。
 
-单机多个服务开启MemCache场景，保持mmc-meta.conf和mmc-local.conf文件内容相同，可以只拉起1个MetaService，然后拉起多个推理服务。
+Multiple services open the MemCache scene and multiple services share the same mmc.conf, which can pull up only one MetaService and then multiple reasoning services.
 
 ##### 场景2：双机服务
 
@@ -239,7 +231,7 @@ Description of key parameters:
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
 
 # 可通过ifconfig获得以下参数
 # nic_name为local_ip对应的网卡名，例如enp***，local_ip为当前节点的通信IP
@@ -298,7 +290,7 @@ vllm serve /root/.cache/DeepSeek-V3.1-w8a8-mtp-QuaRot \
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
 
 # 可通过ifconfig获得以下参数
 # nic_name为local_ip对应的网卡名，例如enp***，local_ip为当前节点的通信IP

@@ -35,11 +35,11 @@ typedef struct {
 
     // Meta service start-up url
     // K8s meta service cluster master-standby high availability scenario: ClusterIP address
-    // Non-HA scenario: keep consistent with the same name configuration in mmc-meta.conf
+    // Non-HA scenario: keep consistent with ock.mmc.meta_service_url in the MetaService config file
     char meta_service_url[DISCOVERY_URL_SIZE];
 
     // Config store url, it will automatically modified to PodIP at Pod startup in HA scenario
-    // Keep consistent with the same name configuration in mmc-meta.conf
+    // Keep consistent with ock.mmc.meta_service.config_store_url in the MetaService config file
     char config_store_url[DISCOVERY_URL_SIZE];
 
     // Backend identity for kv_event, e.g. pod IP. If empty, runtime falls back to MMC_LOCAL_SERVICE_BACKEND_ID env var.
@@ -141,6 +141,9 @@ typedef struct {
     // several ranks. Supply a NUL-terminated string of at most PROTOCOL_SIZE - 1 bytes.
     // An empty label falls back to MMC_LOCAL_SERVICE_NODE_LABEL.
     char node_label[PROTOCOL_SIZE];
+
+    // Deployment mode: "in_process"(default), "standalone"
+    char deployment_mode[PROTOCOL_SIZE];
 } local_config;
 
 /**

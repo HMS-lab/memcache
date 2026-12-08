@@ -5,21 +5,21 @@ This Python benchmark helps measure put/get performance for the MemCache memory 
 ## 1. Start the Metadata Service
 
 ```shell
-export MMC_META_CONFIG_PATH=${your config path}/mmc-meta.conf;
+export MMC_META_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start_meta.sh
 ```
 
 ## 2. Write Test Data
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc-local.conf;
+export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start.sh -t write -p 1 -b 16 -s 1048576 -n 100 -w 10 -d 1 -e memcache -l npu
 ```
 
 ## 3. Read Test Data
 
 ```shell
-export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc-local.conf;
+export MMC_LOCAL_CONFIG_PATH=${your config path}/mmc.conf;
 bash bench_start.sh -t read -p 1 -b 16 -s 1048576 -n 100 -d 1 -e memcache -l npu
 ```
 

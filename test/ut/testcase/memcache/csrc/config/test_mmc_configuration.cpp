@@ -11,6 +11,14 @@
 */
 #include "gtest/gtest.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
 #define private public
 #include "mmc_smem_bm_helper.h"
 #include "mmc_configuration.h"
@@ -45,6 +53,7 @@ static local_config CreateLocalConfigWithCurrentDefaults()
     SafeCopy("tcp://127.0.0.1:5000", config.meta_service_url, sizeof(config.meta_service_url));
     SafeCopy("tcp://127.0.0.1:6000", config.config_store_url, sizeof(config.config_store_url));
     SafeCopy("", config.backend_id, sizeof(config.backend_id));
+    SafeCopy("in_process", config.deployment_mode, sizeof(config.deployment_mode));
     SafeCopy("info", config.log_level, sizeof(config.log_level));
     config.world_size = 256UL;
     SafeCopy("host_rdma", config.protocol, sizeof(config.protocol));
@@ -84,6 +93,42 @@ TEST_F(TestMmcConfiguration, NodeLabelBoundaries)
     const auto &key = ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL.first;
     EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, prefix + "y"));
     EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, std::string("a\0b", 3)));
+}
+
+// (a) Discrepancies for independent deployment start-up: agreement to automatically fill host_shm prefix (LocalService consistent with Clarent 's side);
+// Visible configuration host_shm:xx or in_process maintains the original protocol.
+TEST_F(TestMmcConfiguration, StandaloneDeploymentPrefixedProtocol)
+{
+    auto config = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("device_rdma", config.protocol, sizeof(config.protocol));
+    SafeCopy("standalone", config.deployment_mode, sizeof(config.deployment_mode));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.Setup(&config));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_STREQ(serviceConfig.dataOpType, "host_shm:device_rdma");
+
+    mmc_client_config_t clientConfigRes{};
+    clientConfig.GetClientConfig(clientConfigRes);
+    EXPECT_STREQ(clientConfigRes.dataOpType, "host_shm:device_rdma");
+
+    auto explicitConfig = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("host_shm:device_rdma", explicitConfig.protocol, sizeof(explicitConfig.protocol));
+    SafeCopy("standalone", explicitConfig.deployment_mode, sizeof(explicitConfig.deployment_mode));
+    ClientConfig explicitClientConfig;
+    ASSERT_TRUE(explicitClientConfig.Setup(&explicitConfig));
+    mmc_local_service_config_t explicitServiceConfig{};
+    explicitClientConfig.GetLocalServiceConfig(explicitServiceConfig);
+    EXPECT_STREQ(explicitServiceConfig.dataOpType, "host_shm:device_rdma");
+
+    auto inProcessConfig = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("device_rdma", inProcessConfig.protocol, sizeof(inProcessConfig.protocol));
+    ClientConfig inProcessClientConfig;
+    ASSERT_TRUE(inProcessClientConfig.Setup(&inProcessConfig));
+    mmc_local_service_config_t inProcessServiceConfig{};
+    inProcessClientConfig.GetLocalServiceConfig(inProcessServiceConfig);
+    EXPECT_STREQ(inProcessServiceConfig.dataOpType, "device_rdma");
 }
 
 TEST_F(TestMmcConfiguration, ValidateTLSConfigTest)
@@ -517,13 +562,18 @@ TEST_F(TestMmcConfiguration, ParseMemSizeTest)
     ASSERT_EQ(ret, TB_MEM_BYTES);
 }
 
+// Leaving max.dram.size unset uses 3 TiB for the effective LocalService DRAM limit.
 TEST_F(TestMmcConfiguration, MissingMaxDramSizeUsesDefault)
 {
     ClientConfig clientConfig;
     clientConfig.LoadConfigurations();
 
     ASSERT_TRUE(clientConfig.Initialized());
-    ASSERT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE), "1TB");
+    ASSERT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE), "3TB");
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, GB_MEM_BYTES);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, clientConfig.ParseMemSize("3TB"));
 }
 
 TEST_F(TestMmcConfiguration, SetupWithErrorHandlingTest)
@@ -941,6 +991,431 @@ TEST_F(TestMmcConfiguration, RankedOpMetricsIncrementAndAppendBranches)
     std::ostringstream ossEmptyNf;
     metrics.AppendPerRankToStream(ossEmptyNf, "req", "succ", "fail", "");
     EXPECT_FALSE(ossEmptyNf.str().empty());
+}
+
+namespace {
+constexpr uint64_t ONE_GB_BYTES = 1024UL * 1024UL * 1024UL;
+
+std::string WriteSharedConfigFile(const std::string &content)
+{
+    char filePathTemplate[] = "/tmp/mmc_shared_config_test_XXXXXX";
+    int fd = mkstemp(filePathTemplate);
+    if (fd == -1) {
+        return {};
+    }
+    close(fd);
+    const std::string filePath(filePathTemplate);
+    std::ofstream ofs(filePath, std::ios::trunc);
+    if (!ofs.is_open()) {
+        std::remove(filePath.c_str());
+        return {};
+    }
+    ofs << content;
+    ofs.close();
+    return filePath;
+}
+
+// Combining deployed configuration files: also containing configuration items for MetaService and LocalService
+const char *SHARED_CONFIG_CONTENT = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                    "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                    "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                    "ock.mmc.log_level=info\n"
+                                    "ock.mmc.local_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                    "ock.mmc.local_service.protocol=host_rdma\n"
+                                    "ock.mmc.local_service.dram.size=1GB\n";
+} // namespace
+
+// scene: MetaService is shared with LocalService in a configuration file where two configurations exist.
+// Expected: MetaServiceConfig loaded successfully and the MetaService configuration was validated; the LocalService configuration was similarly registered and validated.
+TEST_F(TestMmcConfiguration, MetaConfigValidatesLocalServiceItems)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_HTTP_URL), "http://127.0.0.1:8000");
+    EXPECT_TRUE(metaConfig.IsConfigured("ock.mmc.local_service.dram.size"));
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// Scene: Integration deployment common configuration files are read by LocalService.
+// Expected: ClientConfig loaded successfully and the LocalService configuration was validated; the MetaService configuration was similarly registered and validated.
+TEST_F(TestMmcConfiguration, ClientConfigValidatesMetaServiceItems)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    EXPECT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(std::string(serviceConfig.dataOpType), "host_rdma");
+    EXPECT_EQ(serviceConfig.localDRAMSize, ONE_GB_BYTES);
+    EXPECT_TRUE(clientConfig.IsConfigured("ock.mmc.meta_service.metrics_url"));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: Unknown configuration items (e.g. spelling errors) that do not belong to any component appear in the shared configuration file.
+// It is expected that both processes will fail to load and that the unknown configuration will not be ignored silently.
+TEST_F(TestMmcConfiguration, SharedConfigRejectsUnknownKey)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.unknwon.key=1\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+// Scene: The common configuration file contains a configuration item that is fully deciphered by ubsio.
+// Anticipated: MetaService and LocalService configuration layers are loaded and released successfully and the item is not entered into the configuration;
+//       This key is verified by the ubsio's own parsing configuration, and is not in the scope of verification on the Configuration Layer.
+TEST_F(TestMmcConfiguration, SharedConfigAllowsExternalUbsioKeys)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ubsio.mem.size_in_gbb=1\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.IsConfigured("ubsio.mem.size_in_gbb"));
+    ClientConfig clientConfig;
+    EXPECT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.IsConfigured("ubsio.mem.size_in_gbb"));
+    std::remove(filePath.c_str());
+}
+
+// scene: A key spelling error (dram.szie) for the end component in the shared configuration file, read by MetaService.
+// Expected: The key is no longer " unknown in the peer prefix " after the uniform registration, and MetaService and LocalService have failed to load.
+TEST_F(TestMmcConfiguration, SharedConfigRejectsPeerKeyTypo)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.local_service.dram.szie=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+// Scenario: An error in the type of value taken from the configuration of the end component in the shared configuration file.
+// Anticipated: The bullet item LocalService failed to load on the side MetaService and the item MetaService on the side LocalService.
+TEST_F(TestMmcConfiguration, SharedConfigRejectsPeerKeyWrongType)
+{
+    const std::string badLocal = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=maybe\n";
+    const std::string localPath = WriteSharedConfigFile(badLocal);
+    ASSERT_FALSE(localPath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_FALSE(metaConfig.LoadFromFile(localPath));
+    std::remove(localPath.c_str());
+
+    const std::string badMeta = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.meta.ha.enable=maybe\n";
+    const std::string metaPath = WriteSharedConfigFile(badMeta);
+    ASSERT_FALSE(metaPath.empty());
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(metaPath));
+    std::remove(metaPath.c_str());
+}
+
+// scene: The MetaService configuration value in the shared configuration file exceeds the valid range (evict_threshold_high upper limit 99, document 999).
+// Expected: The type is valid to load success, but ValidateConf reports a range error in both the original host and the opposite process.
+TEST_F(TestMmcConfiguration, SharedConfigValidatesPeerKeyRange)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.evict_threshold_high=999\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: A valid key (net_pool_base for MetaService, storage.size for LocalService) for the end-to-end component appears in the shared configuration file.
+// It is expected that both processes will be able to load success and register these keys (which will not be invalidated for non-registration); and that MetaService side net_pool_base will be effective.
+TEST_F(TestMmcConfiguration, SharedConfigAcceptsPeerOnlyKeys)
+{
+    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.meta_service.net_pool_base=32\n"
+                                                                     "ock.mmc.local_service.storage.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(metaConfig.IsConfigured("ock.mmc.local_service.storage.size"));
+    mmc_meta_service_config_t metaServiceConfig{};
+    metaConfig.GetMetaServiceConfig(metaServiceConfig);
+    EXPECT_EQ(metaServiceConfig.netPoolBase, 32U);
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(clientConfig.IsConfigured("ock.mmc.meta_service.net_pool_base"));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: A separate configuration file containing only the MetaService configuration (old deployment mode) does not contain the required entries for LocalService.
+// Anticipated: MetaService is loaded normally; LocalService has failed to load due to the lack of required entries (protocol/ dram.size).
+//       Indicates that the requirement for end-to-end components is not passed on to this process.
+TEST_F(TestMmcConfiguration, StandaloneMetaOnlyConfigKeepsMustKeysPerComponent)
+{
+    const char *metaOnlyContent = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                  "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                  "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                  "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(metaOnlyContent);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    EXPECT_TRUE(metaConfig.LoadFromFile(filePath));
+    ClientConfig clientConfig;
+    EXPECT_FALSE(clientConfig.LoadFromFile(filePath));
+    std::remove(filePath.c_str());
+}
+
+namespace {
+constexpr uint64_t ONE_TB_BYTES = 1024UL * ONE_GB_BYTES;
+constexpr uint64_t SIX_HUNDRED_GB_BYTES = 600UL * ONE_GB_BYTES;
+
+// Separate deployed shared configuration file: dram.size writes the true capacity of an independent LocalService, and the reasoning process is covered by an environmental variable to 0
+const char *STANDALONE_CONFIG_CONTENT = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                        "ock.mmc.meta_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                        "ock.mmc.meta_service.metrics_url=http://127.0.0.1:8000\n"
+                                        "ock.mmc.log_level=info\n"
+                                        "ock.mmc.local_service.config_store_url=tcp://127.0.0.1:6000\n"
+                                        "ock.mmc.local_service.protocol=device_sdma\n"
+                                        "ock.mmc.local_service.dram.size=600GB\n"
+                                        "ock.mmc.local_service.max.dram.size=1024GB\n";
+} // namespace
+
+// Scene: Separate deployment to share a profile of 600 GB in dram.size, which is independent of LocalService.
+// The reasoning process overwrites its own configuration by MMC_LOCAL_SERVICE_DRAM_SIZE = 0.
+// Expected: Environmental variables take precedence over configuration files, local DRAMSize is covered by 0, local Max DRAMSMize is still 1024GB in the document.
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeEnvOverridesConfigFile)
+{
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "0", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, ONE_TB_BYTES);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// scene: MMC_LOCAL_SERVICE_DRAM_SIZE (original three files/bifile deployment mode) is not set.
+// Expected: dram.size takes the full profile value of 600GB and behaves in line with the changes.
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeKeepsConfigFileValueWithoutEnv)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    EXPECT_EQ(serviceConfig.localMaxDRAMSize, ONE_TB_BYTES);
+    std::remove(filePath.c_str());
+}
+
+// scene: MMC_LOCAL_SERVICE_DRAM_SIZE configured the illicit value.
+// Expected: does not overwrite dram.size, retains 600GB in the configuration file, loads and initializations without interruption.
+TEST_F(TestMmcConfiguration, ClientConfigDramSizeIgnoresInvalidEnv)
+{
+    const std::string filePath = WriteSharedConfigFile(STANDALONE_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "not-a-size", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// Scene: enable SSD separate deployment to share a profile, and the reasoning process covers memory contributions with MMC_LOCAL_SERVICE_DRAM_SIZE = 0,
+// The storage.enabled in the file is still true (opened for independent LocalService).
+// Expected: SSD switches from the reasoning process are constricted to false and local service configuration is validated and the process can be started normally.
+TEST_F(TestMmcConfiguration, ClientConfigZeroDramEnvDisablesStorage)
+{
+    const std::string content = std::string(STANDALONE_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    setenv("MMC_LOCAL_SERVICE_DRAM_SIZE", "0", 1);
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_FALSE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_OK);
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    std::remove(filePath.c_str());
+}
+
+// scene: MMC_LOCAL_SERVICE_DRAM_SIZE is not set, dram.size is not 0 in the file and SSD is open.
+// Expected: storage.enabled to maintain the True in the configuration file, local service configuration validated.
+TEST_F(TestMmcConfiguration, ClientConfigNonzeroDramKeepsStorageEnabled)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string content = std::string(STANDALONE_CONFIG_CONTENT) + "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, SIX_HUNDRED_GB_BYTES);
+    EXPECT_TRUE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_OK);
+    std::remove(filePath.c_str());
+}
+
+// scene: dram.size = 0 is written directly in the configuration file and SSD is activated without setting the environment variable to be covered.
+// Expected: without triggering the logic of condensation of environmental variables, keep illegal combinations and return MMC_INVALID_PARAM at the school examination stage (stock is unchanged).
+TEST_F(TestMmcConfiguration, ClientConfigZeroDramInFileKeepsStorageAndFailsValidation)
+{
+    unsetenv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    const std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n"
+                                "ock.mmc.local_service.protocol=device_sdma\n"
+                                "ock.mmc.local_service.dram.size=0\n"
+                                "ock.mmc.local_service.max.dram.size=1024GB\n"
+                                "ock.mmc.local_service.storage.enabled=true\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    EXPECT_EQ(serviceConfig.localDRAMSize, 0UL);
+    EXPECT_TRUE(serviceConfig.storageEnabled);
+    EXPECT_EQ(ClientConfig::ValidateLocalServiceConfig(serviceConfig), MMC_INVALID_PARAM);
+    std::remove(filePath.c_str());
+}
+
+// Scene: When sharing a profile, thermal loading process needs to be prefixed to the "reverse component".
+// It is anticipated that:MetaServiceConfig Exposure local_service Prefix.ClientConfig Exposure meta with zmq prefix.
+TEST_F(TestMmcConfiguration, ExposesIgnoredConfPrefixes)
+{
+    const std::string filePath = WriteSharedConfigFile(SHARED_CONFIG_CONTENT);
+    ASSERT_FALSE(filePath.empty());
+
+    auto hasPrefix = [](const std::vector<std::string> &prefixes, const std::string &target) {
+        for (const auto &prefix : prefixes) {
+            if (prefix == target) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(hasPrefix(metaConfig.GetIgnoredConfPrefixes(), "ock.mmc.local_service."));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(hasPrefix(clientConfig.GetIgnoredConfPrefixes(), "ock.mmc.zmq."));
+
+    std::remove(filePath.c_str());
+}
+
+// scene: MetaService configuration file omits optional key ock.mmc.meta_service_url.
+// Expected: LoadFromFile returns true and reads the default address tcp://127.0.0.1:5,000, ValidateConf passes (ringback alarm only).
+TEST_F(TestMmcConfiguration, MetaConfigMissingMetaServiceUrlUsesDefault)
+{
+    const std::string filePath = WriteSharedConfigFile("ock.mmc.log_level=info\n");
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), "tcp://127.0.0.1:5000");
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: LocalService/Clint configuration file omits the optional key ock.mmc.meta_service_url.
+// Expected: LoadFromFile returns true (protocol, dram.size configured for this component), ValidateConf passes.
+TEST_F(TestMmcConfiguration, ClientConfigMissingMetaServiceUrlUsesDefault)
+{
+    const std::string filePath = WriteSharedConfigFile("ock.mmc.local_service.protocol=host_rdma\n"
+                                                       "ock.mmc.local_service.dram.size=1GB\n");
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), "tcp://127.0.0.1:5000");
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: meta_service_url configured but missing <cheme> ://prefix (key exists, value format is illegal).
+// Expected: The loading phase is passed (key option, no existential requirement), ValidateConf returns the format error.
+TEST_F(TestMmcConfiguration, MetaServiceUrlInvalidFormatFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=127.0.0.1:5000\n"
+                                "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: meta_service_url is written as an empty value in the file (key exists but the value is empty).
+// Expected: The loading phase is through ValidateConf and values are returned by error, and the address entry of the visible configuration is not allowed to be left empty.
+TEST_F(TestMmcConfiguration, MetaServiceUrlEmptyValueFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=\n"
+                                "ock.mmc.local_service.protocol=host_rdma\n"
+                                "ock.mmc.local_service.dram.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// scene: The port of meta_service_url is less than the verification lower limit (1025).
+// Expected: the loading phase passes and ValidateConf returns a cross-border error at the port.
+TEST_F(TestMmcConfiguration, MetaServiceUrlPortOutOfRangeFailsValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:80\n"
+                                "ock.mmc.log_level=info\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
+}
+
+// Scenario: meta_service_url should not be injured by a new verification error when using a legitimate address (in the form of domain name).
+// Expected: Load with ValidateConf pass.
+TEST_F(TestMmcConfiguration, MetaServiceUrlValidDomainPassesValidation)
+{
+    const std::string content = "ock.mmc.meta_service_url=tcp://localhost:5000\n"
+                                "ock.mmc.log_level=info\n"
+                                "ock.mmc.local_service.protocol=host_rdma\n"
+                                "ock.mmc.local_service.dram.size=1GB\n";
+    const std::string filePath = WriteSharedConfigFile(content);
+    ASSERT_FALSE(filePath.empty());
+    MetaServiceConfig metaConfig;
+    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(metaConfig.ValidateConf().empty());
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
+    EXPECT_TRUE(clientConfig.ValidateConf().empty());
+    std::remove(filePath.c_str());
 }
 
 // SimplePerRankCounter 覆盖递增/递减/查询分支

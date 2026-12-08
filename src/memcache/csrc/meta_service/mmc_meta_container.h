@@ -19,6 +19,8 @@
 #include "mmc_ref.h"
 #include "mmc_thread_pool.h"
 
+#include <string_view>
+
 namespace ock {
 namespace mmc {
 
@@ -27,9 +29,34 @@ enum class MetaLruType : uint32_t {
     SHARDED_LRU = MMC_META_LRU_TYPE_SHARDED_LRU,
 };
 
+/**
+ * @brief metadata container interface.
+ * @tparamKeykey type. Production path uses std::string_view (non-possession, points to the key held inside Value,
+ *              that MmcMemObjMeta::key_) avoids each key saving another string in the container;
+ *              Test/separate use of std::string (possession). Life cycle contracts under non-owner mode:
+ *              The view must point to the internal stable storage of Value (the object may not be revalued/released during its life in the container),
+ *              It is prohibited to point to temporary strings such as the requested parameters.
+ * @tparamValue type.
+ * Note: The interface (GetAllKeys / IterateIf / GetEvictCandidateKeys) that needs to be brought out of the container needs to be returned uniformly
+ *     OwnedKey (std::string copies at Key = std::string_view) is called for safe use outside the container lock.
+ */
+
+// The type that is required for a key outside the container lock: the default follows Key; the non-possession view must be copied into the type of possession.
+template<typename K>
+struct MmcOwnedKey {
+    using type = K;
+};
+
+template<>
+struct MmcOwnedKey<std::string_view> {
+    using type = std::string;
+};
+
 template<typename Key, typename Value>
 class MmcMetaContainer : public MmcReferable {
 public:
+    using OwnedKey = typename MmcOwnedKey<Key>::type;
+
     virtual ~MmcMetaContainer() = default;
     virtual Result Insert(const Key &key, const Value &value) = 0;
     virtual Result Get(const Key &key, Value &value) = 0;
@@ -41,6 +68,11 @@ public:
     // recreated key.
     virtual Result EraseIfMatch(const Key &key, const Value &expected) = 0;
     virtual Result EraseIfEmpty(const Key &key, std::function<bool(const Value &)> isEmptyFunc) = 0;
+    // Batch emptied: Handle multiple keys in a container writing lock (break-of-chain clean-up of the thermal path and avoid a key-by-key extraction lock).
+    // Semantics are equal to each EraseIfEmpty: the word is emptied twice in the writing lock, and the unhit/ non-empty key skips.
+    // @return actually deleted key numbers
+    virtual size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
+                                     const std::function<bool(const Value &)> &isEmptyFunc) = 0;
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
     // Card class parallel pool (ShardLruPool): EraseIf / IterateIf shared and injected by meta manager on start-up;
@@ -52,11 +84,11 @@ public:
     // Note: After the injection of the thread pool, each shard goes through the same time, trackFunc will be called together.
     // The incoming lmbda needs to lock itself if you change the sharing status (reading snapshots only to determine natural safety).
     virtual void IterateIf(std::function<bool(const Key &, const Value &)> matchFunc,
-                           std::map<Key, Value> &matchedValues) = 0;
-    virtual void GetAllKeys(std::vector<Key> &keys) = 0;
+                           std::map<OwnedKey, Value> &matchedValues) = 0;
+    virtual void GetAllKeys(std::vector<OwnedKey> &keys) = 0;
     virtual size_t GetKeyCount() = 0;
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
-    virtual std::vector<Key> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
+    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
     virtual Result Promote(const Key &key) = 0;
     // Batch raising of cold heat: A batch of keyes with a lock to replace the O(N) sublock application/release from key Promote.
     // Batch scenes such as exist/Query (e. g. batch_is_exist) first collect the hit key and then call this interface.

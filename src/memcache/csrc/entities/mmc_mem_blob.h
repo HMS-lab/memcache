@@ -70,6 +70,8 @@ struct MemObjQueryInfo {
 
 class MmcMemBlob;
 using MmcMemBlobPtr = MmcRef<MmcMemBlob>;
+class MmcMemObjMeta;
+class MmcRankBlobIndex;
 
 struct MmcBlobFilter : public MmcReferable {
     uint32_t rank_{UINT32_MAX};
@@ -90,7 +92,26 @@ public:
         : rank_(rank), gva_(gva), size_(size), mediaType_(mediaType), state_(state), allocSize_(allocSize),
           metaLeaseManager_(defaultTtlMs)
     {}
-    ~MmcMemBlob() override = default;
+    ~MmcMemBlob() override;
+
+    /**
+     * @brief whether to hang (rank, media) on the reverse index chain (blob holds own strong references when hanging on).
+     *        Use status judgement only when holding the corresponding loc lock; lock reading inside the lock with DetachChunk
+     *        Comprises a C++ data competition (the object lock cannot synchronize the writing).
+     */
+    bool InRankBlobIndex() const
+    {
+        return rankBlobOwner_ != nullptr;
+    }
+
+    /**
+     * @brief index chain owner meta; nullaptr when unmounted.
+     * The owner of blob on the chain shall survive (see MmcRankBlobIndex on the chain) and be used only for clean-up/ reconciliation and testing.
+     */
+    MmcMemObjMeta *RankBlobOwner() const
+    {
+        return rankBlobOwner_;
+    }
 
     /**
      * @brief Update the state of the blob
@@ -212,6 +233,34 @@ private:
     /**
      * 原则：blob由 MmcMemObjMeta 维护生命周期及锁的保护，不涉及被并发处理的情况
      */
+    friend class MmcRankBlobIndex;
+
+    void SetRankBlobOwner(MmcMemObjMeta *owner)
+    {
+        rankBlobOwner_ = owner;
+    }
+    void SetRankBlobLinks(MmcMemBlob *prev, MmcMemBlob *next)
+    {
+        rankBlobPrev_ = prev;
+        rankBlobNext_ = next;
+    }
+    void SetRankBlobNext(MmcMemBlob *next)
+    {
+        rankBlobNext_ = next;
+    }
+    void SetRankBlobPrev(MmcMemBlob *prev)
+    {
+        rankBlobPrev_ = prev;
+    }
+    MmcMemBlob *RankBlobPrev() const
+    {
+        return rankBlobPrev_;
+    }
+    MmcMemBlob *RankBlobNext() const
+    {
+        return rankBlobNext_;
+    }
+
     const uint32_t rank_;              /* rank id of the blob located */
     const uint64_t gva_;               /* global virtual address */
     const uint64_t size_;              /* data size of the blob */
@@ -222,6 +271,12 @@ private:
     uint32_t flags_{0};                /* bit 0: rewarm flag */
     MmcMetaLeaseManager metaLeaseManager_;
     static const StateTransTable stateTransTable_;
+    /* (rank, media) Two-way chain fields embedded in the reverse index: maintained by MmcRankBlobIndex in Attach/Unhook,
+     * valid only when InRankBlobIndex() is true; not const: hung/extract within blob life cycle */
+    /* Being meta kept alive by a strong ref while linked; reading and writing must have a corresponding loc lock */
+    MmcMemObjMeta *rankBlobOwner_{nullptr};
+    MmcMemBlob *rankBlobPrev_{nullptr}; /* prev blob in the embedded doubly-linked list */
+    MmcMemBlob *rankBlobNext_{nullptr}; /* next blob in the embedded doubly-linked list */
 };
 
 inline uint32_t MmcMemBlob::Rank() const

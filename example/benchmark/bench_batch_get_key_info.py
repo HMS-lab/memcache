@@ -19,11 +19,11 @@ Reports per-worker and aggregated avg / p50 / p99 / per-key / throughput.
 
 Prerequisites:
   1. Start MetaService:
-     export MMC_META_CONFIG_PATH=/path/to/config/mmc-meta.conf
+     export MMC_META_CONFIG_PATH=/path/to/config/mmc.conf
      python -c "from memcache_hybrid import MetaService; MetaService.main()" &
 
   2. Set environment:
-     export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc-local.conf
+     export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc.conf
      source /usr/local/Ascend/ascend-toolkit/set_env.sh
      source /usr/local/memcache_hybrid/set_env.sh
 

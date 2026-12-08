@@ -15,13 +15,14 @@
 #include "mmc_global_allocator.h"
 #include "mmc_meta_metric_manager.h"
 #include "mmc_ptracer.h"
+#include "mmc_rank_blob_index.h"
 
 namespace ock {
 namespace mmc {
 
 static const uint16_t MAX_NUM_BLOB_CHAINS = 5; // to make sure MmcMemObjMeta <= 64 bytes
 
-Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob)
+Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob, bool attachToIndex)
 {
     if (blob == nullptr) {
         MMC_LOG_ERROR("add blob: blob is nullptr");
@@ -42,8 +43,34 @@ Result MmcMemObjMeta::AddBlob(const MmcMemBlobPtr &blob)
         }
     }
     blobs_.emplace_back(blob);
+    // (rank, media) Harmonized import/ exit in reverse index: Default completed with blobs_stroke atoms (the caller already holds the object Mutex);
+    // Create a path in transit AtachToIndex = false, chain delay to release successful AttachLinkedBlobs().
+    // Attach rejected the chain when rank stopped: must roll back blobs_ and return failed, caller (e. g. CopyBlob)
+    // You can return the target space, keep a copy of the source and avoid the loss of the only valid copy after the migration.
+    if (attachToIndex && rankBlobIndex_ != nullptr && !rankBlobIndex_->Attach(this, blob)) {
+        MMC_LOG_ERROR("AddBlob rejected: rank " << blob->Rank() << " stopped, blob: " << blob->GetDesc());
+        blobs_.pop_back();
+        return MMC_NOT_ENOUGH_MEMORY;
+    }
     numBlobs_++;
     size_ = blob->Size();
+    return MMC_OK;
+}
+
+Result MmcMemObjMeta::AttachLinkedBlobs()
+{
+    if (rankBlobIndex_ == nullptr) {
+        return MMC_OK;
+    }
+    std::unique_lock<std::mutex> guard(mutex_);
+    for (const auto &blob : blobs_) {
+        if (blob != nullptr && !rankBlobIndex_->Attach(this, blob)) {
+            // rank stopped: no longer chained, remove the hung blob of this object, caller is responsible for withdrawing container entries and returning space
+            MMC_LOG_ERROR("AttachLinkedBlobs rejected: rank " << blob->Rank() << " stopped, rollback key=" << key_);
+            RemoveBlobs();
+            return MMC_NOT_ENOUGH_MEMORY;
+        }
+    }
     return MMC_OK;
 }
 
@@ -54,6 +81,11 @@ Result MmcMemObjMeta::RemoveBlobs(const MmcBlobFilterPtr &filter, bool revert)
     for (auto iter = blobs_.begin(); iter != blobs_.end();) {
         auto &blob = *iter;
         if ((blob != nullptr) && (blob->MatchFilter(filter) ^ revert)) {
+            // Unified exit and exit removal: with removal of atoms from the blobs_ (the caller already holds the object Mutex);
+            // Unhook, etc., the result is not related to this path (no-op when recognized as broken-chain cleanup)
+            if (rankBlobIndex_ != nullptr) {
+                (void)rankBlobIndex_->Unhook(blob);
+            }
             iter = blobs_.erase(iter);
             numBlobs_--;
         } else {
@@ -88,12 +120,16 @@ void MmcMemObjMeta::FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr 
                                                       << " for key:" << key);
             }
         }
-        // 此步骤如果lease的client num不为零，会等待超时才会返回
-        TP_TRACE_BEGIN(TP_MMC_META_FREE_BLOB_UPDATE_STATE);
-        ret = blobs[i]->UpdateState(key, 0, 0, MMC_REMOVE_START);
-        TP_TRACE_END(TP_MMC_META_FREE_BLOB_UPDATE_STATE, ret);
-        if (ret != MMC_OK) {
-            MMC_LOG_ERROR("remove op, meta update failed:" << ret);
+        // Wait for any outstanding leases before reclaiming the blob.
+        if (blobs[i]->State() == REMOVING) {
+            (void)blobs[i]->IsLeaseExpired();
+        } else {
+            TP_TRACE_BEGIN(TP_MMC_META_FREE_BLOB_UPDATE_STATE);
+            ret = blobs[i]->UpdateState(key, 0, 0, MMC_REMOVE_START);
+            TP_TRACE_END(TP_MMC_META_FREE_BLOB_UPDATE_STATE, ret);
+            if (ret != MMC_OK) {
+                MMC_LOG_ERROR("remove op, meta update failed:" << ret);
+            }
         }
         if (triggerSsdPreFree) {
             MmcMemBlob::SsdPreFree(key, blobs[i]->GetDesc());

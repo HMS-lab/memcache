@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <string>
 
+#include "mmc_logger.h"
 #include "mmc_mem_blob.h"
 #include "mmc_meta_lease_manager.h"
 #include "mmc_montotonic.h"
@@ -30,6 +31,8 @@
 
 namespace ock {
 namespace mmc {
+
+class MmcRankBlobIndex;
 
 class MmcMemObjMeta : public MmcReferable {
 public:
@@ -49,7 +52,23 @@ public:
      *
      * @param blob         [in] blob pointer to be added
      */
-    Result AddBlob(const MmcMemBlobPtr &blob);
+    /**
+     * @brief Add blob to blobs_ and decide whether to mount (rank, media) the index chain in reverse by parameters.
+     * The caller must hold this object Mutex.
+     * @param attachToIndex publishes the meta as the normal path to keep the default fact (completed with blobs_strung atoms);
+     * The path to the construction in transit before the container is inserted (alloc/ return to temperature/ RebuildMeta) is transmitted false, only in blobs_,
+     * The chain is delayed until the successful release of AttachLinkedBlobs() - the structural guarantee "blob  ⁇  its meta has been released",
+     * Breaking the chain cleanup (drain) is unlikely to see unpublished objects, circumvent GVA early recovery with blobs_ and write.
+     */
+    Result AddBlob(const MmcMemBlobPtr &blob, bool attachToIndex = true);
+
+    /**
+     * @brief Attachs blobs in this meta that have been added to the blobs_, but are not chained to the reverse index (self-linked object locks, thorium etc.).
+     * Creating a path in transit must be called after the container Insert has been successfully published; check if the rob's rank has stopped,
+     * When stop is removed and returns MMC_NOT_ENOUGH_MEMORY, the caller withdraws the container entry and returns space.
+     * no-op is not injected into the index.
+     */
+    Result AttachLinkedBlobs();
 
     /**
      * @brief Detach blobs from blobs_ list by filter (caller must hold Mutex)
@@ -120,6 +139,34 @@ public:
 
     MediaType GetBlobType();
 
+    /**
+     * @brief Injection (rank, media) reverse index. It must be called before the first AddBlob;
+     * When not injected, AddBlob / DetachBlobs does not maintain an index and behaviour is consistent with the old version (degraded to full-table scanning clean-up).
+     */
+    void SetRankBlobIndex(MmcRankBlobIndex *rankBlobIndex)
+    {
+        rankBlobIndex_ = rankBlobIndex;
+    }
+
+    /**
+     * @brief logkey(own copy). Broken chain dry clean-up requires a key closing container to delete with FinalizeBlobs.
+     * The packaging points to this string with string_view and is therefore allowed only once before entering: the secondary value releases/rewrites the buffer.
+     * (c) Suspend the stored view in the container, which is directly refused and warned.
+     */
+    void SetKey(const std::string &key)
+    {
+        if (!key_.empty()) {
+            MMC_LOG_ERROR("SetKey rejected: key already set, existing:" << key_ << ", incoming:" << key);
+            return;
+        }
+        key_ = key;
+    }
+
+    const std::string &Key() const
+    {
+        return key_;
+    }
+
     inline std::mutex &Mutex()
     {
         return mutex_;
@@ -171,6 +218,11 @@ private:
     std::mutex mutex_;                    /* must lock before read/write this meta */
     /* Wake concurrent Get() calls for this key on rewarming or state changes. */
     mutable std::condition_variable cv_;
+    /* rankBlobIndex_/key_for (rank, media) additional fields introduced in reverse index:
+     * Key_self-owned copy of the container key - Broken chain strip clean-up at blob before the tail container is removed,
+     * And you can't rely on the life cycle of the key at the container node. */
+    MmcRankBlobIndex *rankBlobIndex_{nullptr}; /* not owned; injected by MmcMetaManager at creation */
+    std::string key_;                          /* own copy of container key, for index-based cleanup */
 };
 
 using MmcMemObjMetaPtr = MmcRef<MmcMemObjMeta>;

@@ -51,6 +51,6 @@ MemFabric uses 2 MB and 1 GB huge pages. The default scan uses 1 GB pages. To sc
 
 1. If more memory is available with 2 MB pages than with 1 GB pages, memory is heavily fragmented. The ZonePageSize mechanism further reduces available memory. Restarting the machine is recommended.
 
-2. Stop processes occupying memory, use `echo 3 > /proc/sys/vm/drop_caches` to drop caches, then use the [separate deployment approach](https://ascend-memcache.readthedocs.io/zh-cn/latest/getting_started/MemCache%2BvLLM%2BA3%E7%8B%AC%E7%AB%8B%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B/) and start memory-pool processes first.
+2. Stop the process holding the memory and run `echo 3 > /proc/sys/vm/drop_caches` to drop the page cache. Follow the [disaggregated deployment guide](https://ascend-memcache.readthedocs.io/zh-cn/latest/getting_started/MemCache%2BvLLM%2BA3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B/) and start the memory pool process first.
 
 3. Upgrade the BIOS according to the [guide to increasing available memory in A3 HCCS deployments](https://ascend-memcache.readthedocs.io/zh-cn/latest/user_guide/deployment_guide/MemCache%E6%89%A9%E5%A4%A7A3%E5%8F%AF%E7%94%A8%E5%86%85%E5%AD%98%E7%A9%BA%E9%97%B4/) for a permanent fix.

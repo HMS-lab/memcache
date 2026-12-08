@@ -83,6 +83,7 @@ On two nodes, the following cataloguing structure is established:
 /home/meta/
 ├── bin
 ├── config
+│   ├── mmc.conf
 │   ├── mmc-local.conf
 │   └── mmc-meta.conf
 ├── lib
@@ -95,17 +96,19 @@ On two nodes, the following cataloguing structure is established:
 
 ### 2.1 配置文件
 
-Copy a profile template to the config directory first (the profile can be obtained by installing a run-off package).
+Copy a profile template to the config directory (the configuration file can be obtained through the installation of a run-off package). The installation package provides only a single `mmc.conf`, and if you want to follow a separate configuration file, a copy can be made from it, and the unused configuration will be ignored by the corresponding component.
 
 ```shell
 bash memfabric_hybrid-1.3.1_linux_aarch64.run  # Replace with the actual path and filename
 bash memcache_hybrid-1.3.1_linux_aarch64.run   # Replace with the actual path and filename
 cp -rf /usr/local/memcache_hybrid/latest/config/* /home/meta/config
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-meta.conf
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-local.conf
 ```
 
 Amend the configuration as follows:
 
-1. **Set up an offcd backend address (core configuration of this programme)**. Change config_store_url from tcp://toetcd://prefix to etcd services deployed in 1.2. Mainly, two MetaService nodes, and all LocalService nodes, config_store_url must point to the same tcd backend.
+1. **Set up an offcd backend address (core configuration of this programme)**. Change config_store_url from tcp://toetcd://prefix to an etcd service deployed in 1.2. Mainly, two MetaService nodes, and config_store_url of all LocalService nodes, must point to the same tcd backend.`mmc.conf`Configure both keys by`ock.mmc.meta_service.config_store_url`Whichever (the inconsistent value will print WARN) and the LocalService will automatically inherit; only the separate local key is required in the separate LocalService configuration file.
 
     mmc-meta.conf（MetaService节点上修改）
 
@@ -237,6 +240,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/memfabric_hybrid/set_env.sh
 source /usr/local/memcache_hybrid/set_env.sh
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/home/meta/lib
+export MMC_LOCAL_CONFIG_PATH=/home/meta/config/mmc-local.conf
 python3 /usr/local/memcache_hybrid/latest/aarch64-linux/script/ha/test-mmc-meta-ha.py > /home/meta/logs/mmc-local.log 2>&1 &
 ```
 
@@ -383,7 +387,7 @@ spec:
         # 其余volumes：请根据节点实际环境补全NPU设备等hostPath挂载
 ```
 
-LocalService客户端以Pod方式部署时，参考test/k8s_deploy目录下的local-pods-demo.yaml，仅要求其挂载的mmc-local.conf中config_store_url已按第2章改为etcd://地址。
+When the LocalService client is deployed on a Pod basis, refer to test/ k8s_deploy 's local-pods-demo.yaml. The mc.conf is first copied as mmc-local.conf (sample is mounted) in section 2.1, and ensure that config_store_url is changed to etcd:// address in accordance with chapter 2.
 
 创建并确认：
 

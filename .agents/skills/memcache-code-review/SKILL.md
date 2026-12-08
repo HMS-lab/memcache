@@ -66,6 +66,19 @@ Use only sources already present in this project:
 - Use `docs/zh/SECURITYNOTE.md` when reviewing changes involving TLS, certificates, private keys, port ranges, runtime users, or file permissions.
 - Do not include unredacted private keys, certificate passwords, tokens, full configuration values, complete environment dumps, or raw cache/shared-memory data in review output.
 
+### 7. Deadlocks and lock ordering
+
+- **Lock hierarchy.** Acquire the outer container or shard lock before the inner object or entry lock. While holding an inner lock, avoid calls that can acquire the outer lock, including indirect calls to `Erase`, `Insert`, `Find`, `Update`, and `Iterate*`. Inspect query implementations to verify their lock mode. For example, `IterateIf` may hold a shard read lock while its callback waits for an object lock. Calling `Erase` with that object lock held can produce an AB-BA deadlock while it waits for the shard write lock.
+- **Conditional callbacks and lock ownership.** Keep the original object alive when changing state across lock levels. Release the object lock before calling a conditional operation such as `EraseIfEmpty`, which takes the shard lock. In the callback, confirm the key still maps to the original object, then acquire its lock and recheck the condition. Hold the object lock through the container mutation. Check normal returns, missing keys, replaced objects, failed conditions, early returns, and exceptions. If the caller requires the object lock on exit and the callback did not acquire it, reacquire it after the shard lock is released. Use the actual ownership state, such as `owns_lock()`, to avoid double locking or missed unlocks, including on exception paths.
+- **Reentry and read-to-write upgrades.** Follow lock acquisition through helpers, virtual functions, and callbacks. Check whether a thread reacquires the same nonrecursive lock or tries to take a shard write lock while holding its read lock. Use the lock instance, object aliases, and the shard associated with the key to identify the lock.
+- **Lock scope and blocking operations.** Review synchronous RPC, network and disk I/O, condition-variable waits without a timeout, `future.get()`, `join()`, and cross-module callbacks. Check which locks a wait releases and whether the awaited thread or callback needs another lock held by the current thread. Move blocking operations outside the lock when possible.
+- **Exit paths and verification.** Prefer RAII lock guards. Check manual `unlock()` and `lock()` along with all early returns, error handling, and exceptions. Flag missing operation stages, redacted keys, or shard identifiers on critical failure paths where those details are needed. Follow the project’s logging macros. Check unit test coverage for scans concurrent with rollback or failure cleanup, replacement of an object under the same key, changing conditions, and lock ownership on return. Use the existing `script/run_ut.sh` entry point to describe the available checks.
+
+**Static review for high-risk lock patterns**
+
+- Search changed functions and their callers for `lock_guard`, `unique_lock`, `shared_lock`, `MmcReadGuard`, `MmcWriteGuard`, `ReadLock`, and `WriteLock`. Identify lock scopes, nested guards, manual unlocks and reacquisitions, and guards passed by reference or moved between functions.
+- Identify container writes, queries, callbacks, and blocking operations inside lock scopes. Follow their implementations and record the lock or shard, lock mode, and call site. Compare lock ordering across scans, rollbacks, and exception cleanup. Report trigger conditions and line numbers. For an AB-BA deadlock, include both call chains and the locks they hold.
+
 ## Output Format
 
 When issues are found, list them in severity order:

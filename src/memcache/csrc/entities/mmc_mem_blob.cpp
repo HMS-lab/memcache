@@ -17,6 +17,15 @@ namespace mmc {
 const StateTransTable MmcMemBlob::stateTransTable_ = BlobStateMachine::GetGlobalTransTable();
 SsdPreFreeHandler MmcMemBlob::ssdPreFreeHandler_ = nullptr;
 
+MmcMemBlob::~MmcMemBlob()
+{
+    if (InRankBlobIndex()) {
+        // Bottom: blob on the chain because it's impossible to get to the structure because of the own reference, which means that the list removes the missing.
+        // Record ERROR to facilitate reconciliation (when the remaining link on the index chain is no longer secure)
+        MMC_LOG_ERROR("MmcMemBlob destroyed while still linked in rank blob index, blob: " << GetDesc());
+    }
+}
+
 void MmcMemBlob::SsdPreFree(const std::string &key, const MmcMemBlobDesc &desc)
 {
     if (ssdPreFreeHandler_ != nullptr && desc.mediaType_ == MEDIA_SSD) {
@@ -50,9 +59,15 @@ Result MmcMemBlob::UpdateState(const std::string &key, uint32_t rankId, uint32_t
         const uint64_t leaseWaitStartMs = ock::dagger::Monotonic::TimeUs() / 1000U;
         auto res = retIter->second.action_(metaLeaseManager_, rankId, operateId);
         if (res == MMC_TIMEOUT) {
-            MMC_LOG_WARN("Lease wait timeout on removal, key:"
-                         << key << ", gva=" << gva_ << ", type=" << mediaType_
-                         << ", waitedMs=" << ock::dagger::Monotonic::TimeUs() / 1000U - leaseWaitStartMs);
+            // The lease is expired (waitedMs=0) to delete the normal path of expired key, down to DEBUG and avoid a synchronisation WARN for each blob
+            const uint64_t waitedMs = ock::dagger::Monotonic::TimeUs() / 1000U - leaseWaitStartMs;
+            if (waitedMs > 0) {
+                MMC_LOG_WARN("Lease wait timeout on removal, key:" << key << ", gva=" << gva_ << ", type=" << mediaType_
+                                                                   << ", waitedMs=" << waitedMs);
+            } else {
+                MMC_LOG_DEBUG("Lease already expired on removal, key:" << key << ", gva=" << gva_
+                                                                       << ", type=" << mediaType_);
+            }
         } else if (res != MMC_OK) {
             MMC_LOG_ERROR("Blob update current state is " << std::to_string(state_) << " by ret(" << std::to_string(ret)
                                                           << ") failed! key=" << key << ", gva=" << gva_

@@ -225,6 +225,8 @@ int MmcMetaServiceProcess::LoadConfig()
     // Record the fixed baseline (initialized config values + built-in defaults)
     // for non-hot-reloadable change reporting.
     SetNonHotReloadableBaseline(configManager.GetAllItems());
+    // Skip peer-component settings during hot reload to avoid spurious warnings.
+    SetIgnoredConfPrefixes(configManager.GetIgnoredConfPrefixes());
     return 0;
 }
 

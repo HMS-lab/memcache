@@ -37,15 +37,16 @@ public:
     Result Start(uint64_t leaseTtl, uint16_t evictThresholdHigh, uint16_t evictThresholdLow,
                  const MmcMetaExtConfig &extConfig = {}, uint32_t evictYieldInterval = 0,
                  uint32_t evictYieldDurationUs = 100, uint32_t lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT,
-                 MetaLruType lruType = MetaLruType::LRU)
+                 MetaLruType lruType = MetaLruType::LRU, uint32_t rankCapacity = MMC_DEFAULT_META_RANK_CAPACITY)
     {
         std::lock_guard<std::mutex> guard(mutex_);
         if (started_) {
             MMC_LOG_TRACE("MmcMetaMgrProxyDefault already started");
             return MMC_OK;
         }
-        metaMangerPtr_ = MmcMakeRef<MmcMetaManager>(leaseTtl, evictThresholdHigh, evictThresholdLow, extConfig,
-                                                    evictYieldInterval, evictYieldDurationUs, lruShardCount, lruType);
+        metaMangerPtr_ =
+            MmcMakeRef<MmcMetaManager>(leaseTtl, evictThresholdHigh, evictThresholdLow, extConfig, evictYieldInterval,
+                                       evictYieldDurationUs, lruShardCount, lruType, rankCapacity);
         if (metaMangerPtr_ == nullptr) {
             MMC_LOG_ERROR("new object failed, probably out of memory");
             return MMC_NEW_OBJECT_FAILED;
@@ -164,9 +165,9 @@ public:
         return ret;
     }
 
-    Result CleanSsdBlobs(uint32_t rank)
+    Result CleanSsdBlobs(uint32_t rank, bool deadRank = false)
     {
-        return metaMangerPtr_->CleanSsdBlobs(rank);
+        return metaMangerPtr_->CleanSsdBlobs(rank, deadRank);
     }
 
     // rank registry: registered rank description for LocalService (node_label / backend_id / medium / story)

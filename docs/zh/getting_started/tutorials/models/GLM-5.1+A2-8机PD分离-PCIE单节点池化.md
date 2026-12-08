@@ -42,8 +42,8 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | One for each node. | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | All nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
+| MetaService | One for each node. | `mmc-p.conf` / `mmc-d.conf` (shared with LocalService) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | All nodes loaded with vLLM process | `mmc-p.conf` / `mmc-d.conf` (shared with MetaService) | `ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
 | Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
 ## 环境说明
@@ -105,40 +105,23 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下。
+The configuration of MetaService, LocalService at startup is imported from the configuration file. For integration deployment, the two components share a configuration file and point to the same document through their respective environmental variables, and the process automatically ignores each other ' s exclusive configuration.
 
 **本案采用了每个节点独立作为一个内存池的方案，每个节点都需要拉起metaservice。**
 
-#### MetaService 配置文件
+#### MemCache profile (MetaService shared with LocalService)
 
-Prepare mmc-meta.conf at all nodes.
+P node `mmc-p.conf`, D node `mmc-d.conf`, change IP to this node IP and adjust memory capacity to the actual situation: P node `dram.size` set to 80GB and D node set to 1GB because there is no data to read and write.
 
 ```ini
-## IP 需要修改为启动节点IP
+## Set this IP address to the address of the current node.
 ock.mmc.meta_service_url = tcp://127.0.0.1:5000
 
-## IP 需要修改为启动节点IP
+## Set this IP address to the address of the current node.
 ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
 ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
-## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
-```
-
-#### LocalService 配置文件
-
-Prepare mmc-local.conf configuration files at each node to adjust memory capacity to the actual situation.
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -261,7 +244,7 @@ export ASCEND_TRANSPORT_PRINT=1
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 
 export PYTHONHASHSEED=0
-export MMC_LOCAL_CONFIG_PATH="/mnt/share/h30028424/config/mmc-local-p.conf"
+export MMC_LOCAL_CONFIG_PATH="/mnt/share/h30028424/config/mmc-p.conf"
 export HCCL_INTRA_ROCE_ENABLE=1
 
 # vllm起服务配置
@@ -372,7 +355,7 @@ export LD_LIBRARY_PATH=/usr/local/python3.11.10/lib:/usr/local/lib:$LD_LIBRARY_P
 #export LD_LIBRARY_PATH=/usr/local/python3.11.10/lib/python3.11/site-packages/mooncake:$LD_LIBRARY_PATH
 
 export PYTHONHASHSEED=0
-export MMC_LOCAL_CONFIG_PATH="/mnt/share/h30028424/config/mmc-local-d.conf"
+export MMC_LOCAL_CONFIG_PATH="/mnt/share/h30028424/config/mmc-d.conf"
 export HCCL_INTRA_ROCE_ENABLE=1
 
 export ACL_OP_INIT_MODE=1
@@ -460,7 +443,7 @@ vllm serve /home/weights/Eco-Tech/GLM-5.1-w8a8c8-MTP/ \
 
 - nic_name: Local card name.
 - Weight path.
-- MMC_LOCAL_CONFIG_PATH: The actual path of the MemCacheLocalService configuration file (mmc-local.conf).
+- MMC_LOCAL_CONFIG_PATH：MetaService and LocalService Shared Profile (P Node) `mmc-p.conf`D nodes `mmc-d.conf`) The actual path.
 
 #### 4.3 请求转发脚本
 
@@ -544,10 +527,10 @@ echo 327680 | sudo tee /proc/sys/vm/nr_hugepages
 
 #### 5.2 在各个节点拉起MetaService元数据管理服务
 
-Raises the MetaService metadata management service at each node, and changes the configuration file path to the actual path.
+Pull up MetaService metadata management services at all nodes, and modify the configuration file path to the common configuration file (P node `mmc-p.conf`, D node `mmc-d.conf`) actually used for this node.
 
 ```shell
-export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/mnt/share/h30028424/config/mmc-p.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

@@ -41,8 +41,8 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | All P/ D nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+| MetaService | Select any node | `mmc.conf` (shared with LocalService) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | All P/ D nodes loaded with vLLM process | `mmc.conf` (shared with MetaService) | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
 | Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
 ## 环境说明
@@ -115,17 +115,17 @@ If it's not possible to install online for network reasons, it can [PyPI·The Py
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-The configuration of MetaService, LocalService at startup is imported from the respective configuration file, the default configuration file is in the memcache whl package config directory (by pip show) memcache_hybrid View the specific path.
+The configuration of MetaService, LocalService at startup is imported from the configuration file. For integration deployment, the two components share a configuration file and point to the same document through their respective environmental variables, and the process automatically ignores each other ' s exclusive configuration.
 
-#### 3.1 MetaService 配置文件
+#### 3.1 MemCache Profile (%1)MetaService and LocalService (Shared)
 
-Select any node to start the node as MetaService, and change the IP from the lock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url to the IP of the node and save it as mmc-meta.conf.
+Select any node to act as the MetaService start node, prepare the same profile `mmc.conf` for each node, change IP from `ock.mmc.meta_service_url` and `ock.mmc.meta_service.config_store_url` to MetaService start node IP, and configure memory capacity according to the actual situation. `ock.mmc.local_service.config_store_url` is compatible with aliases and a separate LocalService configuration file needs to be maintained; LocalService automatically inherits the values of the Meta key when sharing a document.
 
 ```ini
-## IP 需要修改为启动节点IP
+## Use the IP address of the MetaService node.
 ock.mmc.meta_service_url = tcp://127.0.0.1:5000
 
-## IP 需要修改为启动节点IP
+## Use the IP address of the MetaService node.
 ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
@@ -134,24 +134,7 @@ ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
 
-## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
-```
-
-#### 3.2 LocalService 配置文件
-
-Prepare an mmc-local.conf configuration file at each node to modify the IP in lock. mmc.meta_service_url, ock.mmc.local_service.config_store_url to the MetaService startup node IP and configure memory capacity according to the actual situation.
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
- ## 卡侧ROCE网络传输为A2典型配置
+ ## RoCE over the card network is typical for A2.
 ock.mmc.local_service.protocol = device_rdma
 
 ## 每卡申请的内存大小，可根据环境实际内存适当调整
@@ -237,7 +220,7 @@ if __name__ == "__main__":
 
 - nic_name: Use ifconfig to search for card names.
 - Weight path.
-- MMC_LOCAL_CONFIG_PATH: mapcache localservice profile path.
+- MMC_LOCAL_CONFIG_PATH: The configuration file path (`mmc.conf`) shared by MetaService and LocalService.
 - kv_port：对于每个实例必须唯一，如30000、30100等。
 
 **P0**
@@ -271,7 +254,7 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export TASK_QUEUE_ENABLE=1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -370,7 +353,7 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export TASK_QUEUE_ENABLE=1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -468,7 +451,7 @@ export HCCL_BUFFSIZE=1024
 
 export ASCEND_RT_VISIBLE_DEVICES=$1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -574,7 +557,7 @@ export HCCL_BUFFSIZE=1024
 
 export ASCEND_RT_VISIBLE_DEVICES=$1
 
-export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/home/hsy/config/mmc.conf
 export HYBM_RDMA_SWAP_SPACE_SIZE=0
 export PYTHONHASHSEED=0
 
@@ -658,7 +641,7 @@ The previously selected MetaService startup node pulls up the MetaService metada
 
 ```shell
 # 修改为metaservice配置文件路径
-export MMC_META_CONFIG_PATH=/home/hsy/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/home/hsy/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

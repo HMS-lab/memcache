@@ -452,23 +452,22 @@ private:
     const std::vector<std::string> forbiddenWords{".."};
 };
 
-// Generic URL port validation accepts any scheme (tcp/http/https/etcd/...) without parsing userinfo, host,
-// or IPv6 brackets. It reads the port digits after the last colon and checks [minPort, maxPort].
-// Paths or parameters may follow the port. Empty values are allowed for disabled options;
-// each configuration option determines whether a value is required.
+// Common URL Port Validation: Scheme is open (tcp/https/etcd/...) and the middle part (userinfo, host, IPv6 square brackets) does not resolve,
+// Only the last ': 'end number after the string and check if it's in [minPort, maxPort]; the path/parameter is allowed after the port.
+// Allows configuration to be empty (means the item is not enabled); addresses that are left blank (must be filled or visible configuration not be empty) are not allowed to pass on false.
 class VUrlPort : public Validator {
 public:
     static constexpr uint32_t kDefaultMinPort = 1025;
     static constexpr uint32_t kDefaultMaxPort = 65535;
 
     static ValidatorPtr Create(const std::string &name = "", uint32_t minPort = kDefaultMinPort,
-                               uint32_t maxPort = kDefaultMaxPort)
+                               uint32_t maxPort = kDefaultMaxPort, bool allowEmpty = true)
     {
-        return {new (std::nothrow) VUrlPort(name, minPort, maxPort)};
+        return {new (std::nothrow) VUrlPort(name, minPort, maxPort, allowEmpty)};
     }
 
-    VUrlPort(const std::string &name, uint32_t minPort, uint32_t maxPort)
-        : Validator(name), mMinPort(minPort), mMaxPort(maxPort)
+    VUrlPort(const std::string &name, uint32_t minPort, uint32_t maxPort, bool allowEmpty = true)
+        : Validator(name), mMinPort(minPort), mMaxPort(maxPort), mAllowEmpty(allowEmpty)
     {}
 
     ~VUrlPort() override = default;
@@ -484,7 +483,11 @@ public:
         constexpr size_t kSchemeSuffixLen = 3;
 
         if (value.empty()) {
-            return true;
+            if (mAllowEmpty) {
+                return true;
+            }
+            mErrMsg = "Invalid value for <" + mName + ">, it must not be empty.";
+            return false;
         }
 
         const size_t schemePos = value.find(kSchemeSuffix);
@@ -528,6 +531,7 @@ public:
 private:
     uint32_t mMinPort = kDefaultMinPort;
     uint32_t mMaxPort = kDefaultMaxPort;
+    bool mAllowEmpty = true;
 };
 } // namespace mmc
 } // namespace ock

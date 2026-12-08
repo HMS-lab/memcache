@@ -130,11 +130,13 @@ On two nodes, the following cataloguing structure is established:
 
 ### 2.1 配置文件
 
-Copy a profile template to the config directory (the profile can be obtained by installing a run-off package):
+Copy a profile template to the config directory (the profile can be obtained by installing a run-off package). The installation package provides only a single `mmc.conf` template.**This programme cannot share a single configuration and must be broken down into two by role**: Copy one copy each from the template and the unused configuration item is ignored by the corresponding component:
 
 ```shell
 bash memcache_hybrid-1.3.1_linux_aarch64.run  # Replace with the actual path and filename
 cp -rf /usr/local/memcache_hybrid/latest/config/* /home/meta/config
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-meta.conf
+cp /home/meta/config/mmc.conf /home/meta/config/mmc-local.conf
 ```
 
 Amend the configuration as follows:

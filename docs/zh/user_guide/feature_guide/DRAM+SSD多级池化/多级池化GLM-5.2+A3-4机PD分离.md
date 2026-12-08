@@ -144,9 +144,9 @@ MMC + SSD 池化方案在五个并发档位上的成功率均高于仅 MMC 内�
 IMAGES_ID="$1"
 NAME="$2"
 
-# 检查参数数量（需要2个：镜像ID和容器名）
-if [ $# -ne 2 ]; then
-    echo "error: 需要传入2个参数，格式：$0 <镜像ID> <容器名>"
+# Check for an image ID, a container name, and optional block device paths.
+if [ $# -lt 2 ]; then
+    echo "Usage: $0 <image-id> <container-name> [block-device-path ...]"
     exit 1
 fi
 
@@ -156,9 +156,15 @@ if ! docker images --format "{{.ID}}" | grep -q "^${IMAGES_ID:0:12}$"; then
     exit 1
 fi
 
+BLOCK_DEVICE_ARGS=()
+for device in "${@:3}"; do
+    BLOCK_DEVICE_ARGS+=(--device "$device")
+done
+
 # 启动容器（变量加引号，避免特殊字符问题）
 docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
-    --privileged=true \
+    --device=/dev/davinci{0..15} \
+    "${BLOCK_DEVICE_ARGS[@]}" \
     -w /home \
     --device=/dev/davinci_manager \
     --device=/dev/hisi_hdc \
@@ -180,8 +186,8 @@ docker run --name "${NAME}" -it -d --net=host --shm-size=500g \
     "${IMAGES_ID}"
 ```
 
-执行以下命令创建容器
-`bash start-docker.sh 611962961cde glm5.2-memcache`
+Creates a container with the following command. When SSD pool is enabled, the loop device is prepared according to step 3 below, adding a block of device path to the end of the command by the actual number (the end device parameter was omitted when SSD pool was not enabled):
+`bash start-docker.sh 611962961cde glm5.2-memcache "$LOOP0" "$LOOP1"`
 执行以下命令进入创建完成的容器
 `docker exec -it glm5.2-memcache bash`
 
@@ -217,20 +223,29 @@ In the `1.3.1` CPython 3.12 AArch64 wheels published on PyPI, the build commit p
 
 **步骤一：获取配置文件路径**
 
-启动时MetaService、LocalService的配置由各自配置文件导入，默认配置文件在memcache的whl包config目录下。
+On startup, the configurations of MetaService, LocalService are imported from their respective configuration files, and the default configuration files provide a single `mmc.conf` in the memcache whl package config directory, a document that covers the entire scenes of MetaService, LocalService and SSD.
 
 ```bash
 # 获取python路径
 which python
 /usr/local/python3.12.13/bin/python
 # 则配置文件路径为：
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf
-/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 **步骤二：修改配置文件**
 
-假设计划在P0节点（IP记为**P0_node_ip**）拉起MetaService，需将P0节点mmc-meta.conf、mmc-local.conf配置文件做如下修改，然后将mmc-local.conf配置文件拷贝到另外P1、D0、D1节点相同位置（4个节点配置一致）。
+Assumptions plan P0 node (IP recorded)**P0_node_ip**) Pull up MetaService. This curriculum follows a separate MetaService/ LocalService configuration file, copying one single file template each (unused configurations will be ignored by the corresponding component) or sharing a single `mmc.conf` directly with the three processes:
+
+> Note: If the three processes share a single `mmc.conf`, the independent LocalService `dram.size` will work on the reasoning process, which must set up the `MMC_LOCAL_SERVICE_DRAM_SIZE=0` (this environment variable has priority over the configuration file) to indicate that it does not contribute to DRAM; the SSD switch that automatically closes the process after setting it, only the independent LocalService actually initializes the UBSIO. If this variable is not set, keep the independent configuration file.
+
+```bash
+cd /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config
+cp mmc.conf mmc-meta.conf
+cp mmc.conf mmc-local.conf
+```
+
+The P0 node mmc-meta.conf, mmc-local.conf configuration file needs to be modified as follows (replaces the original value when the same name profile item is already in the template) and then copy the mmc-local.conf configuration file at the same location as the other P1, D0, D1 node (four nodes are configured in a consistent manner).
 
 修改MetaService 配置文件：
 `vim /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-meta.conf`
@@ -272,12 +287,12 @@ ock.mmc.log_level = info
 ## Meta service start-up url
 ## Keep consistent with the same name configuration in mmc-meta.conf
 ock.mmc.meta_service_url = tcp://<P0_node_ip>:5000
-## 配置为MetaService启动节点IP
+## Use the IP address of the MetaService node.
 
 ## Config store url
 ## Keep consistent with the same name configuration in mmc-meta.conf
 ock.mmc.local_service.config_store_url = tcp://<P0_node_ip>:6000
-## 配置为MetaService启动节点IP
+## Use the IP address of the MetaService node.
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -289,9 +304,6 @@ ock.mmc.local_service.protocol = device_sdma
 ## DRAM space usage
 ock.mmc.local_service.dram.size = 0GB
 ## 由独立进程进行空间占用，此处设置为0GB
-
-ock.mmc.local_service.max.dram.size = 1024GB
-## 新增配置
 ```
 
 > [!TIP] 注意
@@ -369,7 +381,7 @@ findmnt -S "$LOOP0"
 findmnt -S "$LOOP1"
 ```
 
-预期两个loop设备均无挂载点、无需要保留的数据，并且 `BACK-FILE` 分别指向本机两个 1.75 TB 镜像文件；镜像文件应位于计划使用的 SSD物理盘。两块本地 SSD 的合计随机4MB IO读带宽建议不低于 7 GB/s。loop 设备需在宿主机创建；如果容器已提前启动，本文使用的特权 Docker 容器需要执行 `docker restart <容器名>` 后，再在容器内确认两个实际 loop 设备均可见。
+Both loop devices are expected to have no mount point, no data required to be retained, and `BACK-FILE` Two points to the machine. 1.75 TB mirror file; the mirror file should be on the SSD physics disk planned for use. The two local SSDs are not less than 7 GB/s for a total random 4MB IO reading bandwidth proposal.
 
 **步骤四：仅修改独立缓存进程使用的 `/data/deploy_glm5.2_dp32tp1/mmc-local.conf`。** A3 分离模式每台节点只有该独立进程启用 SSD 池化，因此 `device_count` 固定为 `1`：
 

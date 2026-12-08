@@ -1083,3 +1083,58 @@ TEST_F(TestMmcGlobalAllocator, GetFragmentedRanksOnlyReturnsFragmentedRank)
     LayoutFragmentedBoard(plainAllocator, 0U, false, true);
     EXPECT_TRUE(plainAllocator->GetFragmentedRanks(MEDIA_DRAM, FRAG_SMALL_SIZE).empty());
 }
+
+// rank status table (rank, or subscript): read path unlocked, semantics aligned with old collections (new/receipt/removal, cross-border rank)
+TEST_F(TestMmcGlobalAllocator, RankStateTableSemantics)
+{
+    auto allocator = MmcMakeRef<MmcGlobalAllocator>();
+    ASSERT_NE(allocator, nullptr);
+
+    for (uint32_t rank = 0; rank < 130U; ++rank) {
+        EXPECT_FALSE(allocator->IsDraining(rank));
+        EXPECT_FALSE(allocator->IsUnavailable(rank));
+    }
+
+    // Unviable: First position returns true, duplicates false, clear and recover
+    EXPECT_TRUE(allocator->MarkUnavailable(5U));
+    EXPECT_FALSE(allocator->MarkUnavailable(5U));
+    EXPECT_TRUE(allocator->IsUnavailable(5U));
+    allocator->ClearUnavailable(5U);
+    EXPECT_FALSE(allocator->IsUnavailable(5U));
+
+    // Draining: Batch biting, etc.; TryStartDraining only picks up rank for this new tag
+    allocator->StartDraining({1U, 2U, 64U});
+    EXPECT_TRUE(allocator->IsDraining(1U));
+    EXPECT_TRUE(allocator->IsDraining(64U));
+    EXPECT_EQ(allocator->TryStartDraining({2U, 3U, 64U}).size(), 1U); // Only three. It's the new one.
+    // Unviable rank is no longer a migration source
+    EXPECT_TRUE(allocator->MarkUnavailable(9U));
+    EXPECT_TRUE(allocator->TryStartDraining({9U}).empty());
+
+    auto draining = allocator->GetDrainingRanks();
+    EXPECT_EQ(draining.count(1U), 1U);
+    EXPECT_EQ(draining.count(3U), 1U);
+    EXPECT_EQ(draining.count(9U), 0U);
+
+    allocator->StopDraining({1U, 2U, 3U, 64U});
+    EXPECT_FALSE(allocator->IsDraining(1U));
+    EXPECT_FALSE(allocator->IsDraining(64U));
+
+    // More than kMaxTrackedRanks' rank unrecorded state (on ERROR), read constant as false
+    constexpr uint32_t kOutOfRangeRank = 5000U;
+    EXPECT_FALSE(allocator->MarkUnavailable(kOutOfRangeRank));
+    EXPECT_FALSE(allocator->IsUnavailable(kOutOfRangeRank));
+}
+
+// The capacity is based on the world_size one-time table: the capacity is available in place and the excess capacity is not recorded.
+TEST_F(TestMmcGlobalAllocator, RankStateTableCapacity)
+{
+    auto allocator = MmcMakeRef<MmcGlobalAllocator>(1024U);
+    ASSERT_NE(allocator, nullptr);
+    EXPECT_TRUE(allocator->MarkUnavailable(1023U));
+    EXPECT_TRUE(allocator->IsUnavailable(1023U));
+    EXPECT_FALSE(allocator->MarkUnavailable(1024U));
+    EXPECT_FALSE(allocator->IsUnavailable(1024U));
+    allocator->ClearUnavailable(1023U);
+    EXPECT_FALSE(allocator->IsUnavailable(1023U));
+}

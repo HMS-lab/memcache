@@ -100,8 +100,8 @@ Build artifacts:
 | *(none)* | — | Run all Python and C++ examples |
 | `--python` | — | Run Python examples only |
 | `--cpp` | — | Run C++ examples only (automatically builds and installs the run package) |
-| `--meta-config` | `config/mmc-meta.conf` | Path to the MetaService configuration file |
-| `--local-config` | `config/mmc-local.conf` | Path to the LocalService configuration file |
+| `--meta-config` | `config/mmc.conf` | Path to MetaService configuration file |
+| `--local-config` | `config/mmc.conf` | Path to LocalService configuration file |
 | `--run-bench` | off | Run performance benchmarks |
 | `--example-timeout` | 180s | Timeout in seconds for each test case |
 | `--dry-run` | off | Print commands without running them |
@@ -143,8 +143,8 @@ bash script/run_all_examples.sh --verbose
 
 ```bash
 # Option 1: Start MetaService first, then run the examples
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()" &
 
 python3 example/python/test_mmc_demo.py
@@ -163,8 +163,8 @@ source /usr/local/memfabric_hybrid/set_env.sh
 
 cd example/cpp
 mkdir -p build && cmake -B build && make -C build
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 ./build/memcache_cpp_test
 ```
 
@@ -172,11 +172,11 @@ export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
 
 ```bash
 # Start MetaService first
-export MMC_META_CONFIG_PATH=/path/to/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/path/to/mmc.conf
 bash example/benchmark/bench_start_meta.sh
 
 # Write test
-export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/path/to/mmc.conf
 bash example/benchmark/bench_start.sh -t write -p 1 -b 16 -s 1048576 -n 100 -d 1 -e memcache -l npu
 
 # Read test
@@ -211,4 +211,4 @@ bash script/run_all_examples.sh --python
 
 **Q: MetaService or LocalService configuration needs to be modified**
 
-Edit `config/mmc-meta.conf` and `config/mmc-local.conf`, or use `--meta-config` / `--local-config` to specify custom paths.
+Edit `config/mmc.conf` (a document covers all scenes) or specify a custom path through `--meta-config`/ `--local-config`.

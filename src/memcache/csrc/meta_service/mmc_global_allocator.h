@@ -41,7 +41,9 @@ inline std::ostream &operator<<(std::ostream &os, const std::vector<MmcMemBlobPt
 
 class MmcGlobalAllocator : public MmcReferable {
 public:
-    MmcGlobalAllocator() = default;
+    explicit MmcGlobalAllocator(uint32_t rankCapacity = MMC_DEFAULT_META_RANK_CAPACITY)
+        : drainingFlags_(rankCapacity), unavailableFlags_(rankCapacity)
+    {}
 
     /**
      * @brief
@@ -73,13 +75,12 @@ public:
             allocReq.mediaType_ = static_cast<uint16_t>(GetTopLayerMediumType());
         }
         std::unordered_set<uint32_t> excludeRanks;
-        AppendDrainingRanks(excludeRanks);
         // ForceAssign does not receive extludeRans (see mMmcLocalityStrategy::ForceAssign) and can only be pre-rejected;
         // The rest of the flag (ARRANGE/RANDOM/ LOCAL_FIRST) candidate filters were completed by extludeRanks inside InnerAlloc.
         // You can't refuse here as a whole, otherwise a single candidate for the same node of LOCAL_FIRST will be killed by mistake.
         if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
             for (const auto rank : allocReq.preferredRank_) {
-                if (excludeRanks.find(rank) != excludeRanks.end()) {
+                if (IsRankExcluded(rank, excludeRanks)) {
                     // returns -3016 (short capacity) instead of MMC_ERROR:drain's workker retrying only -3016 for target,
                     // "Target rank is automatically converted to another rank when it's marked as driving" during the migration.
                     // Also block the window where the data is copied to rank, which is no longer moved by anyone.
@@ -108,7 +109,6 @@ public:
             globalAllocLock_.LockRead();
             excludeRanks.clear();
             // Back to all ranks randomly avoids driving runk, otherwise the data will be written back to the source node during the drain
-            AppendDrainingRanks(excludeRanks);
             AllocOptions randomReq = allocReq;
             randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
             randomReq.preferredRank_.clear();
@@ -220,6 +220,11 @@ public:
 
     Result Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo, bool enableMaxValueMode = false)
     {
+        if (loc.rank_ >= drainingFlags_.size()) {
+            MMC_LOG_ERROR("rank " << loc.rank_ << " exceeds rank state table size " << drainingFlags_.size()
+                                  << ", reject mount");
+            return MMC_INVALID_PARAM;
+        }
         globalAllocLock_.LockWrite();
         auto iter = allocators_.find(loc);
         if (iter != allocators_.end()) {
@@ -693,7 +698,9 @@ public:
     void StartDraining(const std::vector<uint32_t> &ranks)
     {
         std::lock_guard<std::mutex> guard(drainingMutex_);
-        drainingRanks_.insert(ranks.begin(), ranks.end());
+        for (const auto rank : ranks) {
+            SetRankFlag(drainingFlags_, rank);
+        }
     }
 
     /**
@@ -708,7 +715,10 @@ public:
         std::vector<uint32_t> claimed;
         claimed.reserve(ranks.size());
         for (const auto rank : ranks) {
-            if (drainingRanks_.insert(rank).second) { // second=false means it's been taken away by another
+            if (IsRankFlagSet(unavailableFlags_, rank)) {
+                continue; // Entered unmounted process, no longer used as a migration source
+            }
+            if (SetRankFlag(drainingFlags_, rank)) {
                 claimed.push_back(rank);
             }
         }
@@ -722,7 +732,7 @@ public:
     {
         std::lock_guard<std::mutex> guard(drainingMutex_);
         for (const auto rank : ranks) {
-            drainingRanks_.erase(rank);
+            ClearRankFlag(drainingFlags_, rank);
         }
     }
 
@@ -731,8 +741,7 @@ public:
      */
     bool IsDraining(uint32_t rank) const
     {
-        std::lock_guard<std::mutex> guard(drainingMutex_);
-        return drainingRanks_.find(rank) != drainingRanks_.end();
+        return IsRankFlagSet(drainingFlags_, rank);
     }
 
     /**
@@ -740,15 +749,77 @@ public:
      */
     std::unordered_set<uint32_t> GetDrainingRanks() const
     {
+        std::unordered_set<uint32_t> ranks;
+        for (size_t rank = 0; rank < drainingFlags_.size(); ++rank) {
+            if (drainingFlags_[rank].load(std::memory_order_relaxed)) {
+                ranks.insert(rank);
+            }
+        }
+        return ranks;
+    }
+
+    /**
+     * @brief tag rank unread/written: new Alloc refused at the entrance when the call was unloaded.
+     *        Alloc was assigned to check and roll back twice before the release; it was not cleared until the rank remount.
+     * @return true means this new insertion (recovered when the caller fails to roll back)
+     */
+    bool MarkUnavailable(uint32_t rank)
+    {
         std::lock_guard<std::mutex> guard(drainingMutex_);
-        return drainingRanks_;
+        return SetRankFlag(unavailableFlags_, rank);
+    }
+
+    /**
+     * @brief rank resumes read-and-writable after re-registration (Mount successfully)
+     */
+    void ClearUnavailable(uint32_t rank)
+    {
+        std::lock_guard<std::mutex> guard(drainingMutex_);
+        ClearRankFlag(unavailableFlags_, rank);
+    }
+
+    /**
+     * @brief rank entered the dry/ unmount process (not read/writeable)
+     */
+    bool IsUnavailable(uint32_t rank) const
+    {
+        return IsRankFlagSet(unavailableFlags_, rank);
     }
 
 private:
-    void AppendDrainingRanks(std::unordered_set<uint32_t> &excludeRanks) const
+    static bool IsRankFlagSet(const std::vector<std::atomic<bool>> &flags, uint32_t rank)
     {
-        std::lock_guard<std::mutex> guard(drainingMutex_);
-        excludeRanks.insert(drainingRanks_.begin(), drainingRanks_.end());
+        return rank < flags.size() && flags[rank].load(std::memory_order_acquire);
+    }
+
+    static bool SetRankFlag(std::vector<std::atomic<bool>> &flags, uint32_t rank)
+    {
+        if (rank >= flags.size()) {
+            MMC_LOG_ERROR("rank " << rank << " exceeds rank state table size " << flags.size()
+                                  << ", drain/unavailable state is not recorded");
+            return false;
+        }
+        return !flags[rank].exchange(true, std::memory_order_acq_rel);
+    }
+
+    static void ClearRankFlag(std::vector<std::atomic<bool>> &flags, uint32_t rank)
+    {
+        if (rank >= flags.size()) {
+            MMC_LOG_ERROR("rank " << rank << " exceeds rank state table size " << flags.size() << ", clear is ignored");
+            return;
+        }
+        flags[rank].store(false, std::memory_order_release);
+    }
+
+    bool IsRankExcluded(uint32_t rank, const std::unordered_set<uint32_t> &excludeRanks) const
+    {
+        if (excludeRanks.find(rank) != excludeRanks.end()) {
+            return true;
+        }
+        if (rank < drainingFlags_.size() && drainingFlags_[rank].load(std::memory_order_relaxed)) {
+            return true;
+        }
+        return rank < unavailableFlags_.size() && unavailableFlags_[rank].load(std::memory_order_relaxed);
     }
 
     static void SubSat(std::atomic<uint64_t> &value, uint64_t delta)
@@ -768,7 +839,8 @@ private:
         Result ret;
         switch (allocReq.flags_ & 0xFF) {
             case ALLOC_ARRANGE:
-                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                           unavailableFlags_);
                 break;
 
             case ALLOC_FORCE_BY_RANK:
@@ -776,15 +848,18 @@ private:
                 break;
 
             case ALLOC_RANDOM:
-                ret = MmcLocalityStrategy::RandomAssign(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::RandomAssign(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                        unavailableFlags_);
                 break;
 
             case ALLOC_LOCAL_FIRST:
-                ret = MmcLocalityStrategy::LocalFirstAssign(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::LocalFirstAssign(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                            unavailableFlags_);
                 break;
 
             default:
-                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks);
+                ret = MmcLocalityStrategy::ArrangeLocality(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                           unavailableFlags_);
                 break;
         }
         // Count every blob produced by this call, including partially allocated
@@ -803,9 +878,9 @@ private:
     std::atomic<bool> enableMaxValueMode_{false};
     MmcAllocators allocators_;
     ReadWriteLock globalAllocLock_;
-    // Rank collections not allowed to be distributed during the dry; separate a small lock from the global AllocLock_ to avoid the distribution of heat path locks
     mutable std::mutex drainingMutex_;
-    std::unordered_set<uint32_t> drainingRanks_;
+    std::vector<std::atomic<bool>> drainingFlags_;
+    std::vector<std::atomic<bool>> unavailableFlags_;
     // Approximate per-media usage, updated on the allocation/free hot path so
     // watermark checks no longer need to lock and walk every rank allocator.
     std::atomic<uint64_t> usedSize_[MEDIA_NONE]{};

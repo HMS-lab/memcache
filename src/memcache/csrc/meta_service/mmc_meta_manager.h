@@ -36,6 +36,7 @@
 #include "mmc_meta_container.h"
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
+#include "mmc_rank_blob_index.h"
 #include "mmc_thread_pool.h"
 #include "kv_event/mmc_kv_event_runtime.h"
 
@@ -282,17 +283,19 @@ struct DrainEvictionResult {
 
 class MmcMetaManager : public MmcReferable {
     friend class TestMmcMetaManager;
+    friend class TestRankBlobIndexFallback;
 
 public:
     explicit MmcMetaManager(uint64_t defaultTtl, uint16_t evictThresholdHigh, uint16_t evictThresholdLow,
                             const MmcMetaExtConfig &extConfig = {}, uint32_t evictYieldInterval = 0,
                             uint32_t evictYieldDurationUs = 100,
                             uint32_t lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT,
-                            MetaLruType lruType = MetaLruType::LRU)
+                            MetaLruType lruType = MetaLruType::LRU,
+                            uint32_t rankCapacity = MMC_DEFAULT_META_RANK_CAPACITY)
         : defaultTtlMs_(defaultTtl == 0 ? MMC_DATA_TTL_MS : defaultTtl),
           evictThresholds_(PackEvictThresholds(evictThresholdHigh, evictThresholdLow)), extConfig_(extConfig),
           evictYieldInterval_(evictYieldInterval), evictYieldDurationUs_(evictYieldDurationUs),
-          lruShardCount_(lruShardCount), lruType_(lruType)
+          lruShardCount_(lruShardCount), lruType_(lruType), rankCapacity_(rankCapacity)
     {}
     // evictYieldInterval: number of evicted objects between yields (0=disabled, default=0)
     // evictYieldDurationUs: sleep duration per yield in microseconds (default=100us)
@@ -318,11 +321,12 @@ public:
             MMC_LOG_TRACE("MmcMetaMgrProxyDefault already started");
             return MMC_OK;
         }
-        globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>();
+        globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>(rankCapacity_);
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
+        blobIndex_.SetRankStoppedFn([this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
         auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
         metaContainer_ =
-            MmcMetaContainerFactory<std::string, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
         MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -398,6 +402,10 @@ public:
         rewarmThreadPool_->Destroy();
         removeThreadPool_->Destroy();
         MmcMemBlob::ssdPreFreeHandler_ = nullptr;
+        // The container structure after the stoppage only releases its own references to meta, and the own strong references on the index chain held by blob are returned if they are not returned.
+        // Meta, with its blobs_, will form a reference never-defining structure. Here is the empty index (Unhook in its owner).
+        // The subsequent packaging/meta is numericly constructed according to normal reference; only the chain is not removed blobs_ and does not involve the return of the partition space.
+        blobIndex_.Clear();
         // Event Channel Last Close: First all registered rank sent cleared, then broadcast in writing locks, etc., and then destroy runtime
         PublishClearedForAllRanks();
         {
@@ -485,13 +493,23 @@ public:
     /**
      * @brief Clean SSD blobs of a rank from the meta container
      * @param rank [in] rank whose SSD blobs should be removed
+     * @param deadRank [in] skip lease waits when cleaning up a disconnected rank
      */
-    Result CleanSsdBlobs(uint32_t rank);
+    Result CleanSsdBlobs(uint32_t rank, bool deadRank = false);
 
     /**
      * @brief Get all segment info: rank, medium, size, used size...
      */
     nlohmann::json GetAllSegmentInfo() const;
+
+    /**
+     * @briefRecord container-side blob total and reverse index-side blob total.
+     * The instantaneous difference can come from a short window (a slightly higher count on the side of the container) "that has entered the container but has not yet completed the release of the reconnector chain";
+     * Creating objects in the process without chaining and without producing index-side multiple counts)
+     * The silent state shall be equal; continuous deviation indicates that the AddBlob / DetachBlobs unified exit/entry leak/slip must be directed to the police.
+     * @return {total number of blobs by container, total number of blobs by index}
+     */
+    std::pair<uint64_t, uint64_t> AuditRankBlobIndex();
 
     /**
      * @brief Prefetch keys from SSD to DRAM.
@@ -853,6 +871,36 @@ private:
     Result RemoveBlobs(uint32_t rank, MediaType mediaType);
     Result RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType);
 
+    /**
+     * @brief meta objects create entry: Injecting (rank, media) reverse index and recording key.
+     * All MmcMemObjMeta entering the container must be created by this, otherwise its blob is not indexed,
+     * The break-up clean-up will degrade into a full-scanning thoroughfare path.
+     */
+    MmcMemObjMetaPtr NewMemObjMeta(const std::string &key);
+
+    /**
+     * @brief following (rank, media) reverse index chain drain, cost O (the rank number of blobs).
+     * The competition with normal phase-out is resolved by a "claim" approach: Unhook successful people are responsible for removing and closing, the losers skip directly, and double releases are eliminated.
+     * @param returnSpace true= conventional break-up clean-up (FinalizeBlobs return partition space);
+     *                    false = dead node (no migration, no backup, no return of partitioner, whole section with ForceUnmount discarded)
+     */
+    void DrainRankBlobIndex(uint32_t rank, MediaType mediaType, const MmcBlobFilterPtr &filter, bool returnSpace,
+                            std::atomic<uint64_t> &handledBlobs, std::atomic<uint64_t> &erasedKeys);
+
+    /* Drain support: DetachBlobs + FinalizeBlobs for one homeer, empty shell key added to emptyKeys by caller batch of flush */
+    void DrainOneBlobOwner(const MmcMemObjMetaPtr &owner, const MmcBlobFilterPtr &filter, bool returnSpace,
+                           std::atomic<uint64_t> &handledBlobs, std::vector<std::string> &emptyKeys);
+
+    /* drain support: a container to write a lock to remove a shell mass of the shell meta (the term is emptied in the writing lock) */
+    void FlushEmptyMetaKeys(std::vector<std::string> &emptyKeys, std::atomic<uint64_t> &erasedKeys);
+
+    /**
+     * @brief old full-table scan path (EraseIf), only for the background: when (rank, media) dry distributor is still held
+     * Use when no space is returned (there is a historical path without access to the reverse index blob). Normally, it will not be triggered.
+     */
+    void RemoveBlobsScanFallback(const MmcBlobFilterPtr &filter, std::atomic<uint64_t> &freedBlobs,
+                                 std::atomic<uint64_t> &erasedKeys);
+
     bool CheckActiveLease(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter);
 
     /* Remove helper: true means handled (ret is final); false means continue with ordinary deletion.
@@ -1195,7 +1243,11 @@ private:
     // 同一时刻最多一个淘汰在执行，避免两者并发重复释放 key
     std::atomic<bool> evictCheck_{false}; /* if any evict worker (check-and-evict or force evict) is running */
 
-    MmcRef<MmcMetaContainer<std::string, MmcMemObjMetaPtr>> metaContainer_;
+    // (rank, media) Reverse index. Must precede the metaContainer_declaration: Members reverse sequence,
+    // Ensure that the index objects remain alive when the container (with its meta/blob configuration) (blob unified entrance and exit remove access index)
+    MmcRankBlobIndex blobIndex_;
+    // Key is stored in a container with string_view pointing to MmcMemObjMeta::key_ (only one string is saved per key)
+    MmcRef<MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>> metaContainer_;
     MmcGlobalAllocatorPtr globalAllocator_;
     // std::unordered_set<std::string> evictMap_;
     // ReadWriteLock evictMapLock_;
@@ -1208,6 +1260,7 @@ private:
     uint32_t evictYieldDurationUs_; /* GC eviction yield sleep duration in microseconds */
     uint32_t lruShardCount_;
     MetaLruType lruType_;
+    uint32_t rankCapacity_{MMC_DEFAULT_META_RANK_CAPACITY};
     // 碎片整理式异步淘汰的单飞行标志：与 evictCheck_ 独立，
     // 避免周期任务内 CheckAndEvict 异步未完成时碎片整理始终被跳过；
     // 与其他淘汰并发释放同一 key 时由 objMeta 锁内 GetBlobs 空检查兜底

@@ -218,7 +218,7 @@ Create and manage client configurations.
 | hcom_url | str | "tcp://127.0.0.1:7000" | HCOM URL for RDMA network |
 | dram_size | str | "1GB" | DRAM space usage, supported formats such as 1GB, 2MB, etc. |
 | hbm_size | str | "0" | HBM space usage |
-| max_dram_size | str | "1TB" | Maximum dram_size among all local processes |
+| max_dram_size | str | "3TB" | DRAM pool ceiling shared by all local processes, not less than `dram_size` for any one process |
 | max_hbm_size | str | "0" | Maximum value of hbm_size among all local processes |
 | client_retry_milliseconds | int | 0 | Total retry time (ms) when client requests MetaService |
 | client_timeout_seconds | int | 60 | Client requests timeout (seconds) |
@@ -1294,7 +1294,7 @@ Client replication configuration structure, used to set data replication strateg
 
 ## Things to note
 
-- All keys must be less than 256 bytes in length.
+- All keys shall be non-empty and long < = 256 bytes.
 - Supports both synchronous and asynchronous operation modes.
 - Batch operations can significantly improve processing efficiency and are recommended for large-scale data operations.
 - TLS configuration needs to ensure that the certificate path and permissions are correct.

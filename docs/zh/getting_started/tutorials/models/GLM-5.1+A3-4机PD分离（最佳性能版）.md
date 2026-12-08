@@ -44,8 +44,8 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | All P/ D nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| MetaService | Select any node | `mmc.conf` (shared with LocalService) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | All P/ D nodes loaded with vLLM process | `mmc.conf` (shared with MetaService) | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
 | Request forwarding proxy | Any machine with access to P/ D nodes (example `10.246.224.16`) | `start_proxy.sh` (internal call `load_balance_proxy_server_example.py`) | `--host`, `--port 8000`, `--prefiller-hosts`/ `--prefiller-ports`, `--decoder-hosts`/ `--decoder-ports` Fill in by actual P/ D node IP and port |
 
 ## 测试结果总结
@@ -130,13 +130,11 @@ Installation of other non-official release versions for direct source compilatio
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
+The configuration of MetaService, LocalService at startup is imported from the configuration file. For integration deployment, the two components share a configuration file and point to the same document through their respective environmental variables, and the process automatically ignores each other ' s exclusive configuration.
 
-```text
-/usr/local/lib/python3.11/site-packages/memcache_hybrid/config
-```
+#### MemCache profile (MetaService shared with LocalService)
 
-#### MetaService 配置文件
+Save the following as `mmc.conf`:
 
 ```ini
 ## IP 需要修改为MetaService启动节点IP
@@ -147,19 +145,6 @@ ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
 ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-```
-
-#### LocalService 配置文件
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -316,7 +301,7 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.11.14/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=180
 
@@ -410,7 +395,7 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.11.14/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=180
 
@@ -505,7 +490,7 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.11.14/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=180
 
@@ -600,7 +585,7 @@ export VLLM_ASCEND_ENABLE_FUSED_MC2=1
 export VLLM_ASCEND_ENABLE_MLAPO=1
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.11.14/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 export PYTHONHASHSEED=0
 export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=180
 
@@ -671,10 +656,10 @@ vllm serve /model/ \
 
 **Compared to the baseline script, the MF is enabled only with the following two changes:**
 
-1. Adds an environment variable to import the MemCache LocalService profile path (here is the whl package default profile path).
+1. Adds the path of the environment variable into the MemCache configuration file (MetaService and LocalService Common share `mmc.conf`）。
 
     ```bash
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
     ```
 
 2. kv-transfer-config changed from only MooncakeConnectV1 to also MooncakeConnectV1+AscendStoreConnector.
@@ -724,7 +709,7 @@ python load_balance_proxy_server_example.py \
 任一节点拉起MetaService元数据管理服务
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

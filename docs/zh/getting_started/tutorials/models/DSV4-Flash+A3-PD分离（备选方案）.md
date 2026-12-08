@@ -43,8 +43,8 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | One for each node. | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | All nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
+| MetaService | One for each node. | `mmc.conf` (shared with LocalService) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | All nodes loaded with vLLM process | `mmc.conf` (shared with MetaService) | `ock.mmc.local_service.protocol = host_shm`、`ock.mmc.local_service.dram.size` |
 | Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
 ## 环境说明
@@ -123,44 +123,23 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-At startup, the configurations of MetaService, LocalService are imported from the respective configuration files. The default configuration files are in the memcache whl package config directory (see specific paths through `pip show memcache_hybrid`).
-
-```text
-/usr/local/lib/python3.11/site-packages/memcache_hybrid/config
-```
+The configuration of MetaService, LocalService at startup is imported from the configuration file. For integration deployment, the two components share a configuration file and point to the same document through their respective environmental variables, and the process automatically ignores each other ' s exclusive configuration.
 
 **本案采用了每个节点独立作为一个内存池的方案，每个节点都需要拉起metaservice。**
 
-#### 准备 MetaService 配置文件
+#### MemCache profile (MetaService shared with LocalService)
 
-Prepare mmc-meta.conf at all nodes.
+Prepares the same profile `mmc.conf` for all nodes, changes the IP to this node IP and adjusts memory capacity to the actual situation.
 
 ```ini
-## IP 需要修改为启动节点IP
+## Set this IP address to the address of the current node.
 ock.mmc.meta_service_url = tcp://127.0.0.1:5000
 
-## IP 需要修改为启动节点IP
+## Set this IP address to the address of the current node.
 ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
 ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-
-## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
-```
-
-#### LocalService 配置文件
-
-Prepare mmc-local.conf configuration files at each node to adjust memory capacity to the actual situation.
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -318,7 +297,7 @@ export ASCEND_RT_VISIBLE_DEVICES=$1
 
 export PYTHONHASHSEED=0
 # 修改配置文件为实际路径，此处为示例
-export MMC_LOCAL_CONFIG_PATH=/xxx/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/xxx/mmc.conf
 # 此环境变量可减少部分kvcache读写量，在某些场景下可优化性能，但也可能影响前缀命中率，建议实测按需设置。
 # 不设置为默认行为，设置0为最激进策略，其他值可设置为最小可命中token数的倍数，以dsv4模型block_size=128为例，可以设置为16384的倍数。
 # vllm环境变量参考https://docs.vllm.com.cn/en/latest/configuration/env_vars/?h=environment
@@ -419,7 +398,7 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export PYTHONHASHSEED=0
 # 修改配置文件为实际路径，此处为示例
-export MMC_LOCAL_CONFIG_PATH=/xxx/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/xxx/mmc.conf
 # 此环境变量可减少部分kvcache读写量，在某些场景下可优化性能，但也可能影响前缀命中率，建议实测按需设置。
 # 不设置为默认行为，设置0为最激进策略，其他值可设置为最小可命中token数的倍数，以dsv4模型block_size=128为例，可以设置为16384的倍数。
 # vllm环境变量参考https://docs.vllm.com.cn/en/latest/configuration/env_vars/?h=environment
@@ -546,7 +525,7 @@ vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-w8a8
 Yes.**All**Node pulls up the MetaService metadata management service and changes the configuration file path to the actual path.
 
 ```shell
-export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/xxx/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

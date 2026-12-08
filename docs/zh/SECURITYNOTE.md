@@ -54,6 +54,8 @@
 | Key components, private keys, certificates, or encrypted ciphertext | 600 (`rw-------`) |
 | Encryption/decryption interfaces and scripts | 500 (`r-x------`) |
 
+> Startup logs mask sensitive configuration values, such as `ock.mmc.zmq.secret_key`, as `******`. Both components apply this masking when they use a shared configuration file. Third-party settings such as `ubsio.*` are omitted from this log.
+
 ## `acc_links` API List
 
 ### TCP Server Module

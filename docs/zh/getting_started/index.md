@@ -65,6 +65,8 @@ A multi-node pool shares memory and one MetaService across nodes and uses `devic
 | [GLM-4.7 +A2 Double Mixed](tutorials/models/GLM-4.7+A2双机混部.md) | PD Mixed | Shared multi-node pool | device_rdma | One global instance |
 | [DSV4-Flash +A2-PD Separation](tutorials/models/DSV4-Flash+A2-PD分离.md) | 2P2D | Shared multi-node pool | device_rdma | One global instance |
 | [DSV4-Flash + A3-PD Separation (options)](tutorials/models/DSV4-Flash+A3-PD分离（备选方案）.md) | 1P1D | Independent pool for each node | host_shm | One for each node. |
+| [DSV4-Flash + A5 single-node PD](tutorials/models/DSV4-Flash+A5-single-node-PD.md) | Single-node PD | Single node | device_urma | This node |
+| [DSV4.1-Flash + A5 650E dual-node 1P1D](tutorials/models/DSV4.1-Flash+A5-650E-dual-node-1P1D.md) | 1P1D | Shared multi-node pool | device_urma | One global instance |
 | [GLM-5.1 + A2-8 PD Separation - PCIE Single Node pooling](tutorials/models/GLM-5.1+A2-8机PD分离-PCIE单节点池化.md) | 4P4D | Independent pool for each node | host_shm | One for each node. |
 | [GLM-5.1 + A2-8 PD Separation - ROCE Multinodes pooling](tutorials/models/GLM-5.1+A2-8机PD分离-ROCE多节点池化.md) | 4P4D | Shared multi-node pool | device_rdma | One global instance |
 

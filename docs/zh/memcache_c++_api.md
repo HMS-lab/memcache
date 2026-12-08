@@ -23,6 +23,7 @@ The C++ language interface is fully functional and based on object-oriented desi
 - `hcom_url`: HCOM service address.
 - `dram_size`/`hbm_size`: Local service DRAM/HBM capacity.
 - `max_dram_size`/`max_hbm_size`: Total upper limit of DRAM/HBM that can be used by all local processes.
+- `deployment_mode`: Deployment mode, integration deployment `in_process` (default), independent deployment `standalone`.
 
 #### create_default_local_config
 
@@ -180,7 +181,7 @@ Reads data for the specified key into a preallocated buffer.
 
 **parameter**
 
-- `key`: Data key (length < 256 bytes).
+- `key`: Data keys (long < = 256 bytes).
 - `buffer`: Target memory address.
 - `size`: buffer capacity.
 - `direct`: Data flow direction.
@@ -203,7 +204,7 @@ Write the data in the buffer to the cache and associate it with the key.
 
 **parameter**
 
-- `key`: Data key (length < 256 bytes).
+- `key`: Data keys (long < = 256 bytes).
 - `buffer`: Target memory address.
 - `size`: buffer capacity.
 - `direct`: Data flow direction.
@@ -260,7 +261,7 @@ Check if the key exists.
 
 **parameter**
 
-`key`: Data key (length < 256 bytes).
+`key`: Data keys (long < = 256 bytes).
 
 **return value**
 
@@ -280,7 +281,7 @@ Get the meta information of the key.
 
 **parameter**
 
-- `key`: Keys for data with a length less than 256 bytes.
+- `key`: Keys for data, length < = 256 bytes.
 - `flag`: Query flag, the default value is `0`.
 
 **return value**
@@ -313,7 +314,7 @@ Read multiple keys in batches into their respective buffers.
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `buffers`: Target memory address list, which must correspond to keys one-to-one.
 - `sizes`: Buffer capacity list, must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -336,7 +337,7 @@ Write multiple keys in batches.
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `buffers`: Target memory address list, which must correspond to keys one-to-one.
 - `sizes`: Buffer capacity list, must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -412,7 +413,7 @@ Batch existence check.
 
 **parameter**
 
-`keys`: List of data keys (each key length < 256 bytes).
+`keys`: List of data keys ( < = 256 bytes per key).
 
 **return value**
 
@@ -432,7 +433,7 @@ Query meta information in batches.
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `flag`: Query flag, the default value is `0`.
 
 **return value**
@@ -458,7 +459,7 @@ Rewarm specified keys from source media to target media. Currently only SSD→DR
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `srcMedia`: Source media type (`MMC_MEDIA_HBM`=0/`MMC_MEDIA_DRAM`=1/`MMC_MEDIA_SSD`=2), default `MMC_MEDIA_SSD`, reserved parameters.
 - `dstMedia`: Target media type, default `MMC_MEDIA_DRAM`, reserved parameters.
 - `flags`: reserved flag, must be `0`.
@@ -481,7 +482,7 @@ Deports the specified keys from the source media to the target media. Currently 
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `srcMedia`: Source media type (`MMC_MEDIA_HBM`=0/`MMC_MEDIA_DRAM`=1/`MMC_MEDIA_SSD`=2), default `MMC_MEDIA_DRAM`, reserved parameters.
 - `dstMedia`: Target media type, default `MMC_MEDIA_SSD`, reserved parameters.
 - `flags`: reserved flag, must be `0`.
@@ -503,7 +504,7 @@ Add read leases for multiple keys in batches, and record the read lease status r
 
 **parameter**
 
-- `keys`: The key list to add a read lease (each key length < 256 bytes), cannot be empty.
+- `keys`: The key list ( < = 256 bytes per key) to be added to read the lease cannot be empty.
 - `leaseTtlMs`: The lease time to be increased, in milliseconds, the default is `0`. When it is `0`, use the meta-side configuration item `ock.mmc.meta.lease_ttl_ms`.
 
 **return value**
@@ -531,7 +532,7 @@ Remove the read leases of multiple keys in batches and clear the corresponding G
 
 **parameter**
 
-`keys`: The key list to remove the read lease (each key length < 256 bytes), cannot be empty.
+`keys`: The key list ( < = 256 bytes per key) to remove from the read lease cannot be empty.
 
 **return value**
 
@@ -610,7 +611,7 @@ The writing of the visible notification MetaService given key has been completed
 
 **parameter**
 
-- `keys`: A list of completed keys with a length of less than 256 bytes per key.
+- `keys`: A list of completed keys with each key length < = 256 bytes.
 - `writeResults`: with `keys` Each key of the same length writes the result.`0` Expression of success (reciprocal) `MMC_WRITE_OK`,blob flipped `READABLE`No, I'm not. `0` Expression of failure (reciprocal) `MMC_WRITE_FAIL`，MetaService The blob is to be removed.
 
 **return value**
@@ -639,7 +640,7 @@ Concatenate multiple memory blocks (layers) and write them into the cache as a l
 
 **parameter**
 
-- `key`: Data key (length < 256 bytes).
+- `key`: Data keys (long < = 256 bytes).
 - `buffers`: Multi-level memory address list.
 - `sizes`: List of buffer capacity sizes for each layer, which must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -663,7 +664,7 @@ Reads a logical object with the specified key from the cache and distributes it 
 
 **parameter**
 
-- `key`: Data key (length < 256 bytes).
+- `key`: Data keys (long < = 256 bytes).
 - `buffers`: Multi-level memory address list.
 - `sizes`: List of buffer capacity sizes for each layer, which must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -688,7 +689,7 @@ Batch writes multiple logical objects (each consisting of multiple layers of mem
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `buffers`: A multi-layer memory address list, which must correspond to keys one-to-one.
 - `sizes`: List of buffer capacity sizes for each layer, which must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -713,7 +714,7 @@ Multiple logical objects are read from the cache in batches and distributed to t
 
 **parameter**
 
-- `keys`: List of data keys (each key length < 256 bytes).
+- `keys`: List of data keys ( < = 256 bytes per key).
 - `buffers`: A multi-layer memory address list, which must correspond to keys one-to-one.
 - `sizes`: List of buffer capacity sizes for each layer, which must be consistent with the buffers length.
 - `direct`: Data flow direction.
@@ -811,6 +812,6 @@ Key element information structure, including the following fields:
 
 ## Things to note
 
-- The length of all keys shall be less than 256 bytes.
+- All keys shall be non-empty and long < = 256 bytes.
 - Supports both synchronous and asynchronous operation modes.
 - Batch operations can improve processing efficiency.

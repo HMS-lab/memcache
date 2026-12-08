@@ -25,13 +25,15 @@ MemCache 三级缓存架构中，DRAM→SSD 刷盘和 SSD→DRAM 回温是数据
 
 ## 3. 配置说明
 
-### 3.1 mmc-local.conf
+The installation package provides only `mmc.conf`, MetaService shares the same document with LocalService: the following configurations are written in the file, and each process automatically ignores the configuration that belongs to the other. If you need a separate configuration file, you can split it from `mmc.conf`.
+
+### 3.1 LocalService Configure Item (%1)mmc.conf）
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `ock.mmc.local_service.storage.enabled` | bool | `false` | SSD 缓存总开关，启用后异步刷盘和预取才生效 |
 
-### 3.2 mmc-meta.conf
+### 3.2 MetaService Configure Item (%1)mmc.conf）
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
@@ -41,10 +43,9 @@ MemCache 三级缓存架构中，DRAM→SSD 刷盘和 SSD→DRAM 回温是数据
 ### 3.3 示例配置
 
 ```ini
-# mmc-local.conf
+# mmc.conf
 ock.mmc.local_service.storage.enabled = true
 
-# mmc-meta.conf
 ock.mmc.evict_threshold_high = 90
 ock.mmc.evict_threshold_low = 80
 ```
@@ -69,10 +70,10 @@ ock.mmc.evict_threshold_low = 80
 
 ## 5. 使用示例
 
-推荐用法是先在 `mmc-local.conf` 中启用 SSD 池化，再在 Python 侧配置业务内存并正常读写：
+The recommended usage is to enable SSD pooling in `mmc.conf`, then configure the operation memory on Python side and read and write properly:
 
 ```ini
-# mmc-local.conf
+# mmc.conf
 ock.mmc.local_service.storage.enabled = true
 ```
 
@@ -109,7 +110,7 @@ data = store.get_batch(keys)
 
 **Q3: `get` 请求偶尔超时？**
 
-等待回温的超时时间通过 `mmc-meta.conf` 中的 `ock.mmc.storage.pending_wait.timeout` 配置，单位为毫秒。建议根据 SSD 读取延迟合理设置：SSD 慢盘场景适当增大；延迟敏感场景可适当减小，超时后降级读 SSD。
+Waiting for warmth to pass the extra hour. `mmc.conf` Medium `ock.mmc.storage.pending_wait.timeout` Configures in milliseconds. It is recommended that the read delay rational settings be based on SSD: SSD slow disk scenes are increased; delay sensitive scenes can be reduced and downgraded over time.
 
 **Q4: 预取会不会把 DRAM 打满？**
 

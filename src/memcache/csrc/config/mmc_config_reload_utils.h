@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "mmc_config_validator.h"
 #include "mmc_kv_parser.h"
@@ -57,6 +58,12 @@ bool IsDynamicConfigKey(const std::string &key);
 // Record the fixed baseline for hot-reload change checks: the config items
 // parsed and validated during initialization. Must be called once at startup.
 void SetNonHotReloadableBaseline(const std::map<std::string, std::string> &initialItems);
+
+// Record the config prefixes that belong to the peer component when MetaService and
+// LocalService share one config file. Items matching these prefixes are ignored by this
+// process, so the hot-reload report skips them instead of reporting them as
+// non-hot-reloadable. Must be called at startup together with the baseline.
+void SetIgnoredConfPrefixes(const std::vector<std::string> &prefixes);
 
 // Scan the freshly parsed config file and print an error log for every item that
 // is NOT in the hot-reload whitelist and whose value differs from the baseline,

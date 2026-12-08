@@ -99,6 +99,48 @@ std::string WriteTempConfigFile()
 
     return filePath;
 }
+
+constexpr const char *META_STORE_URL = "tcp://127.0.0.1:6100";
+constexpr const char *LOCAL_STORE_URL = "tcp://127.0.0.1:6200";
+constexpr const char *SETUP_STORE_URL = "tcp://localhost:7200";
+constexpr uint16_t META_STORE_PORT = 6100;
+constexpr uint16_t LOCAL_STORE_PORT = 6200;
+constexpr uint16_t SETUP_STORE_PORT = 7200;
+
+std::string CreateTempConfigPath()
+{
+    char fileNameTemplate[] = "/tmp/mmc_config_test_normalize_XXXXXX";
+    int fd = mkstemp(fileNameTemplate);
+    if (fd == -1) {
+        return {};
+    }
+    close(fd);
+
+    const std::string filePath = std::string(fileNameTemplate) + ".conf";
+    std::remove(fileNameTemplate);
+    return filePath;
+}
+
+bool WriteConfigFile(const std::string &filePath, const std::string &content)
+{
+    std::ofstream ofs(filePath, std::ios::trunc);
+    if (!ofs.is_open()) {
+        return false;
+    }
+    ofs << content;
+    ofs.close();
+    return true;
+}
+
+// Generates a minimum loadable configuration:storeUrlLines for aggregating meta/ local two config_store_url keys
+std::string BuildMinimalConfig(const std::string &storeUrlLines)
+{
+    std::string content = "ock.mmc.meta_service_url=tcp://127.0.0.1:5000\n";
+    content += storeUrlLines;
+    content += "ock.mmc.local_service.protocol=host_rdma\n";
+    content += "ock.mmc.local_service.dram.size=1GB\n";
+    return content;
+}
 } // namespace
 
 class TestMmcConfigurationUrlResolve : public testing::Test {
@@ -193,6 +235,86 @@ TEST_F(TestMmcConfigurationUrlResolve, Setup_LoadFromFile_ResolvesConfiguredUrls
     ExpectResolvedUrl(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL), "tcp://", 7000U);
 
     std::remove(filePath.c_str());
+}
+
+// scene: The configuration file only writes ock.mmc.meta_service.config_store_url and does not write config_store_url for local_service.
+// Expected: the address used by LocalService inherits the value of the meta key, and bmIpPortDomain retains the original value of the meta key.
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_OnlyMetaStoreUrl_LocalInheritsMetaValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    const std::string storeUrlLines = std::string("ock.mmc.meta_service.config_store_url=") + META_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(META_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", META_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// scene: The profile contains both the meta key and the local key, and the values of both are not consistent.
+// Expected: The LocalService address and the bmIpPortDomain take the value of the meta key, as measured by the meta key.
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_BothStoreUrlKeysDiffer_UsesMetaValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    std::string storeUrlLines = std::string("ock.mmc.meta_service.config_store_url=") + META_STORE_URL + "\n";
+    storeUrlLines += std::string("ock.mmc.local_service.config_store_url=") + LOCAL_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(META_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", META_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// scene: The configuration file will only write local_service.config_store_url (old template inventory configuration) and will not write meta keys.
+// Expected: the original value of the local key is retained and is not covered by the default value of the meta key.
+TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_OnlyLocalStoreUrl_KeepsConfiguredValue)
+{
+    const std::string filePath = CreateTempConfigPath();
+    ASSERT_FALSE(filePath.empty()) << "Failed to create temp config file";
+    const std::string storeUrlLines = std::string("ock.mmc.local_service.config_store_url=") + LOCAL_STORE_URL + "\n";
+    ASSERT_TRUE(WriteConfigFile(filePath, BuildMinimalConfig(storeUrlLines)));
+
+    ClientConfig clientConfig;
+    ASSERT_TRUE(clientConfig.LoadFromFile(filePath)) << "failed to load " << filePath;
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(LOCAL_STORE_URL));
+    mmc_local_service_config_t serviceConfig{};
+    clientConfig.GetLocalServiceConfig(serviceConfig);
+    ExpectResolvedUrl(serviceConfig.bmIpPort, "tcp://", LOCAL_STORE_PORT);
+
+    std::remove(filePath.c_str());
+}
+
+// Scenario: The C/Python Setup path only sets the default value for local_config.config_store_url, meta.
+// Expected: To follow the address provided by local_config and not be covered by the meta-key default.
+TEST_F(TestMmcConfigurationUrlResolve, Setup_OnlyLocalConfigStoreUrl_KeepsConfiguredValue)
+{
+    ClientConfig clientConfig;
+    auto config = CreateLocalConfigForUrlResolveTest();
+    SafeCopy(SETUP_STORE_URL, config.config_store_url, sizeof(config.config_store_url));
+
+    ASSERT_TRUE(clientConfig.Setup(&config));
+
+    EXPECT_EQ(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN),
+              std::string(SETUP_STORE_URL));
+    ExpectResolvedUrl(clientConfig.GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT), "tcp://",
+                      SETUP_STORE_PORT);
 }
 
 TEST_F(TestMmcConfigurationUrlResolve, LoadFromFile_ReloadsLogLevel)

@@ -37,8 +37,8 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| LocalService | Two nodes loaded with vLLM process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
+| MetaService | Select any node | `mmc.conf` (shared with LocalService) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url`、`ock.mmc.meta_service.metrics_url` |
+| LocalService | Two nodes loaded with vLLM process | `mmc.conf` (shared with MetaService) | `ock.mmc.meta_service_url`、`ock.mmc.local_service.protocol = device_rdma`、`ock.mmc.local_service.dram.size` |
 
 ## 环境说明
 
@@ -83,40 +83,21 @@ Installation of other non-official release versions for direct source compilatio
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService集成到推理框架中随推理进程一同启动，负责内存申请、数据读写和传输，MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
+The configuration of MetaService, LocalService at startup is imported from the configuration file. For integration deployment, the two components share a configuration file and point to the same document through their respective environmental variables, and the process automatically ignores each other ' s exclusive configuration.
 
-```text
-/usr/local/lib/python3.11/site-packages/memcache_hybrid/config
-```
+#### MemCache profile (MetaService shared with LocalService)
 
-#### MetaService 配置文件
-
-Select any node to start the node as MetaService, and modify the configuration to the IP of lock. mmc.meta_service_url, ock.mmc.meta_service.config_store_url, saving it as mmc-meta.conf.
+Select any node to act as the MetaService start node, prepare the same profile `mmc.conf` for each node, change IP from `ock.mmc.meta_service_url` and `ock.mmc.meta_service.config_store_url` to MetaService start node IP, and change memory capacity to the actual situation. `ock.mmc.local_service.config_store_url` is compatible with aliases and a separate LocalService configuration file needs to be maintained; LocalService automatically inherits the values of the Meta key when sharing one document.
 
 ```ini
-## IP 需要修改为启动节点IP
+## Use the IP address of the MetaService node.
 ock.mmc.meta_service_url = tcp://127.0.0.1:5000
 
-## IP 需要修改为启动节点IP
+## Use the IP address of the MetaService node.
 ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:6000
 
 ## HTTP service url
 ock.mmc.meta_service.metrics_url = http://127.0.0.1:8000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
-```
-
-#### LocalService 配置文件
-
-Prepare mmc-local.conf configuration files at each node to adapt IP and memory capacity to the actual situation.
-
-```ini
-## 配置为MetaService启动节点IP
-ock.mmc.meta_service_url = tcp://127.0.0.1:5000
-
-## 配置为MetaService启动节点IP
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
 
 ## Log level: debug, info, warn, error
 ock.mmc.log_level = info
@@ -163,7 +144,7 @@ export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
 export VLLM_TORCH_PROFILER_DIR=/home
 export VLLM_TORCH_PROFILER_WITH_STACK=0
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 
 vllm serve /data/GLM-4.7-w8a8/ \
     --host 0.0.0.0 \
@@ -229,7 +210,7 @@ export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
 export VLLM_TORCH_PROFILER_DIR=/home
 export VLLM_TORCH_PROFILER_WITH_STACK=0
 
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 
 vllm serve /data/GLM-4.7-w8a8/ \
     --host 0.0.0.0 \
@@ -278,7 +259,7 @@ vllm serve /data/GLM-4.7-w8a8/ \
 1. 添加了环境变量导入MemCache LocalService配置文件路径（这里给的是whl包默认配置文件路径）
 
     ```shell
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
     ```
 
 2. 添加 kv-transfer-config 启动参数
@@ -299,7 +280,7 @@ vllm serve /data/GLM-4.7-w8a8/ \
 First, there is the need to pull up the MetaService metadata management service.
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 

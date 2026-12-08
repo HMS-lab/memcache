@@ -28,7 +28,7 @@ source /usr/local/memcache_hybrid/set_env.sh
 ## Start the Metadata Service
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf;
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf;
 python3
 >>> from memcache_hybrid import MetaService
 >>> MetaService.main()

@@ -89,7 +89,7 @@ constexpr auto OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN =
 
 constexpr auto OKC_MMC_LOCAL_SERVICE_PROTOCOL = std::make_pair("ock.mmc.local_service.protocol", "host_rdma");
 constexpr auto OKC_MMC_LOCAL_SERVICE_DRAM_SIZE = std::make_pair("ock.mmc.local_service.dram.size", "128MB");
-constexpr auto OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE = std::make_pair("ock.mmc.local_service.max.dram.size", "1TB");
+constexpr auto OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE = std::make_pair("ock.mmc.local_service.max.dram.size", "3TB");
 constexpr auto OKC_MMC_LOCAL_SERVICE_HBM_SIZE = std::make_pair("ock.mmc.local_service.hbm.size", "0");
 constexpr auto OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE = std::make_pair("ock.mmc.local_service.max.hbm.size", "0");
 constexpr auto OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL =
@@ -141,6 +141,10 @@ constexpr auto OCK_MMC_ASYNC_FLUSH_INTERVAL_MS = std::make_pair("ock.mmc.storage
 constexpr auto OCK_MMC_ASYNC_FLUSH_BATCH_LIMIT = std::make_pair("ock.mmc.storage.async_flush.batch_limit", 20);
 constexpr auto OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT =
     std::make_pair("ock.mmc.local_service.dram.best_effort.enabled", false);
+
+// Deployment mode: "in_process"(default), "standalone"
+constexpr auto OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE =
+    std::make_pair("ock.mmc.local_service.deployment_mode", "in_process");
 
 constexpr auto OCK_MMC_DYNAMIC_CONFIG_ENABLE = std::make_pair("ock.mmc.dynamic_config.enable", true);
 constexpr auto OCK_MMC_DYNAMIC_CONFIG_INTERVAL =
@@ -204,6 +208,8 @@ constexpr uint64_t MEM_2MB_BYTES = 2ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MEM_128MB_BYTES = 128ULL * 1024ULL * 1024ULL;
 
 constexpr unsigned long PATH_MAX_LEN = 1023;
+
+constexpr uint64_t DEFAULT_MAX_DRAM_SIZE = 3 * TB_MEM_BYTES;
 
 constexpr uint64_t DEFAULT_BATCH_CHUNK_SIZE = 8 * MB_MEM_BYTES;
 

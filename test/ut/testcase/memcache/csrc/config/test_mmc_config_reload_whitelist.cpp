@@ -221,3 +221,45 @@ TEST_F(TestMmcConfigReloadWhitelist, RemovedKeyIsReported)
     EXPECT_EQ(captured.str().find("Config item <ock.mmc.local_service.dram.size> cannot be hot-reloaded"),
               std::string::npos);
 }
+
+// Shared configuration file scene: The baseline contains the peer key (ock.mmc.meta.*) and this process only cares about its own key.
+// Only the local key is reported when the local non-white list key is changed; the peer key cannot produce an error log, whether the value is changed or deleted.
+TEST_F(TestMmcConfigReloadWhitelist, ReportSkipsPeerKeysInSharedFile)
+{
+    SetIgnoredConfPrefixes({"ock.mmc.meta."});
+    std::map<std::string, std::string> initialItems;
+    initialItems["ock.mmc.log_path"] = "/var/log/test";
+    initialItems["ock.mmc.meta.ha.enable"] = "false";
+    SetNonHotReloadableBaseline(initialItems);
+
+    // Scenario I: Local keys and peer-to-end key extraction values change, only local keys are reported.
+    {
+        std::ofstream ofs(filePath_, std::ios::trunc);
+        ofs << "ock.mmc.log_path=/var/log/other\n";
+        ofs << "ock.mmc.meta.ha.enable=true\n";
+    }
+    KVParser firstParse;
+    ASSERT_EQ(firstParse.FromFile(filePath_), MMC_OK);
+    std::ostringstream captured;
+    std::streambuf *oldBuf = std::cout.rdbuf(captured.rdbuf());
+    ReportNonHotReloadableKeys(firstParse);
+    std::cout.rdbuf(oldBuf);
+    EXPECT_NE(captured.str().find("Config item <ock.mmc.log_path> cannot be hot-reloaded"), std::string::npos);
+    EXPECT_EQ(captured.str().find("ock.mmc.meta.ha.enable"), std::string::npos);
+
+    // Scenario 2: Local key takes value changes, peer keys are removed from the file and only local keys are reported.
+    {
+        std::ofstream ofs(filePath_, std::ios::trunc);
+        ofs << "ock.mmc.log_path=/var/log/other\n";
+    }
+    KVParser secondParse;
+    ASSERT_EQ(secondParse.FromFile(filePath_), MMC_OK);
+    captured.str("");
+    std::cout.rdbuf(captured.rdbuf());
+    ReportNonHotReloadableKeys(secondParse);
+    std::cout.rdbuf(oldBuf);
+    EXPECT_NE(captured.str().find("Config item <ock.mmc.log_path> cannot be hot-reloaded"), std::string::npos);
+    EXPECT_EQ(captured.str().find("ock.mmc.meta.ha.enable"), std::string::npos);
+
+    SetIgnoredConfPrefixes({});
+}

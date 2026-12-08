@@ -38,8 +38,8 @@ make -C build
 ## Start the Metadata Service
 
 ```shell
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf;
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf;
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf;
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf;
 mmc_meta_service &
 ```
 

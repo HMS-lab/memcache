@@ -57,13 +57,13 @@ public:
         : Base(std::forward<Args>(args)...), hooks_(hooks)
     {}
 
-    Result Erase(const std::string &key) override
+    Result Erase(const std::string_view &key) override
     {
         BeforeErase();
         return Base::Erase(key);
     }
 
-    Result EraseIfEmpty(const std::string &key, std::function<bool(const MmcMemObjMetaPtr &)> isEmpty) override
+    Result EraseIfEmpty(const std::string_view &key, std::function<bool(const MmcMemObjMetaPtr &)> isEmpty) override
     {
         BeforeErase();
         return Base::EraseIfEmpty(key, [&](const MmcMemObjMetaPtr &object) {
@@ -76,11 +76,11 @@ public:
         });
     }
 
-    void IterateIf(std::function<bool(const std::string &, const MmcMemObjMetaPtr &)> match,
+    void IterateIf(std::function<bool(const std::string_view &, const MmcMemObjMetaPtr &)> match,
                    std::map<std::string, MmcMemObjMetaPtr> &matched) override
     {
         Base::IterateIf(
-            [&](const std::string &key, const MmcMemObjMetaPtr &object) {
+            [&](std::string_view key, const MmcMemObjMetaPtr &object) {
                 if (hooks_->beforeMatch) {
                     hooks_->beforeMatch();
                 }
@@ -111,10 +111,10 @@ protected:
         hooks_ = std::make_shared<EraseHooks>();
         auto getType = [](const MmcMemObjMetaPtr &) { return MEDIA_DRAM; };
         if (std::get<0>(GetParam()) == MetaLruType::SHARDED_LRU) {
-            using Container = RewarmTestContainer<MmcMetaContainerShardedLRU<std::string, MmcMemObjMetaPtr>>;
+            using Container = RewarmTestContainer<MmcMetaContainerShardedLRU<std::string_view, MmcMemObjMetaPtr>>;
             manager_->metaContainer_ = MmcMakeRef<Container>(hooks_, getType, kTestShardCount).Get();
         } else {
-            using Container = RewarmTestContainer<MmcMetaContainerLRU<std::string, MmcMemObjMetaPtr>>;
+            using Container = RewarmTestContainer<MmcMetaContainerLRU<std::string_view, MmcMemObjMetaPtr>>;
             manager_->metaContainer_ = MmcMakeRef<Container>(hooks_, getType).Get();
         }
         manager_->globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>();

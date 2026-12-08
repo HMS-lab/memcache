@@ -92,6 +92,7 @@ mmc_meta_service_config_t create_default_meta_config()
     config.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
     config.lruShardCount = MMC_DEFAULT_META_LRU_SHARD_COUNT;
     config.netPoolBase = MMC_DEFAULT_META_NET_POOL_BASE;
+    config.worldSize = MMC_DEFAULT_META_RANK_CAPACITY;
     config.kvEvents.enable = false;
     config.kvEvents.transportType = static_cast<int32_t>(KV_EVENT_TRANSPORT::ZMQ);
     SafeCopy("", config.kvEvents.endpoint, sizeof(config.kvEvents.endpoint));
@@ -162,6 +163,7 @@ local_config create_default_local_config()
     SafeCopy("tcp://127.0.0.1:6000", cfg.config_store_url, sizeof(cfg.config_store_url));
     SafeCopy("", cfg.backend_id, sizeof(cfg.backend_id));
     SafeCopy("", cfg.node_label, sizeof(cfg.node_label));
+    SafeCopy("in_process", cfg.deployment_mode, sizeof(cfg.deployment_mode));
     // Leave empty by default: the configuration layer (ock.mmc.local_service.role) supplies the actual writer default.
     // Otherwise a Python writer default would silently override memory from a configuration file/environment variable.
     SafeCopy("", cfg.role, sizeof(cfg.role));
@@ -171,7 +173,7 @@ local_config create_default_local_config()
     SafeCopy("tcp://127.0.0.1:7000", cfg.hcom_url, sizeof(cfg.hcom_url));
     SafeCopy("1GB", cfg.dram_size, sizeof(cfg.dram_size));
     SafeCopy("0", cfg.hbm_size, sizeof(cfg.hbm_size));
-    SafeCopy("1TB", cfg.max_dram_size, sizeof(cfg.max_dram_size));
+    SafeCopy(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.second, cfg.max_dram_size, sizeof(cfg.max_dram_size));
     SafeCopy("0", cfg.max_hbm_size, sizeof(cfg.max_hbm_size));
     cfg.client_retry_milliseconds = 0;
     cfg.client_timeout_seconds = 60UL;
@@ -196,6 +198,7 @@ std::string local_config_to_string(const local_config &config)
     oss << "  backend_id: " << config.backend_id << "\n";
     const std::string nodeLabel(config.node_label, strnlen(config.node_label, sizeof(config.node_label)));
     oss << "  node_label: " << nodeLabel << "\n";
+    oss << "  deployment_mode: " << config.deployment_mode << "\n";
     oss << "  role: " << config.role << "\n";
     oss << "  log_level: " << config.log_level << "\n";
     oss << "  world_size: " << config.world_size << "\n";
@@ -285,6 +288,8 @@ static int32_t LoadAndValidateConfig(const local_config *config)
     // Record the fixed baseline (initialized config values + built-in defaults)
     // for non-hot-reloadable change reporting.
     SetNonHotReloadableBaseline(g_clientConfig.GetAllItems());
+    // Skip peer-component settings during hot reload to avoid spurious warnings.
+    SetIgnoredConfPrefixes(g_clientConfig.GetIgnoredConfPrefixes());
     return MMC_OK;
 }
 

@@ -31,7 +31,7 @@
 
 ## Runtime and Configuration
 
-- Common configuration files: `config/mmc-meta.conf`, `config/mmc-local.conf`.
+- Use `config/mmc.conf` for MetaService, LocalService, and SSD in integrated or disaggregated deployments. Separate configuration files remain supported. The repository ships a single template.
 - Installation and usage documentation: `docs/zh/install_whl.md`, `docs/zh/install_run.md`.
 - Configuration parameter descriptions: `docs/zh/memcache_config.md`.
 - Common environment variables: `MMC_META_CONFIG_PATH`, `MMC_LOCAL_CONFIG_PATH`, `MEMCACHE_HYBRID_HOME_PATH`, `LD_LIBRARY_PATH`. See `docs/zh/environment_variables.md` for details.

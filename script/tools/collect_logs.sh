@@ -291,8 +291,8 @@ collect_config_files() {
     local dest_dir="$1"
     mkdir -p "$dest_dir"
 
-    local meta_cfg="${MMC_META_CONFIG_PATH:-${MEMCACHE_INSTALL_DIR}/latest/config/mmc-meta.conf}"
-    local local_cfg="${MMC_LOCAL_CONFIG_PATH:-${MEMCACHE_INSTALL_DIR}/latest/config/mmc-local.conf}"
+    local meta_cfg="${MMC_META_CONFIG_PATH:-${MEMCACHE_INSTALL_DIR}/latest/config/mmc.conf}"
+    local local_cfg="${MMC_LOCAL_CONFIG_PATH:-${MEMCACHE_INSTALL_DIR}/latest/config/mmc.conf}"
 
     for cfg in "$meta_cfg" "$local_cfg"; do
         if [[ -f "$cfg" ]]; then

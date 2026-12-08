@@ -233,7 +233,7 @@ int32_t mmcc_put(const char *key, mmc_buffer *buf, mmc_put_options options, uint
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`: Keys for data, length < = 256 bytes.
 - `buf`：要放入的数据缓冲区。
 - `options`：放置操作的选项。
 - `flags`：可选标志，保留字段。
@@ -255,7 +255,7 @@ int32_t mmcc_get(const char *key, mmc_buffer *buf, uint32_t flags);
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`: Keys for data, length < = 256 bytes.
 - `buf`：存储获取数据的缓冲区。
 - `flags`：可选标志，保留字段。
 
@@ -276,7 +276,7 @@ int32_t mmcc_query(const char *key, mmc_data_info *info, uint32_t flags);
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`: Keys for data, length < = 256 bytes.
 - `info`：存储数据信息的结构体。
 - `flags`：可选标志，保留字段。
 
@@ -332,7 +332,7 @@ A key exists if it has a readable replica in HBM or DRAM, or exists only in SSD.
 
 **参数**
 
-- `key`：数据的键，长度小于256个字节。
+- `key`: Keys for data, length < = 256 bytes.
 - `flags`：可选标志，保留字段。
 
 **返回值**
@@ -353,7 +353,7 @@ int32_t mmcc_batch_query(const char **keys, size_t keys_count, mmc_data_info *in
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `info`：输出的键的 Blob 信息。
 - `flags`：操作标志。
@@ -375,7 +375,7 @@ int32_t mmcc_batch_add_lease(const char **keys, uint32_t keys_count, uint64_t le
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `lease_ttl_ms`：要增加的租约时间，单位为毫秒；为 `0` 时使用 MetaService 配置的默认租期。
 - `results`：每个增加租约操作的结果，`0` 表示成功，其他值表示失败。
@@ -397,7 +397,7 @@ int32_t mmcc_batch_remove_lease(const char **keys, uint32_t keys_count);
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 
 **返回值**
@@ -418,7 +418,7 @@ int32_t mmcc_batch_malloc(const char **keys, uint32_t keys_count, const size_t *
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `sizes`：每个 key 对应的 GVA blob 大小。
 - `options`：申请 GVA blob 的选项。
@@ -478,7 +478,7 @@ The writing of the visible notification MetaService given key has been completed
 
 **参数**
 
-- `keys`: A list of completed keys with a length of less than 256 bytes per key.
+- `keys`: A list of completed keys with each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `writeResults`: with `keys` Each key of the same length writes the result.`0` Expression of success (reciprocal) `MMC_WRITE_OK`,blob flipped `READABLE`No, I'm not. `0` Expression of failure (reciprocal) `MMC_WRITE_FAIL`，MetaService The blob is to be removed.
 - `outResults`: An output array of the same length as `keys`, each element being the actual update of the key by MetaService.
@@ -532,7 +532,7 @@ Batch to determine whether multiple keys exist in a distributed memory cache, an
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `exist_results`: The output's existential array, distributed by the caller, is not less than `keys_count` in length; the values for each element are as follows:
     - `MMC_OK` (`0`): Existence
@@ -558,7 +558,7 @@ int32_t mmcc_prefetch_keys(const char **keys, uint32_t keys_count, uint16_t src_
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `src_media`：源介质类型（`MMC_MEDIA_HBM`/`MMC_MEDIA_DRAM`/`MMC_MEDIA_SSD`），默认行为传 `MMC_MEDIA_SSD`，预留参数。
 - `dst_media`：目标介质类型，默认行为传 `MMC_MEDIA_DRAM`，预留参数。
@@ -582,7 +582,7 @@ int32_t mmcc_evict_keys(const char **keys, uint32_t keys_count, uint16_t src_med
 
 **参数**
 
-- `keys`：数据键数组，每个键长度小于256个字节。
+- `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `src_media`：源介质类型（`MMC_MEDIA_HBM`/`MMC_MEDIA_DRAM`/`MMC_MEDIA_SSD`），默认行为传 `MMC_MEDIA_DRAM`，预留参数。
 - `dst_media`：目标介质类型，默认行为传 `MMC_MEDIA_SSD`，预留参数。
@@ -606,7 +606,7 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
 
 **参数**
 
-- `keys`：数据对象的键数组，每个键长度小于256个字节。
+- `keys`: Key arrays for data objects, each key length < = 256 bytes.
 - `keys_count`：数组中键的数量。
 - `bufs`：要放入的数据缓冲区数组。
 - `options`：批量放置操作的选项。
@@ -630,7 +630,7 @@ int32_t mmcc_batch_get(const char **keys, uint32_t keys_count, mmc_buffer *bufs,
 
 **参数**
 
-- `keys`：数据对象的键数组，每个键长度小于256个字节。
+- `keys`: Key arrays for data objects, each key length < = 256 bytes.
 - `keys_count`：数组中键的数量。
 - `bufs`：存储检索数据的数据缓冲区数组。
 - `flags`：可选标志，保留字段。
@@ -724,7 +724,7 @@ int32_t mmc_set_log_level(int level);
 - `logLevel`：日志级别。
 - `logFunc`：外部日志函数。
 - `tlsConfig`：TLS配置。
-- `configStoreURL`：配置存储的URL，取值来源为 `ock.mmc.local_service.config_store_url`。etcd HA 模式下，仅持有元数据、不创建 BM 的客户端（`init_bm=False`）依赖该 URL 发现动态端口的 MetaService；为空或非 `etcd://` 时不启用该发现，回退为按 `discoveryURL` 直连。
+- `configStoreURL`: Configure the stored URL with priority to the source `ock.mmc.meta_service.config_store_url`, and back to the compatible alias `ock.mmc.local_service.config_store_url` when not configured (both keys are configured using the meta key). In etcd HA mode, only the client (`init_bm=False`) that holds metadata and does not create BM relies on the URL to discover a dynamic port MetaService; if empty or non-`etcd://` does not enable the discovery, back to `discoveryURL` straight.
 - `configStoreTlsConfig`：配置存储的TLS配置，与 `ock.mmc.local_service.config_store_tls.*` 同源；etcd HA 发现需要，缺失会导致 TLS 集群下发现失败。
 - `worldSize`：世界大小，取值来源为 `ock.mmc.local_service.world_size`（默认 256）；用于创建 client-only 的配置存储。
 
@@ -864,5 +864,5 @@ TLS配置结构体，包含以下字段：
 ## 注意事项
 
 - 推荐调用顺序：`mmc_setup` -> `mmc_init` -> 数据读写接口 -> `mmc_uninit`。
-- The length of all keys shall be less than 256 bytes.
+- All keys shall be non-empty and long < = 256 bytes.
 - 批量操作可以提高处理效率。

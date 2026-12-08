@@ -18,6 +18,19 @@ export INCREMENTAL=${6:-OFF}
 export BUILD_UBSIO=${7:-ON}
 export BUILD_CPP_EXAMPLE=${8:-OFF}
 export BUILD_PYTHON_WHL_TYPE=${9:-release}
+BUILD_DATE=${10:-}
+
+if [ -n "${BUILD_DATE}" ]; then
+    if [ "${BUILD_PYTHON_WHL_TYPE}" != "daily" ]; then
+        echo "Error: --build_date can only be used with --build_python_whl_type daily" >&2
+        exit 1
+    fi
+    if [[ ! "${BUILD_DATE}" =~ ^[0-9]{8}$ ]] ||
+        [ "$(date -d "${BUILD_DATE}" +%Y%m%d 2>/dev/null)" != "${BUILD_DATE}" ]; then
+        echo "Error: invalid build date '${BUILD_DATE}', expected a valid date in YYYYMMDD format" >&2
+        exit 1
+    fi
+fi
 
 readonly SCRIPT_FULL_PATH=$(dirname $(readlink -f "$0"))
 readonly PROJECT_FULL_PATH=$(dirname "$SCRIPT_FULL_PATH")
@@ -61,7 +74,7 @@ fi
 
 VERSION="$(cat VERSION | tr -d '[:space:]')"
 if [ "${BUILD_PYTHON_WHL_TYPE}" == "daily" ]; then
-    BUILD_DATE=$(date +%Y%m%d)
+    BUILD_DATE="${BUILD_DATE:-$(date +%Y%m%d)}"
     export MEMCACHE_VERSION="${VERSION}".dev"${BUILD_DATE}"
 elif [ "${BUILD_PYTHON_WHL_TYPE}" == "release" ]; then
     export MEMCACHE_VERSION="${VERSION}"

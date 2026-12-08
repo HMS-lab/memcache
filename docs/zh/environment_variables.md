@@ -6,13 +6,20 @@ This document lists the core environment variables for MemCache and their uses.
 
 以下环境变量在程序运行时读取，用于控制运行时行为：
 
+> In integrated deployments, point `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH` to the same file. Each process applies the settings for its own component.
+>
+> In disaggregated deployments, standalone LocalService and the inference process can also share the file. Set `MMC_LOCAL_SERVICE_DRAM_SIZE=0` for inference and leave it unset for standalone LocalService to use the file’s value.
+>
+> When SSD caching is enabled (`ock.mmc.local_service.storage.enabled = true`), setting `MMC_LOCAL_SERVICE_DRAM_SIZE=0` also disables SSD caching for the inference process. Both processes can still use the same file.
+
 | 环境变量名 | 默认值 | 说明 |
 |-----------|-------|------|
-| `MMC_META_CONFIG_PATH` | 无（必填） | MetaService 配置文件路径，指向 `mmc-meta.conf`。未设置时 MetaService 无法启动。 |
-| `MMC_LOCAL_CONFIG_PATH` | 无（必填） | LocalService 配置文件路径，指向 `mmc-local.conf`。LocalService 初始化时读取。 |
+| `MMC_META_CONFIG_PATH` | None (required) | Path to the MetaService configuration. Use the shared `mmc.conf` or your own separate MetaService file. MetaService requires this variable at startup. |
+| `MMC_LOCAL_CONFIG_PATH` | None (required) | Path to the LocalService configuration. Use the shared `mmc.conf` or your own separate LocalService file. LocalService reads it during initialization. |
 | `MMC_LOCAL_SERVICE_BACKEND_ID` | 无 | kv_event 后端标识（如 Pod IP）。配置项 `ock.mmc.local_service.backend_id` 为空时回退到此值。 |
 | `MMC_LOCAL_SERVICE_NODE_LABEL` | None | The locally configured node_label is used for empty hours. Up to 63 bytes, the start of LocalService too long, failed. |
 | `MMC_LOCAL_SERVICE_ROLE` | `writer` | Node role: `writer` (P side, participates in write distribution) / `memory` (D side, provides memory only). Used when `ock.mmc.local_service.role` is not explicitly configured; meaningful only with `alloc_strategy = local_first`. |
+| `MMC_LOCAL_SERVICE_DRAM_SIZE` | None | Overrides `ock.mmc.local_service.dram.size`. For disaggregated deployments with a shared file, set it to `0` for inference and leave it unset for standalone LocalService. Accepted examples include `0`, `0GB`, and `600GB`. LocalService logs invalid values and falls back to the file’s setting. |
 | `MMC_ENABLE_PER_RANK_METRICS` | 未设置=关闭 | 开启 per-rank Prometheus 指标，取值 `1`/`true`/`ON`/`on`。仅 MetaService 进程生效。 |
 | `MMC_DEVICE_ID` | 设备总数-1 | Python 示例使用的设备 ID，由 `run_all_examples.sh` 自动选择空闲设备并设置。 |
 
@@ -20,7 +27,7 @@ This document lists the core environment variables for MemCache and their uses.
 
 | 环境变量名 | 默认值 | 说明 |
 |-----------|-------|------|
-| `UBSIO_CONFIG_PATH` | None | The path to the UBSIO configuration file. When the SSD cache is enabled, it usually needs to be set to the same value as MMC_LOCAL_CONFIG_PATH to ensure that the UBSIO module can read the mmc-local.conf file containing the ubsio.* configuration. |
+| `UBSIO_CONFIG_PATH` | None | Path to the UBSIO configuration. When SSD caching is enabled, LocalService sets this to the value of `MMC_LOCAL_CONFIG_PATH` before initializing UBSIO so it can read the `ubsio.*` settings. |
 
 ## HA / K8s 环境变量
 
@@ -65,17 +72,17 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/memfabric_hybrid/set_env.sh
 source /usr/local/memcache_hybrid/set_env.sh
 
-# 设置配置文件路径
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+# Set the configuration paths. A single mmc.conf covers MetaService, LocalService, and SSD.
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
 ```
 
 ### whl 安装后运行前设置
 
 ```bash
 # whl 安装后配置文件位于 site-packages 下
-export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-meta.conf
-export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc-local.conf
+export MMC_META_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf
 ```
 
 ### K8S HA 部署

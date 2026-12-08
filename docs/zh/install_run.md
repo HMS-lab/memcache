@@ -46,9 +46,10 @@ Run the following command:
 bash script/build_and_pack_run.sh --build_mode RELEASE --build_test OFF
 ```
 
-- build_and_pack_run.sh supports six parameters: `--build_mode <build_mode>`, `--build_test <build_test>`, `--incremental`, `--build_ubsio`, `--build_cpp_example` and `--build_python_whl_type`.
+- build_and_pack_run.sh supports seven parameters: `--build_mode <build_mode>`, `--build_test <build_test>`, `--incremental`, `--build_ubsio`, `--build_cpp_example`, `--build_python_whl_type` and `--build_date`.
 - `build_mode`: Build type. Options are `RELEASE`, `DEBUG`, or `ASAN`; the default is `RELEASE`.
 - `build_test`: Whether to package test tools. Options are `ON` or `OFF`; the default is `OFF`.
+- build_date: Only for `--build_python_whl_type daily`, specify a valid `YYYYMMDD` date, change the suffix of wheel 's `.devYYYYMMDD` version; use the current date if not specified, and do not change the source code or run package version used for the construction.
 
 After a successful build, the run package is placed in `output/`, and the wheel package is placed in `output/memcache/wheel/`.
 
@@ -97,21 +98,24 @@ source /usr/local/memfabric_hybrid/set_env.sh
 
 ### Start MetaService
 
+> Profile description: `mmc.conf` is provided under the installation directory `config/`, a document that covers all scenes of MetaService, LocalService and SSD (recommended). Still supports the configuration of MetaService and LocalService, respectively, but independent templates are no longer available with packages and need to be created to remove the required configurations from `mmc.conf`.
+
 MetaService runs as a standalone process. Start it after configuring its settings.
 
 **1. Edit the configuration file**
 
-After installation, the configuration file is at `memcache_hybrid/latest/config/mmc-meta.conf` under the installation directory.
+The `memcache_hybrid/latest/config/` directory where the configuration file is located after installation is complete, using `mmc.conf`.
 
 **Copy the configuration file elsewhere before editing it to prevent it from being overwritten during reinstallation.**
 
-Before running, configure `mmc-meta.conf` according to the [MetaService configuration options](./memcache_config.md).
+Need to be based before running [MetaService Configuration](./memcache_config.md) Configure the profile mmc.conf.
 
 **2. Set the configuration file path**
 
 ```bash
 # This uses the default installation path; change it to the actual path
-export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+# For separate configuration files, use the path to your own mmc-meta.conf.
 ```
 
 **3. Start MetaService**
@@ -126,17 +130,18 @@ LocalService acts as a client and provides APIs to application processes through
 
 **1. Edit the configuration file**
 
-After installation, the configuration file is at `memcache_hybrid/latest/config/mmc-local.conf` under the installation directory.
+`memcache_hybrid/latest/config/` directory with `mmc.conf`
 
 **Copy the configuration file elsewhere before editing it to prevent it from being overwritten during reinstallation.**
 
-Before running, configure `mmc-local.conf` according to the [LocalService configuration options](./memcache_config.md).
+Need to be based before running [LocalService Configuration](./memcache_config.md) Configure profile mmc.conf
 
 **2. Set the configuration file path**
 
 ```bash
 # This uses the default installation path; change it to the actual path
-export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/usr/local/memcache_hybrid/latest/config/mmc.conf
+# For separate configuration files, use the path to your own mmc-local.conf.
 ```
 
 **3. Include the header**

@@ -48,14 +48,16 @@ flowchart TB
 
 | Component | Location of deployment | Profile | Key Profile |
 | --- | --- | --- | --- |
-| MetaService | Select any node | `mmc-meta.conf` | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
-| Independent LocalService | One process per node | `mmc-local-standalone.conf` | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
-| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc-local.conf` | `ock.mmc.meta_service_url`、`ock.mmc.local_service.dram.size = 0` |
+| MetaService | Select any node | `mmc.conf` (three components shared) | `ock.mmc.meta_service_url`、`ock.mmc.meta_service.config_store_url` |
+| Independent LocalService | One process per node | `mmc.conf` (three components shared) | `ock.mmc.local_service.protocol = device_sdma`、`ock.mmc.local_service.dram.size` |
+| vLLM + LocalService | All nodes loaded with the reasoning process | `mmc.conf` (three components shared) | `ock.mmc.meta_service_url`、`MMC_LOCAL_SERVICE_DRAM_SIZE = 0` |
 | Request forwarding proxy | Any machine with access to the P/D node | `load_balance_proxy_server_example.py` (provided by vllm-ascend, can be encapsulated as `start_proxy.sh` pull-up) | `--host`, `--port`, `--prefiller-hosts`, `--decoder-hosts` etc. Fill in by actual P/ D node IP and port |
 
-> Note: Two LocalService configurations need to be consistent except for `dram.size`, and `meta_service_url`, `config_store_url` must point to the MetaService node.
+> Description: Three components share the same `mmc.conf`, where `meta_service_url` and `config_store_url` must point to the node of MetaService.
 >
-> `ock.mmc.local_service.dram.size` in `mmc-local.conf` on the side of the client (vLLM process) needs to be clearly set to `0`: the default value of the configuration item is not 0 and does not set it to add an additional DRAM to the reasoning process.
+> The reasoning process (vLLM built-in LocalService) requires the environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` to indicate that it does not contribute DRAM, which takes precedence over the configuration file; the independent LocalService process does not set the variable and follows the size of the file.
+>
+> A single file can also be shared when the SSD cache (`ock.mmc.local_service.storage.enabled = true`) is enabled: When the reasoned process is set to `MMC_LOCAL_SERVICE_DRAM_SIZE=0`, the application will automatically close the process's SSD switch, and only the independent LocalService that contributes to DRAM will actually enable SSD.
 
 ## 测试结果
 
@@ -145,21 +147,19 @@ pip install memcache_hybrid==1.3.1 --force-reinstall --no-deps
 
 MemCache由MetaService和LocalService两个组件构成，其中LocalService负责内存申请、数据读写和传输；MetaService作为独立进程启动，通过TCP与LocalService建立连接，负责元数据管理、数据淘汰、主备切换（高可用等功能）。
 
-For MemCache on A3, use the device_sdma protocol with the [separate deployment](https://ascend-memcache.readthedocs.io/zh-cn/latest/getting_started/MemCache%2BvLLM%2BA3%E7%8B%AC%E7%AB%8B%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B/) mode for optimal performance.
+For optimal performance on A3, use `device_sdma` with [disaggregated deployment](../../MemCache+vLLM+A3分离部署案例.md).
 
-On startup, the configurations of MetaService, LocalService are imported from the respective configuration files, the default configuration files are in the memcache whl package config directory.
+The configuration of MetaService and LocalService is imported from the same `mmc.conf` at startup, and the default profile is in the mmcache whl package config directory.
 
 ```text
 /usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/
 ```
 
-其中mmc-meta.conf为MetaService配置文件；mmc-local.conf为LocalService配置文件。
+The MetaService, independent LocalService processes share the same mmc.conf as the reasoning process, and are configured in this document as follows.
 
-#### MetaService 配置文件
+#### MetaService configuration (shared with mmc.conf)
 
-在任一节点上准备MetaService配置文件。
-
-Replace the following `<ip_or_domain>` field with an IP address or domain name in the physical environment, where the port can be modified as necessary, with simultaneous changes to the IP or domain name and port in the LocalService configuration file.
+Select any node to be the start point of MetaService, replace the following `<ip_or_domain>` field with an IP address or domain name in the actual environment, with the port modified as necessary, with simultaneous changes to the IP or domain and port in the independent LocalService configuration, to be kept as mmc.conf (the three components are the same).
 
 ```ini
 ## Meta service start-up url
@@ -177,21 +177,16 @@ ock.mmc.log_level = info
 ## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
 ```
 
-#### LocalService 配置文件
+#### The reasoning process no longer prepares the configuration file alone
 
-在所有节点上准备LocalService配置文件。
+Internal to the reasoning process LocalService and independence LocalService Common share `mmc.conf`, switch to the environment variable `MMC_LOCAL_SERVICE_DRAM_SIZE=0` Means you're not contributing to the memory. See the details. 4.2、4.3 Day. `run_dp_template.sh`。
+
+#### Add a separate configuration for LocalService
+
+Add the following configuration to the same mmc.conf as the capacity of the independent LocalService:
 
 ```ini
-## Meta service start-up url
-## Keep consistent with the same name configuration in mmc-meta.conf
-ock.mmc.meta_service_url = tcp://<ip_or_domain>:5000
-
-## Config store url
-## Keep consistent with the same name configuration in mmc-meta.conf
-ock.mmc.local_service.config_store_url = tcp://<ip_or_domain>:6000
-
-## Log level: debug, info, warn, error
-ock.mmc.log_level = info
+## Reuse ock.mmc.meta_service.config_store_url from the shared section of mmc.conf.
 
 ## Data transfer protocol options
 ock.mmc.local_service.protocol = device_sdma
@@ -200,31 +195,8 @@ ock.mmc.local_service.protocol = device_sdma
 ## 根据实际情况修改dram的size
 ock.mmc.local_service.dram.size = 100GB
 
-## max DRAM space usage
-ock.mmc.local_service.max.dram.size = 1024GB
-
 ## For more configuration options and advanced parameters, please refer to the official documentation: [MemCache Configuration Guide](https://gitcode.com/Ascend/memcache/blob/master/doc/memcache_config.md)
 ```
-
-The separate deployment mode requires two configurations for each of the individual LocalService processes and for the Clints that integrate the VLLM reasoning processes. In this case, the independent LocalService processes contribute memory. The VLLM integrated Client processes are responsible for data reading, writing, transmission, etc. The two profiles are as follows, and the other fields need to be consistent:
-
-- **Independent LocalService process configuration file**
-
-    ```ini
-    ## DRAM space usage
-    ## 根据实际情况修改dram的size
-    ock.mmc.local_service.dram.size = 100GB
-    ```
-
-- **The VLLM reasoning process Client configuration file**
-
-    ```ini
-    ## DRAM space usage
-    ## dram的size设置为0，不贡献内存
-    ock.mmc.local_service.dram.size = 0
-    ```
-
-It is suggested to save as `mmc-local-standalone.conf` and `mmc-local.conf`, respectively.
 
 #### 准备独立LocalService进程启动脚本
 
@@ -390,7 +362,8 @@ export ASCEND_RT_VISIBLE_DEVICES=$1
 
 export PYTHONHASHSEED=0
 # 修改配置文件为实际路径，此处为示例
-export MMC_LOCAL_CONFIG_PATH=/xxx/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/xxx/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 # 此环境变量可减少部分kvcache读写量，在某些场景下可优化性能，但也可能影响前缀命中率，建议实测按需设置。
 # 不设置为默认行为，设置0为最激进策略，其他值可设置为最小可命中token数的倍数，以dsv4模型block_size=128为例，可以设置为16384的倍数。
 # vllm环境变量参考https://docs.vllm.com.cn/en/latest/configuration/env_vars/?h=environment
@@ -491,7 +464,8 @@ export HCCL_BUFFSIZE=1024
 export ASCEND_RT_VISIBLE_DEVICES=$1
 export PYTHONHASHSEED=0
 # 修改配置文件为实际路径，此处为示例
-export MMC_LOCAL_CONFIG_PATH=/xxx/mmc-local.conf
+export MMC_LOCAL_CONFIG_PATH=/xxx/mmc.conf
+export MMC_LOCAL_SERVICE_DRAM_SIZE=0
 # 此环境变量可减少部分kvcache读写量，在某些场景下可优化性能，但也可能影响前缀命中率，建议实测按需设置。
 # 不设置为默认行为，设置0为最激进策略，其他值可设置为最小可命中token数的倍数，以dsv4模型block_size=128为例，可以设置为16384的倍数。
 # vllm环境变量参考https://docs.vllm.com.cn/en/latest/configuration/env_vars/?h=environment
@@ -620,7 +594,7 @@ vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-w8a8
 Starts the MetaService metadata management service at any node, and the configuration file path is changed to the actual path.
 
 ```bash
-export MMC_META_CONFIG_PATH=/xxx/mmc-meta.conf
+export MMC_META_CONFIG_PATH=/xxx/mmc.conf
 python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
 
@@ -629,7 +603,8 @@ python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
 Starts the LocalService independent process at all nodes and changes the configuration file path to the actual path.
 
 ```bash
-export MMC_LOCAL_CONFIG_PATH="/xxx/mmc-local-standalone.conf"
+# Share the file with MetaService and inference. Leave MMC_LOCAL_SERVICE_DRAM_SIZE unset to use the configured capacity.
+export MMC_LOCAL_CONFIG_PATH="/xxx/mmc.conf"
 python3 memcache_standalone.py
 ```
 

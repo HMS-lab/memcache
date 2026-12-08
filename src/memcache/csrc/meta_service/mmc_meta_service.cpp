@@ -107,10 +107,12 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     extConfig.haEnable = options_.haEnable;
     extConfig.prefetchEnabled = options.prefetchEnabled;
     extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
-    MMC_RETURN_ERROR(metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow,
-                                          extConfig, options.evictYieldInterval, options.evictYieldDurationUs,
-                                          options_.lruShardCount, static_cast<MetaLruType>(options_.lruType)),
-                     "Failed to start meta mgr proxy of meta service " << name_);
+    MMC_RETURN_ERROR(
+        metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow, extConfig,
+                             options.evictYieldInterval, options.evictYieldDurationUs, options_.lruShardCount,
+                             static_cast<MetaLruType>(options_.lruType),
+                             options_.worldSize == 0 ? MMC_DEFAULT_META_RANK_CAPACITY : options_.worldSize),
+        "Failed to start meta mgr proxy of meta service " << name_);
     MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
                      "Failed to apply defrag evict waste percent threshold of meta service " << name_);
 
@@ -360,10 +362,8 @@ Result MmcMetaService::ClearResource(uint32_t rank)
     // SSD 数据由 UBS IO 管理，未注册为 allocator segment；断链时需单独清理容器中的 SSD blob。
     // This must be done before the Media anti-registration: Unmount removes the rank storage record when it succeeds.
     // 若放在之后，CleanSsdBlobs 里的 IsSsdAvailable 恒为 false，SSD blob 元数据将永久残留。
-    // 注意：CleanSsdBlobs 内部会调用 RemoveBlobs -> EraseIf 做全表扫描，key 规模大时非常慢，
-    // 其内部已按 rank 是否注册过 storage 短路：未开 SSD 时这里几乎是零开销。
     if (metaMgrProxy_ != nullptr) {
-        Result ret = metaMgrProxy_->CleanSsdBlobs(rank);
+        Result ret = metaMgrProxy_->CleanSsdBlobs(rank, true);
         if (ret != MMC_OK) {
             MMC_LOG_WARN("Clean SSD blobs failed for rank=" << rank << ", ret=" << ret);
         }
@@ -511,16 +511,19 @@ void MmcMetaService::Stop()
         UnregisterPeriodicTask("metrics_report");
         started_ = false;
     }
-    // 无锁阶段：执行含 join 的停止。metaNetServer_->Stop() 会 join net worker，
-    // 若上方仍持 mutex_，worker 处理断链时在 ClearResource:219 等 mutex_ 即永久挂死。
-    metaBackUpMgrPtr_->Stop();
-    metaMgrProxy_->Stop();
-    metaNetServer_->Stop();
-    // 反注册 broken handler：置空 confStore_ 前先清掉 MF 侧 externalBrokenHandler_，
-    // 避免 worker 线程在析构期间仍回调本对象的 lambda（访问 this->confStore_）触发崩溃。
+    // Unregistered brooken handler: The break-up does not trigger ClearResource (starded_=false) any longer during the stopover.
+    // But untie it here to avoid repeated access to ClearResource during the stopover.
     if (confStore_ != nullptr) {
         confStore_->RegisterServerBrokenHandler(nullptr);
     }
+    // Stop the network layer andjoin is on the way to workker: HandleAlloc / HandleXxx may still have a nudity pointer returned by FindLocList.
+    // The MetaMgrProxy::Stop-> MmcMetaManager::Stop index must be emptied after they exit, otherwise UAF will be.
+    if (metaNetServer_ != nullptr) {
+        metaNetServer_->Stop();
+    }
+    // Backup and manager (manager stop internal meeting blibIndex_.Clar()) is no longer available.
+    metaBackUpMgrPtr_->Stop();
+    metaMgrProxy_->Stop();
     confStore_ = nullptr;
     metadata_.clear();
     ock::smem::StoreFactory::DestroyStore(options_.configStoreURL);
