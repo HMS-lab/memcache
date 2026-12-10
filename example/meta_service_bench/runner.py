@@ -73,7 +73,7 @@ def check_explicit_keys(loader, node, location):
 
 
 def load_config(stream):
-    """Load YAML normally outside the two explicit matrix sections."""
+    """Load YAML and validate the explicit matrix sections and optional tag."""
     class ConfigLoader(yaml.SafeLoader):
         depth = 0
         matrix_section = None
@@ -96,17 +96,21 @@ def load_config(stream):
         root = loader.get_single_node()
         if not isinstance(root, yaml.MappingNode):
             raise ValueError("expected a configuration mapping")
-        sections = set()
+        explicit_fields = set()
         for key, value in root.value:
-            if not isinstance(key, yaml.ScalarNode) or key.value not in ("bench", "iterations"):
+            if not isinstance(key, yaml.ScalarNode) or key.value not in ("bench", "iterations", "tag"):
                 continue
-            if key.value in sections:
+            if key.value in explicit_fields:
                 raise ValueError(f"duplicate section {key.value!r}")
-            sections.add(key.value)
-            check_explicit_keys(loader, value, key.value)
-        if missing := {"bench", "iterations"} - sections:
+            explicit_fields.add(key.value)
+            if key.value != "tag":
+                check_explicit_keys(loader, value, key.value)
+        if missing := {"bench", "iterations"} - explicit_fields:
             raise ValueError(f"missing explicit section(s): {', '.join(sorted(missing))}")
-        return loader.construct_document(root)
+        cfg = loader.construct_document(root)
+        if "tag" in cfg:
+            validate_string(cfg["tag"], "tag")
+        return cfg
     finally:
         loader.dispose()
 
@@ -1054,7 +1058,8 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
             flamegraph_pid = metrics.get("meta_service_pid")
 
     if client is not None:
-        doc = {
+        doc = {"tag": cfg["tag"]} if "tag" in cfg else {}
+        doc.update({
             "started_at": started_at,
             "duration_s": duration_s,
             "workload_started_at": profile.started_at,
@@ -1074,7 +1079,7 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
             **params,
             **metrics,
             "output": output,
-        }
+        })
         result = client[mongo["database"]][mongo["collection"]].insert_one(doc)
         print(f"Saved to MongoDB: {result.inserted_id}", flush=True)
 
