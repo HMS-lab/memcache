@@ -1,3 +1,5 @@
+# tag: "metadata-baseline"  # Optional label for all MongoDB results from this config.
+
 bench:
   binary: ./build/example/meta_service_bench/bench_meta_service
   cwd: /workspace/memcache

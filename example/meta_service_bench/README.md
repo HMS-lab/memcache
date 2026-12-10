@@ -216,6 +216,17 @@ The runner executes `bench.rerun` rounds. Each round visits the workloads in `it
 each workload against all builds in `bench` order before moving to the next workload. Stdout marks each
 round's beginning and end and shows the build, workload, and round number before each benchmark.
 
+Set an optional top-level `tag`, for example `tag: "metadata-baseline"`, to label every MongoDB
+result from the config with the same nonempty string across all builds, workloads, and reruns.
+The runner writes `tag` as the first application field in each tagged document. Omit the setting
+to save results without a tag.
+
+In Metabase, filter by `tag`. If the field is missing after a tagged run, sync the collection schema.
+To show `tag` first, drag it to the top of the visualization's Columns list and save the question.
+For a collection-wide default, set a custom column order in table metadata.
+[Table visualization settings](https://www.metabase.com/docs/latest/questions/visualizations/table)
+and [table metadata settings](https://www.metabase.com/docs/latest/data-modeling/metadata/metadata-editing).
+
 Set the optional top-level `stdout_file` to a path such as `bench-run.log` to save a live copy of the
 runner's stdout, including benchmark results, in one file for the entire invocation. Relative paths
 use the runner's working directory, and the parent directory must exist. The runner inserts its UTC

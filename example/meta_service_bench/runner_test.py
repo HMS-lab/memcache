@@ -37,6 +37,22 @@ def load_runner():
 RUNNER = load_runner()
 
 
+class ConfigTagTest(unittest.TestCase):
+    # Accept an omitted tag, and reject duplicate tags and values that are not nonempty strings.
+    def test_validate_optional_tag(self):
+        import yaml
+
+        config = "bench: {}\niterations: {}\n"
+        with mock.patch.object(RUNNER, "yaml", yaml):
+            self.assertNotIn("tag", RUNNER.load_config(config))
+            self.assertEqual(RUNNER.load_config(config + 'tag: "2026-12-10"\n')["tag"], "2026-12-10")
+            for value in ("null", '""', "true", "42", "[baseline]", "{name: baseline}"):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "tag must be a nonempty string"):
+                    RUNNER.load_config(config + f"tag: {value}\n")
+            with self.assertRaisesRegex(ValueError, "duplicate section 'tag'"):
+                RUNNER.load_config(config + "tag: baseline\ntag: candidate\n")
+
+
 class WorkloadGeneratorTest(unittest.TestCase):
     # Forward an explicit generator and keep commands for older binaries compatible when it is omitted.
     def test_optional_generator_is_forwarded(self):
@@ -155,11 +171,11 @@ while True:
 
 
 class SchedulingTest(unittest.TestCase):
-    # Every repeat must finish the full iteration-by-build matrix, even if a benchmark exits unsuccessfully.
+    # Every repeat must finish the full matrix with the same tag, even if a benchmark exits unsuccessfully.
     def test_main_runs_repeats_before_iterations_and_builds(self):
         targets = {"baseline": {}, "candidate": {}}
         iterations = {"read-heavy": {}, "mixed": {}}
-        cfg = {"bench": targets, "iterations": iterations}
+        cfg = {"tag": "matrix-run", "bench": targets, "iterations": iterations}
         exit_codes = [0, 3, 0, 0, 0, 0, 5, 0]
         with (
             contextlib.redirect_stdout(io.StringIO()) as stdout,
@@ -172,6 +188,7 @@ class SchedulingTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_status:
                 RUNNER.main()
         self.assertEqual(exit_status.exception.code, 3)
+        self.assertEqual([call.args[0]["tag"] for call in run_workload.call_args_list], [cfg["tag"]] * len(exit_codes))
         self.assertEqual([call.args[3:] for call in run_workload.call_args_list], [
             ("baseline", "read-heavy", 1, 2),
             ("candidate", "read-heavy", 1, 2),
@@ -304,6 +321,7 @@ Benchmark finished.
 
         insert = client["memcache"]["bench_meta_service"].insert_one
         insert.assert_called_once()
+        self.assertNotIn("tag", insert.call_args.args[0])
         self.assertEqual(insert.call_args.args[0]["run"], 2)
         self.assertEqual(insert.call_args.args[0]["rerun"], 3)
         self.assertEqual(insert.call_args.args[0]["meta_rss_delta"], {"value": -12.5, "unit": "MiB"})
@@ -340,13 +358,17 @@ Benchmark finished.
                 results = RUNNER.parse_report(f"Benchmark report:\nMetaService RSS change: {text}\nBenchmark finished.")
                 self.assertEqual(results["meta_rss_delta"], expected)
 
-    # Startup settings and the commit hash and title from the target cwd must reach MongoDB.
+    # The tag must come first in MongoDB alongside startup settings and Git metadata from the target cwd.
     def test_meta_service_settings_in_mongo_document(self):
         cwd = "/workspace/target-checkout"
         git_commit = "0123456789abcdef" * 2 + "01234567"
         git_commit_title = "Optimize metadata lookups"
         git_output = SimpleNamespace(stdout=f"{git_commit}\n{git_commit_title}\n")
-        cfg = {"bench": {"cwd": cwd}, "mongo": {"database": "memcache", "collection": "bench_meta_service"}}
+        cfg = {
+            "tag": "lru-comparison",
+            "bench": {"cwd": cwd},
+            "mongo": {"database": "memcache", "collection": "bench_meta_service"},
+        }
         for build_mode, lru_type, shards, expected_count in (
             ("DEBUG", "lru", "N/A", None),
             ("RELEASE", "sharded_lru", "32", 32),
@@ -383,6 +405,7 @@ Benchmark finished.
                     f"  Git commit:        {git_commit}\n  Git commit title:  {git_commit_title}\n",
                 )
                 insert = client["memcache"]["bench_meta_service"].insert_one
+                self.assertEqual(next(iter(insert.call_args.args[0].items())), ("tag", "lru-comparison"))
                 insert.assert_called_once()
                 doc = insert.call_args.args[0]
                 self.assertEqual(doc["bench_name"], "local")
