@@ -11,9 +11,12 @@
 */
 
 #include "mmc_blob_allocator.h"
+#include "mmc_slab_allocator.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <string>
 
 #include "mmc_ptracer.h"
 
@@ -312,6 +315,20 @@ uint64_t MmcBlobAllocator::AllocSizeAlignUp(uint64_t size)
     }
     constexpr uint64_t alignSizeMask = ~(alignSize - 1UL);
     return (size + alignSize - 1UL) & alignSizeMask;
+}
+
+MmcRef<MmcBlobAllocator> MmcBlobAllocator::Create(const MmcLocation &loc, const MmcLocalMemlInitInfo &info,
+                                                  bool enableMaxValueMode, std::atomic<uint64_t> *maxAlignedSize,
+                                                  bool enableSlabMode)
+{
+    const char *envSlab = std::getenv("MMC_ENABLE_SLAB_ALLOCATOR");
+    bool useSlab = enableSlabMode || (envSlab != nullptr && std::string(envSlab) == "1");
+    if (useSlab) {
+        return MmcRef<MmcBlobAllocator>(
+            new (std::nothrow) MmcSlabAllocator(loc.rank_, loc.mediaType_, info.bmAddr_, info.capacity_));
+    }
+    return MmcMakeRef<MmcBlobAllocator>(loc.rank_, loc.mediaType_, info.bmAddr_, info.capacity_, enableMaxValueMode,
+                                        maxAlignedSize);
 }
 } // namespace mmc
 } // namespace ock
