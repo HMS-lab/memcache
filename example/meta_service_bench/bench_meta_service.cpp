@@ -91,6 +91,7 @@
 #include "bench_process_barrier.h"
 #include "bench_queue_depth.h"
 #include "bench_random_keys.h"
+#include "bench_trace_replay.h"
 #include "mmc_blob_allocator.h"
 #include "mmc_blob_state.h"
 #include "mmc_def.h"
@@ -222,7 +223,7 @@ inline const char *NumaMemPolicyName(NumaMemPolicy policy)
     }
 }
 
-enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpReadFinish, kOpTypeCount };
+enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpReadFinish, kOpExists, kOpTypeCount };
 
 inline const char *OpTypeName(OpType t)
 {
@@ -234,6 +235,7 @@ inline const char *OpTypeName(OpType t)
         case kOpAlloc: return "  Alloc";
         case kOpUpdate: return "  Update";
         case kOpReadFinish: return "  Read finish";
+        case kOpExists: return "  Exists";
         default:
             return "Unknown";
     }
@@ -244,6 +246,7 @@ struct BenchConfig {
     int queueDepth = 1;
     bool waitCompletions = false;
     std::string workloadGenerator = kLegacyWorkloadGenerator;
+    bench::TraceReplayConfig trace;
     std::string distribution;
     double zipfTheta = 0;
     int hotShiftMs = 0;
@@ -579,7 +582,7 @@ void SetProcessName(const std::string &name, char *processTitle, size_t processT
 
 using bench::LatencyHistogram;
 
-constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish};
+constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish, kOpExists};
 using SampleFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
 struct ReadKeyCounts {
@@ -597,6 +600,7 @@ struct ReadKeyCounts {
 
 struct ThreadStats {
     ReadKeyCounts readKeys;
+    uint64_t replayedRequests = 0;
     ThreadStats()
     {
         for (auto type : kTimedOperations) {
@@ -623,6 +627,7 @@ struct PerOpResult {
 struct ProcessResult {
     int valid;
     ReadKeyCounts readKeys;
+    uint64_t replayedRequests;
     PerOpResult ops[kOpTypeCount];
     double durationSec;
     int padding[8];
@@ -690,12 +695,12 @@ public:
     void PrintReport() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (samples_.size() < 2) {
-            std::cout << "Metrics samples: " << samples_.size() << " (need at least 2 for delta report)\n";
+        if (sampleCount_ < 2) {
+            std::cout << "Metrics samples: " << sampleCount_ << " (need at least 2 for delta report)\n";
             return;
         }
-        const auto &first = samples_.front();
-        const auto &last = samples_.back();
+        const auto &first = firstSample_;
+        const auto &last = lastSample_;
         const auto Delta = [&first, &last](const char *name) {
             const auto firstIter = first.values.find(name);
             const auto lastIter = last.values.find(name);
@@ -704,23 +709,16 @@ public:
             }
             return lastIter->second - firstIter->second;
         };
-        double evictRunningPeak = 0.0;
-        for (const auto &sample : samples_) {
-            auto iter = sample.values.find("memcache_evict_running");
-            if (iter != sample.values.end()) {
-                evictRunningPeak = std::max(evictRunningPeak, iter->second);
-            }
-        }
         const auto ValueOrZero = [](const MetricsSample &sample, const char *name) {
             const auto iter = sample.values.find(name);
             return iter == sample.values.end() ? 0.0 : iter->second;
         };
         std::cout << "\n========== MetaService Metrics (sampled every " << intervalMs_ << " ms) ==========\n"
-                  << "Samples: " << samples_.size() << ", duration: " << std::fixed << std::setprecision(2)
+                  << "Samples: " << sampleCount_ << ", duration: " << std::fixed << std::setprecision(2)
                   << (last.timestampSec - first.timestampSec) << " sec\n"
                   << "Eviction: attempts=" << Delta("memcache_evict_operations_total")
                   << ", failures=" << Delta("memcache_evict_failures_total")
-                  << ", released_bytes=" << Delta("memcache_evict_bytes_total") << ", running_peak=" << evictRunningPeak
+                  << ", released_bytes=" << Delta("memcache_evict_bytes_total") << ", running_peak=" << evictRunningPeak_
                   << "\n"
                   << "Requests: alloc=" << Delta("memcache_alloc_requests_total")
                   << ", get=" << Delta("memcache_get_requests_total")
@@ -804,7 +802,13 @@ private:
         std::map<std::string, double> values;
         if (Fetch(values)) {
             std::lock_guard<std::mutex> lock(mutex_);
-            samples_.push_back({NowUs() / kMicroSecPerSec, std::move(values)});
+            if (auto running = values.find("memcache_evict_running"); running != values.end()) {
+                evictRunningPeak_ = std::max(evictRunningPeak_, running->second);
+            }
+            lastSample_ = {NowUs() / kMicroSecPerSec, std::move(values)};
+            if (sampleCount_++ == 0) {
+                firstSample_ = lastSample_;
+            }
         }
     }
 
@@ -812,7 +816,10 @@ private:
     std::atomic<bool> running_{false};
     std::thread worker_;
     mutable std::mutex mutex_;
-    std::vector<MetricsSample> samples_;
+    MetricsSample firstSample_{};
+    MetricsSample lastSample_{};
+    uint64_t sampleCount_ = 0;
+    double evictRunningPeak_ = 0;
 };
 
 inline double NowUs()
@@ -838,8 +845,10 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     std::array<PerOpResult, kOpTypeCount> total{};
     double duration = 0;
     ReadKeyCounts readKeys;
+    uint64_t replayedRequests = 0;
     for (const auto &process : results) {
         readKeys.Add(process.readKeys);
+        replayedRequests += process.replayedRequests;
         duration = std::max(duration, process.durationSec);
         for (int i = 0; i < kOpTypeCount; ++i) {
             total[i].successCount += process.ops[i].successCount;
@@ -860,6 +869,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
             case kOpAlloc: return "put-alloc";
             case kOpUpdate: return "put-update";
             case kOpReadFinish: return "get-finish";
+            case kOpExists: return "exists";
             default: return "get";
         }
     };
@@ -875,6 +885,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
         std::cout << "\n" << std::string(operationColumnWidth + metricColumnCount * valueColumnWidth, '-') << "\n";
         std::cout << std::fixed << std::setprecision(latencyPrecision);
         for (auto type : kTimedOperations) {
+            if (type == kOpExists && cfg.trace.path.empty()) continue;
             const auto histogram = samples[type].Summarize();
             std::cout << std::left << std::setw(operationColumnWidth) << operationName(type)
                       << std::right << std::setw(valueColumnWidth) << histogram.count
@@ -894,6 +905,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     std::cout << "\nLogical Put: success=" << total[kOpPut].successCount << " fail=" << total[kOpPut].failureCount
               << "\nRPC outcomes:\n";
     for (auto type : kTimedOperations) {
+        if (type == kOpExists && cfg.trace.path.empty()) continue;
         std::cout << "  " << operationName(type) << ": success=" << total[type].successCount
                   << " fail=" << total[type].failureCount << " transport failures=" << total[type].transportFailures
                   << " timeouts=" << total[type].timeouts << "\n";
@@ -902,17 +914,20 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
         std::cout << "Get keys: hits=" << readKeys.hits << " misses=" << readKeys.misses
                   << " errors=" << readKeys.requested - readKeys.hits - readKeys.misses << "\n";
     }
+    if (!cfg.trace.path.empty()) {
+        std::cout << "Replayed model requests: " << replayedRequests << "\n";
+    }
     const uint64_t count = total[kOpPut].successCount + total[kOpPut].failureCount +
         total[kOpGet].successCount + total[kOpGet].failureCount;
     std::cout << "Total logical ops: " << count << ", achieved logical ops/sec: " << (duration > 0 ? count / duration : 0)
               << "\nRPC timing includes submission, transport, network, server queues and processing; excludes benchmark construction and response handling.\n";
 }
 
-Result RegisterMockBm(MetaNetClient &client, uint32_t rank, uint64_t gva, uint64_t capacity)
+Result RegisterMockBm(MetaNetClient &client, uint32_t rank, uint64_t gva, uint64_t capacity, uint16_t media = MEDIA_HBM)
 {
     BmRegisterRequest req;
     req.rank_ = rank;
-    req.mediaType_ = {MEDIA_HBM};
+    req.mediaType_ = {media};
     req.addr_ = {gva};
     req.capacity_ = {capacity};
     req.storageEnabled_ = false;
@@ -1347,6 +1362,384 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
     }
 }
 
+bool WaitTraceDelay(std::chrono::steady_clock::duration delay)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + delay;
+    constexpr auto stopPollInterval = std::chrono::milliseconds(100);
+    while (gStopSignal == 0) {
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            return true;
+        }
+        std::this_thread::sleep_until(std::min(deadline, now + stopPollInterval));
+    }
+    return false;
+}
+
+struct TraceBatch {
+    BatchUpdateRequest update;
+    size_t pages = 0;
+    bool stop = false;
+    bool ok = true;
+};
+
+class TraceCacheClient {
+public:
+    TraceCacheClient(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats, uint32_t rank,
+                     std::atomic<uint32_t> *depth)
+        : transport_(transport), cfg_(cfg), stats_(stats), rank_(rank), depth_(depth)
+    {}
+
+    TraceBatch BeginRead(const std::vector<std::string> &keys, size_t offset)
+    {
+        auto batch = MakeBatch(keys, offset);
+        BatchIsExistResponse exist;
+        if (!Call(kOpExists, BatchIsExistRequest(batch), exist, [&](const auto &reply) {
+                return reply.results_.size() == batch.size() &&
+                       std::all_of(reply.results_.begin(), reply.results_.end(),
+                           [](Result result) { return result == MMC_OK || result == MMC_UNMATCHED_KEY; });
+            })) {
+            TraceBatch failed;
+            failed.ok = false;
+            return failed;
+        }
+        TraceBatch read;
+        const auto firstMiss = std::find(exist.results_.begin(), exist.results_.end(), MMC_UNMATCHED_KEY);
+        read.stop = firstMiss != exist.results_.end();
+        batch.resize(static_cast<size_t>(firstMiss - exist.results_.begin()));
+        if (batch.empty()) {
+            return read;
+        }
+
+        const auto operateId = GenerateOperateId(rank_);
+        BatchAllocResponse get;
+        if (!Call(kOpGet, BatchGetRequest(batch, rank_, operateId, MEDIA_DRAM), get,
+                  [&](const auto &reply) { return HasBatchShape(reply, batch.size()); })) {
+            read.ok = false;
+            return read;
+        }
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (get.results_[i] == MMC_OK && !get.blobs_[i].empty()) {
+                if (read.pages == i) {
+                    ++read.pages;
+                }
+                // A race may leave leases beyond the first gap. Finish those as well.
+                AppendUpdates(read.update, batch[i], get.blobs_[i], operateId, MMC_READ_FINISH);
+            } else if (get.results_[i] != MMC_UNMATCHED_KEY || !get.blobs_[i].empty()) {
+                read.ok = false;
+            }
+        }
+        read.stop = read.stop || read.pages < batch.size();
+        return read;
+    }
+
+    bool FinishRead(const TraceBatch &read)
+    {
+        return Update(kOpReadFinish, read.update) && read.ok;
+    }
+
+    TraceBatch BeginWrite(const std::vector<std::string> &keys, size_t offset, uint64_t pageBytes)
+    {
+        const auto batch = MakeBatch(keys, offset);
+        const auto operateId = GenerateOperateId(rank_);
+        // The default batch-put flags leave existing objects untouched on a concurrent allocation.
+        constexpr uint32_t putFlags = 0;
+        constexpr uint32_t copies = 1;
+        const std::vector<AllocOptions> options(batch.size(),
+            AllocOptions(pageBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
+        TraceBatch write;
+        write.pages = batch.size();
+        BatchAllocResponse alloc;
+        write.ok = Call(kOpAlloc, BatchAllocRequest(batch, options, putFlags, operateId, rank_),
+            alloc, [&](const auto &reply) { return HasBatchShape(reply, batch.size()); });
+        if (write.ok) {
+            for (size_t i = 0; i < batch.size(); ++i) {
+                if (alloc.results_[i] == MMC_OK && !alloc.blobs_[i].empty()) {
+                    AppendUpdates(write.update, batch[i], alloc.blobs_[i], operateId, MMC_WRITE_OK);
+                } else if (alloc.results_[i] != MMC_DUPLICATED_OBJECT || !alloc.blobs_[i].empty()) {
+                    write.ok = false;
+                }
+            }
+        }
+        return write;
+    }
+
+    void FinishWrite(TraceBatch &write, bool transferred)
+    {
+        if (!transferred) {
+            std::fill(write.update.actionResults_.begin(), write.update.actionResults_.end(), MMC_WRITE_FAIL);
+        }
+        const bool ok = Update(kOpUpdate, write.update) && write.ok && transferred;
+        (ok ? stats_.successCount[kOpPut] : stats_.failureCount[kOpPut])++;
+    }
+
+private:
+    template<typename Request, typename Reply, typename Validate>
+    bool Call(OpType type, const Request &request, Reply &reply, Validate validate)
+    {
+        NetMsgPacker packer;
+        if (request.Serialize(packer) != MMC_OK) {
+            ++stats_.failureCount[type];
+            return false;
+        }
+        const auto sequence = transport_.Register(queue_);
+        if (sequence == 0) {
+            ++stats_.transportFailures[type];
+            ++stats_.failureCount[type];
+            return false;
+        }
+        if (depth_ != nullptr) {
+            depth_->store(1, std::memory_order_relaxed);
+        }
+        double start = 0;
+        double end = 0;
+        const auto result = transport_.Send(sequence, request.msgId, packer.String(), start, end);
+        stats_.submission[type].Record(end - start);
+        bool ok = false;
+        if (result == MMC_OK) {
+            constexpr double microsPerMillis = 1000.0;
+            const auto deadline = start + cfg_.rpcTimeoutMs * microsPerMillis;
+            bool received = false;
+            do {
+                const auto completions = queue_.Drain(cfg_.waitCompletions, deadline);
+                const auto completion = std::find_if(completions.begin(), completions.end(),
+                    [&](const auto &entry) { return entry.sequence == sequence; });
+                if (completion == completions.end()) {
+                    continue;
+                }
+                received = true;
+                if (completion->result == MMC_OK && !completion->bytes.empty()) {
+                    stats_.histogram[type].Record(completion->arrival - start);
+                    ok = DecodeResponse(completion->bytes, reply) && validate(reply);
+                } else {
+                    ++stats_.transportFailures[type];
+                }
+                break;
+            } while (bench::ClockUs() < deadline);
+            if (!received) {
+                ++stats_.timeouts[type];
+            }
+        } else {
+            ++stats_.transportFailures[type];
+        }
+        transport_.Cancel(sequence);
+        if (depth_ != nullptr) {
+            depth_->store(0, std::memory_order_relaxed);
+        }
+        (ok ? stats_.successCount[type] : stats_.failureCount[type])++;
+        return ok;
+    }
+
+    std::vector<std::string> MakeBatch(const std::vector<std::string> &keys, size_t offset) const
+    {
+        const auto count = std::min(cfg_.trace.batchSize, keys.size() - offset);
+        return {keys.begin() + offset, keys.begin() + offset + count};
+    }
+
+    static bool HasBatchShape(const BatchAllocResponse &reply, size_t count)
+    {
+        return reply.results_.size() == count && reply.numBlobs_.size() == count && reply.blobs_.size() == count;
+    }
+
+    static void AppendUpdates(BatchUpdateRequest &request, const std::string &key,
+                              const std::vector<MmcMemBlobDesc> &blobs, uint64_t operateId, BlobActionResult action)
+    {
+        for (const auto &blob : blobs) {
+            request.keys_.push_back(key);
+            request.ranks_.push_back(blob.rank_);
+            request.mediaTypes_.push_back(blob.mediaType_);
+            request.operateIds_.push_back(operateId);
+            request.actionResults_.push_back(action);
+        }
+    }
+
+    bool Update(OpType type, const BatchUpdateRequest &request)
+    {
+        if (request.keys_.empty()) {
+            return true;
+        }
+        BatchUpdateResponse reply;
+        return Call(type, request, reply, [&](const auto &response) {
+            return response.results_.size() == request.keys_.size() &&
+                   std::all_of(response.results_.begin(), response.results_.end(),
+                       [](Result result) { return result == MMC_OK; });
+        });
+    }
+
+    bench::AsyncTransport &transport_;
+    const BenchConfig &cfg_;
+    ThreadStats &stats_;
+    uint32_t rank_;
+    std::atomic<uint32_t> *depth_;
+    bench::CompletionQueue queue_;
+};
+
+using TraceClock = std::chrono::steady_clock;
+
+TraceClock::duration TraceDuration(double seconds)
+{
+    return std::chrono::duration_cast<TraceClock::duration>(std::chrono::duration<double>(seconds));
+}
+
+class TraceSession {
+public:
+    TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests)
+        : keyPrefix_("trace:" + std::to_string(traceIndex) + ":"), requests_(std::move(requests))
+    {}
+
+    bool HoldsLeases() const
+    {
+        return !batch_.update.keys_.empty();
+    }
+
+    void Abort(TraceCacheClient &cache)
+    {
+        if (!HoldsLeases()) {
+            return;
+        }
+        if (stage_ == Stage::READ_FINISH) {
+            cache.FinishRead(batch_);
+        } else {
+            cache.FinishWrite(batch_, false);
+        }
+    }
+
+    std::optional<TraceClock::time_point> Advance(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg,
+                                                 ThreadStats &stats)
+    {
+        const auto &request = requests_[requestIndex_];
+        switch (stage_) {
+            case Stage::START:
+                keys_.clear();
+                keys_.reserve(request.promptPages.size());
+                for (const auto page : request.promptPages) {
+                    keys_.push_back(keyPrefix_ + std::to_string(page));
+                }
+                stats.readKeys.requested += keys_.size();
+                cursor_ = 0;
+                if (keys_.empty()) {
+                    return BeginPrefill(request);
+                }
+                return BeginRead(cache, cfg);
+            case Stage::READ_FINISH: {
+                const bool finished = cache.FinishRead(batch_);
+                cursor_ += batch_.pages;
+                const bool stop = batch_.stop;
+                batch_ = {};
+                if (finished && !stop && cursor_ < keys_.size()) {
+                    return BeginRead(cache, cfg);
+                }
+                stats.readKeys.hits += cursor_;
+                if (finished) {
+                    stats.readKeys.misses += keys_.size() - cursor_;
+                }
+                return BeginPrefill(request);
+            }
+            case Stage::PREFILL_FINISH:
+                decodeEnd_ = TraceClock::now() + TraceDuration(request.decodeSec);
+                return BeginWrite(cache, cfg);
+            case Stage::WRITE_FINISH:
+                cache.FinishWrite(batch_, true);
+                cursor_ += batch_.pages;
+                batch_ = {};
+                return BeginWrite(cache, cfg);
+            case Stage::REQUEST_FINISH: {
+                ++stats.replayedRequests;
+                if (++requestIndex_ == requests_.size()) {
+                    return std::nullopt;
+                }
+                auto gap = TraceDuration(requests_[requestIndex_].idleBeforeSec);
+                if (cfg.maxIdleGapMs) {
+                    gap = std::min(gap, TraceClock::duration(std::chrono::milliseconds(*cfg.maxIdleGapMs)));
+                }
+                stage_ = Stage::START;
+                return TraceClock::now() + gap;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    enum class Stage { START, READ_FINISH, PREFILL_FINISH, WRITE_FINISH, REQUEST_FINISH };
+
+    TraceClock::time_point BeginRead(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
+    {
+        batch_ = cache.BeginRead(keys_, cursor_);
+        stage_ = Stage::READ_FINISH;
+        return TraceClock::now() + std::chrono::milliseconds(batch_.pages == 0 ? 0 : cfg.readDelayMs);
+    }
+
+    TraceClock::time_point BeginPrefill(const bench::TraceRequest &request)
+    {
+        stage_ = Stage::PREFILL_FINISH;
+        return TraceClock::now() + TraceDuration(request.prefillSec);
+    }
+
+    TraceClock::time_point BeginWrite(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
+    {
+        if (cursor_ == keys_.size()) {
+            stage_ = Stage::REQUEST_FINISH;
+            return std::max(TraceClock::now(), decodeEnd_);
+        }
+        batch_ = cache.BeginWrite(keys_, cursor_, requests_[requestIndex_].pageBytes);
+        stage_ = Stage::WRITE_FINISH;
+        return TraceClock::now() + std::chrono::milliseconds(HoldsLeases() ? cfg.writeDelayMs : 0);
+    }
+
+    std::string keyPrefix_;
+    std::vector<bench::TraceRequest> requests_;
+    std::vector<std::string> keys_;
+    TraceBatch batch_;
+    TraceClock::time_point decodeEnd_{};
+    size_t requestIndex_ = 0;
+    size_t cursor_ = 0;
+    Stage stage_ = Stage::START;
+};
+
+bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats, uint32_t rank,
+                    std::atomic<uint32_t> *depth)
+{
+    std::ifstream file(cfg.trace.path, std::ios::binary);
+    if (!file) {
+        TermLog("[client %u] Cannot open traces file %s\n", rank, cfg.trace.path.c_str());
+        return false;
+    }
+    const auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
+
+    TraceCacheClient cache(transport, cfg, stats, rank, depth);
+    std::multimap<TraceClock::time_point, TraceSession> active;
+    size_t nextTrace = 0;
+    while (gStopSignal == 0 && !transport.Failed()) {
+        // A long JSONL record can take longer to parse than a transfer. Admit sessions between leases.
+        if (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces &&
+            std::none_of(active.begin(), active.end(), [](const auto &entry) { return entry.second.HoldsLeases(); })) {
+            while (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces && gStopSignal == 0) {
+                const auto index = order[nextTrace++];
+                auto requests = bench::ReadTrace(file, cfg.trace, index);
+                active.emplace(TraceClock::now(), TraceSession(index, std::move(requests)));
+            }
+        }
+        if (active.empty()) {
+            return gStopSignal == 0 && !transport.Failed() && nextTrace == order.size();
+        }
+        if (!WaitTraceDelay(active.begin()->first - TraceClock::now())) {
+            break;
+        }
+        auto event = active.extract(active.begin());
+        if (const auto next = event.mapped().Advance(cache, cfg.trace, stats); next) {
+            event.key() = *next;
+            active.insert(std::move(event));
+        }
+    }
+    if (!transport.Failed()) {
+        for (auto &entry : active) {
+            entry.second.Abort(cache);
+        }
+    }
+    return false;
+}
+
 // Preserve the original interface for in-process tests. Production clients prepare keys before START.
 [[maybe_unused]] void Worker(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats,
                              int tid, uint32_t rank)
@@ -1367,6 +1760,7 @@ bool WriteResult(ProcessResult &out, const ThreadStats &stats, double durationSe
     }
     out.durationSec = durationSec;
     out.readKeys = stats.readKeys;
+    out.replayedRequests = stats.replayedRequests;
     for (int i = 0; i < kOpTypeCount; ++i) {
         out.ops[i].successCount = stats.successCount[i];
         out.ops[i].failureCount = stats.failureCount[i];
@@ -1605,8 +1999,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     RedirectLogsToFile(logFile);
 
     uint32_t rank = static_cast<uint32_t>(clientIndex);
-    uint64_t gva = kMockHbmGvaBase + static_cast<uint64_t>(clientIndex) * kMockHbmGvaStride;
+    const bool replay = !cfg.trace.path.empty();
     uint64_t capacity = cfg.capacityMB * kBytesPerMB;
+    uint64_t gva = kMockHbmGvaBase + rank * (replay ? capacity : kMockHbmGvaStride);
     std::string clientName = "BenchClient_" + std::to_string(clientIndex);
 
     auto client = MetaNetClientFactory::GetInstance(metaUrl, clientName);
@@ -1626,7 +2021,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     }
 
     RegisterMockBackupHandler(*client.Get());
-    Result bmRet = RegisterMockBm(*client.Get(), rank, gva, capacity);
+    Result bmRet = RegisterMockBm(*client.Get(), rank, gva, capacity, replay ? MEDIA_DRAM : MEDIA_HBM);
     if (bmRet != MMC_OK) {
         TermLog("[client %d] BM register failed: %d\n", clientIndex, bmRet);
         client->Stop();
@@ -1635,9 +2030,12 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     TermLog("[client %d] Connected, rank=%u, capacity=%llu MB\n", clientIndex, rank,
             static_cast<unsigned long long>(cfg.capacityMB));
 
-    auto generator = CreateWorkloadGenerator(cfg, rank);
-    if (generator->Warmup(*client.Get()) != MMC_OK) {
-        return 1;
+    std::unique_ptr<WorkloadGenerator> generator;
+    if (!replay) {
+        generator = CreateWorkloadGenerator(cfg, rank);
+        if (generator->Warmup(*client.Get()) != MMC_OK) {
+            return 1;
+        }
     }
 
     std::vector<ThreadStats> threadStats(static_cast<size_t>(cfg.threadCount));
@@ -1660,13 +2058,25 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     }
     const auto workloadStart = std::chrono::steady_clock::now();
     double startUs = NowUs();
-    for (int t = 0; t < cfg.threadCount; ++t) {
-        workers.emplace_back(RunWorkload, std::ref(transport), std::ref(cfg), std::cref(*generator),
-                             std::ref(threadStats[static_cast<size_t>(t)]), t, rank, workloadStart,
-                             queueDepthMonitor.Counter(clientIndex, t));
+    if (replay) {
+        try {
+            if (!RunTraceReplay(transport, cfg, threadStats.front(), rank, queueDepthMonitor.Counter(clientIndex, 0))) {
+                return 1;
+            }
+        } catch (const std::exception &error) {
+            TermLog("[client %d] Trace replay failed: %s\n", clientIndex, error.what());
+            return 1;
+        }
+    } else {
+        for (int t = 0; t < cfg.threadCount; ++t) {
+            workers.emplace_back(RunWorkload, std::ref(transport), std::ref(cfg), std::cref(*generator),
+                                 std::ref(threadStats[static_cast<size_t>(t)]), t, rank, workloadStart,
+                                 queueDepthMonitor.Counter(clientIndex, t));
+        }
+        for (auto &w : workers) {
+            w.join();
+        }
     }
-    for (auto &w : workers)
-        w.join();
     double endUs = NowUs();
     double durationSec = (endUs - startUs) / static_cast<double>(kMicroSecPerSec);
 
@@ -1680,6 +2090,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     auto &merged = *mergedStats;
     for (auto &ts : threadStats) {
         merged.readKeys.Add(ts.readKeys);
+        merged.replayedRequests += ts.replayedRequests;
         for (int i = 0; i < kOpTypeCount; ++i) {
             merged.successCount[i] += ts.successCount[i];
             merged.failureCount[i] += ts.failureCount[i];
@@ -1726,6 +2137,32 @@ bool ParseWorkloadInteger(const std::string &value, int minimum, int maximum, in
 
 bool ConfigureWorkload(const std::map<std::string, std::string> &args, BenchConfig &cfg)
 {
+    const bool trace = cfg.workloadGenerator == bench::kTraceReplayMode;
+    if (trace) {
+        for (const auto &arg : args) {
+            if (arg.first != "--traces-file" && arg.first != "--trace-options") {
+                std::cerr << bench::kTraceReplayMode << " forbids synthetic-only option " << arg.first << "\n";
+                return false;
+            }
+        }
+        if (!args.count("--traces-file") || args.at("--traces-file").empty() || !args.count("--trace-options")) {
+            std::cerr << bench::kTraceReplayMode << " requires --traces-file and --trace-options\n";
+            return false;
+        }
+        cfg.threadCount = 1;
+        cfg.trace.path = args.at("--traces-file");
+        try {
+            bench::ConfigureTraceOptions(cfg.trace, args.at("--trace-options"), MAX_BATCH_OP_COUNT);
+        } catch (const std::exception &error) {
+            std::cerr << bench::kTraceReplayMode << ": " << error.what() << "\n";
+            return false;
+        }
+        return true;
+    }
+    if (args.count("--traces-file") || args.count("--trace-options")) {
+        std::cerr << "Trace options require --workload-generator " << bench::kTraceReplayMode << "\n";
+        return false;
+    }
     const bool legacy = cfg.workloadGenerator == kLegacyWorkloadGenerator;
     const bool mixed = cfg.workloadGenerator == kRandomMixed;
     if (!legacy && !mixed && cfg.workloadGenerator != kRandomRead && cfg.workloadGenerator != kRandomWrite) {
@@ -1820,7 +2257,8 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
                 << "Usage: bench_meta_service [options]\n"
                 << "  -q, --queue-depth <depth>  Logical operations per thread (default: 1)\n"
                 << "  --completion-mode poll|wait (default: poll)\n"
-                << "  --workload-generator legacy|randread|randwrite|randrw (default: legacy)\n"
+                << "  --workload-generator legacy|randread|randwrite|randrw|reply-traces (default: legacy)\n"
+                << "  --traces-file <path> --trace-options <JSON> (required for reply-traces, see runner config)\n"
                 << "  --distribution uniform|zipf (random modes, default: uniform)\n"
                 << "  --zipf-theta <positive number> --hot-shift-ms <positive integer> (required for zipf)\n"
                 << "  --hot-shift-keys <positive integer> (default: 10% of keyspace, at least 1)\n"
@@ -1870,9 +2308,11 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
                 return false;
             }
             cfg.queueDepth = static_cast<int>(depth);
+            workloadArgs[a] = v;
         } else if (a == "--workload-generator") {
             cfg.workloadGenerator = v;
-        } else if (a == "--distribution" || a == "--zipf-theta" || a == "--hot-shift-ms" || a == "--hot-shift-keys") {
+        } else if (a == "--distribution" || a == "--zipf-theta" || a == "--hot-shift-ms" || a == "--hot-shift-keys" ||
+                   a == "--traces-file" || a == "--trace-options") {
             workloadArgs[a] = v;
         } else if (a == "--completion-mode") {
             if (v != "poll" && v != "wait") {
@@ -1882,15 +2322,18 @@ bool ParseArgs(int argc, char *argv[], BenchConfig &cfg)
             cfg.waitCompletions = v == "wait";
         } else if (a == "-p")
             cfg.processCount = std::max(1, std::min(kMaxProcessCount, std::atoi(v.c_str())));
-        else if (a == "-t")
+        else if (a == "-t") {
             cfg.threadCount = std::max(1, std::atoi(v.c_str()));
-        else if (a == "-n")
-            cfg.opsPerThread = std::max(1, std::atoi(v.c_str()));
-        else if (a == "-k" || a == "-w" || a == "-r" || a == "-b") {
             workloadArgs[a] = v;
-        } else if (a == "-s")
+        } else if (a == "-n") {
+            cfg.opsPerThread = std::max(1, std::atoi(v.c_str()));
+            workloadArgs[a] = v;
+        } else if (a == "-k" || a == "-w" || a == "-r" || a == "-b") {
+            workloadArgs[a] = v;
+        } else if (a == "-s") {
             cfg.blobSize = static_cast<uint64_t>(std::max(1, std::atoi(v.c_str())));
-        else if (a == "-c")
+            workloadArgs[a] = v;
+        } else if (a == "-c")
             cfg.capacityMB = static_cast<uint64_t>(std::max(1, std::atoi(v.c_str())));
         else if (a == "-l")
             cfg.logFile = v;
@@ -1956,6 +2399,15 @@ int main(int argc, char *argv[])
     if (!InstallStopHandlers()) {
         std::cerr << "Failed to install shutdown handlers: " << strerror(errno) << std::endl;
         return 1;
+    }
+
+    if (!cfg.trace.path.empty()) {
+        try {
+            bench::IndexTraces(cfg.trace, cfg.capacityMB * kBytesPerMB);
+        } catch (const std::exception &error) {
+            std::cerr << "Cannot index traces: " << error.what() << "\n";
+            return 1;
+        }
     }
 
     if (cfg.profileControlFd >= 0 && fcntl(cfg.profileControlFd, F_SETFD, FD_CLOEXEC) < 0) {
@@ -2066,17 +2518,30 @@ int main(int argc, char *argv[])
               << "  Build mode:   " << BENCH_BUILD_MODE << "\n"
               << "  Processes:    " << cfg.processCount << "\n"
               << "  Threads/proc: " << cfg.threadCount << "\n"
-              << "  Generator:    " << cfg.workloadGenerator << "\n"
-              << "  Ops/thread:   " << cfg.opsPerThread << "\n"
-              << "  Total ops:    " << (cfg.processCount * cfg.threadCount * cfg.opsPerThread) << "\n"
-              << "  Key space:    " << cfg.keySpaceSize << "\n"
-              << "  Blob size:    " << cfg.blobSize << " bytes\n"
-              << "  Warmup keys:  " << cfg.warmupKeyCount << "\n"
-              << "  Put percent:  " << (cfg.workloadGenerator == kRandomRead ? 0 :
-                  cfg.workloadGenerator == kRandomWrite ? kPercentileDivisor : cfg.putPercent) << "%\n"
-              << "  Batch range:  [" << cfg.minBatch << ", " << cfg.maxBatch << "]\n"
-              << "  HBM/proc:     " << cfg.capacityMB << " MB\n"
-              << "  Log file:      " << cfg.logFile << "\n"
+              << "  Generator:    " << cfg.workloadGenerator << "\n";
+    if (!cfg.trace.path.empty()) {
+        std::cout << "  Traces file:  " << cfg.trace.path << "\n"
+                  << "  Traces/proc:  " << cfg.trace.offsets.size() << "\n"
+                  << "  Active traces: " << cfg.trace.maxActiveTraces << " per process\n"
+                  << "  Gap cap:      " << (cfg.trace.maxIdleGapMs ?
+                      std::to_string(*cfg.trace.maxIdleGapMs) + " ms" : "uncapped") << "\n"
+                  << "  Shuffle seed:  " << cfg.trace.shuffleSeed << "\n"
+                  << "  Batch limit:  " << cfg.trace.batchSize << "\n"
+                  << "  L3/proc:      " << cfg.capacityMB << " MB (mock DRAM)\n"
+                  << "  Read delay:   " << cfg.trace.readDelayMs << " ms\n"
+                  << "  Write delay:  " << cfg.trace.writeDelayMs << " ms\n";
+    } else {
+        std::cout << "  Ops/thread:   " << cfg.opsPerThread << "\n"
+                  << "  Total ops:    " << (cfg.processCount * cfg.threadCount * cfg.opsPerThread) << "\n"
+                  << "  Key space:    " << cfg.keySpaceSize << "\n"
+                  << "  Blob size:    " << cfg.blobSize << " bytes\n"
+                  << "  Warmup keys:  " << cfg.warmupKeyCount << "\n"
+                  << "  Put percent:  " << (cfg.workloadGenerator == kRandomRead ? 0 :
+                      cfg.workloadGenerator == kRandomWrite ? kPercentileDivisor : cfg.putPercent) << "%\n"
+                  << "  Batch range:  [" << cfg.minBatch << ", " << cfg.maxBatch << "]\n"
+                  << "  HBM/proc:     " << cfg.capacityMB << " MB\n";
+    }
+    std::cout << "  Log file:      " << cfg.logFile << "\n"
               << "  Queue depth:  " << cfg.queueDepth << " (in flight/proc: "
               << (cfg.threadCount * cfg.queueDepth) << ")\n"
               << "  Perf:          "
@@ -2096,7 +2561,7 @@ int main(int argc, char *argv[])
               << "  TCP transport workers:   " << metaService.tcpWorkerCount << "\n"
               << std::endl;
 
-    if (cfg.workloadGenerator != kLegacyWorkloadGenerator) {
+    if (cfg.trace.path.empty() && cfg.workloadGenerator != kLegacyWorkloadGenerator) {
         std::cout << "  Distribution: " << cfg.distribution;
         if (cfg.zipfTheta > 0) {
             std::cout << " (theta=" << cfg.zipfTheta << ", shift=" << cfg.hotShiftKeys << " keys every "

@@ -204,12 +204,207 @@ void RunRandomWorkloadTest()
     Check(partial->failureCount[kOpGet] == 1 && partial->successCount[kOpReadFinish] == 1 && leasedKeys.empty());
 }
 
+// Flatten nested requests, split non-streaming time by token count, and distinguish divergent prompt histories.
+void RunTraceReaderTest()
+{
+    const int fd = memfd_create("trace-reader-test", MFD_CLOEXEC);
+    Check(fd >= 0);
+    const std::string json = R"({"id":"example","models":["test"],"block_size":64,"hash_id_scope":"local",
+        "requests":[{"t":7,"model":"test","in":128,"out":64,"hash_ids":[1,4],"api_time":9},
+                    {"t":0,"model":"test","in":129,"out":63,"hash_ids":[2,4,5],"api_time":5,"ttft":2},
+                    {"t":1,"requests":[{"t":1,"model":"test","in":128,"out":0,"hash_ids":[1,4],
+                                        "api_time":1}]}]})";
+    auto line = json;
+    line.erase(std::remove(line.begin(), line.end(), '\n'), line.end());
+    Check(write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()));
+    bench::TraceReplayConfig cfg;
+    cfg.path = "/proc/self/fd/" + std::to_string(fd);
+    constexpr uint64_t pageBytes = 8192;
+    cfg.modelPageBytes.emplace("test", pageBytes);
+    bench::IndexTraces(cfg, pageBytes);
+    std::ifstream file(cfg.path, std::ios::binary);
+    const auto requests = bench::ReadTrace(file, cfg, 0);
+    close(fd);
+    constexpr size_t requestCount = 3;
+    constexpr size_t fullPages = 2;
+    constexpr double streamingPrefill = 2;
+    constexpr double streamingDecode = 3;
+    constexpr double estimatedPrefill = 6;
+    constexpr double estimatedDecode = 3;
+    constexpr double finalIdleGap = 2;
+    Check(requests.size() == requestCount && requests.front().promptPages.size() == fullPages);
+    Check(requests.front().promptPages.back() != requests.back().promptPages.back());
+    Check(requests[1].promptPages == requests.back().promptPages);
+    Check(requests.front().prefillSec == streamingPrefill && requests.front().decodeSec == streamingDecode);
+    Check(requests.back().prefillSec == estimatedPrefill && requests.back().decodeSec == estimatedDecode);
+    Check(requests.front().idleBeforeSec == 0 && requests[1].idleBeforeSec == 0);
+    Check(requests.back().idleBeforeSec == finalIdleGap);
+}
+
+// Keep the shuffled session order reproducible by seed and rank while visiting every trace exactly once.
+void RunTraceOrderTest()
+{
+    constexpr size_t traceCount = 32;
+    constexpr uint32_t seed = 42;
+    constexpr uint32_t rank = 3;
+    auto order = bench::TraceOrder(traceCount, seed, rank);
+    Check(order == bench::TraceOrder(traceCount, seed, rank));
+    std::sort(order.begin(), order.end());
+    for (size_t i = 0; i < order.size(); ++i) {
+        Check(order[i] == i);
+    }
+}
+
+// Eviction between EXISTS and GET shortens the usable prefix but every returned lease must be finished.
+void RunTracePrefixRaceTest()
+{
+    BenchConfig config;
+    config.trace.readDelayMs = 0;
+    config.trace.writeDelayMs = 0;
+    const std::vector<std::string> keys{"first", "gap", "suffix"};
+    config.trace.batchSize = keys.size();
+    constexpr uint32_t clientRank = 0;
+    constexpr uint32_t storageRank = 7;
+    constexpr uint64_t pageBytes = 8192;
+    const std::vector<std::string> finishedKeys{keys.front(), keys.back()};
+    const std::vector<std::string> writeKeys(keys.begin() + 1, keys.end());
+    bench::AsyncTransport transport;
+    auto stats = std::make_unique<ThreadStats>();
+    std::vector<int16_t> opcodes;
+    uint64_t readOperateId = 0;
+    uint64_t writeOperateId = 0;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        opcodes.push_back(opcode);
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_IS_EXIST_REQ) {
+            BatchIsExistRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_ == keys);
+            BatchIsExistResponse(std::vector<Result>(keys.size(), MMC_OK)).Serialize(reply);
+        } else if (opcode == ML_BATCH_GET_REQ || opcode == ML_BATCH_ALLOC_REQ) {
+            const bool read = opcode == ML_BATCH_GET_REQ;
+            const auto &batch = read ? keys : writeKeys;
+            if (read) {
+                BatchGetRequest request;
+                Check(DecodeResponse(bytes, request) && request.keys_ == batch);
+                readOperateId = request.operateId_;
+            } else {
+                BatchAllocRequest request;
+                Check(DecodeResponse(bytes, request) && request.keys_ == batch);
+                Check(std::all_of(request.options_.begin(), request.options_.end(),
+                                  [](const auto &option) { return option.blobSize_ == pageBytes; }));
+                writeOperateId = request.operateId_;
+            }
+            BatchAllocResponse response;
+            response.results_.resize(batch.size(), MMC_OK);
+            response.numBlobs_.resize(batch.size(), 1);
+            response.blobs_.resize(batch.size());
+            for (auto &blobs : response.blobs_) {
+                auto &blob = blobs.emplace_back();
+                blob.rank_ = storageRank;
+                blob.mediaType_ = MEDIA_DRAM;
+            }
+            if (read) {
+                constexpr size_t gap = 1;
+                response.results_[gap] = MMC_UNMATCHED_KEY;
+                response.numBlobs_[gap] = 0;
+                response.blobs_[gap].clear();
+            }
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_UPDATE_REQ);
+            BatchUpdateRequest request;
+            Check(DecodeResponse(bytes, request));
+            const bool read = request.actionResults_.front() == MMC_READ_FINISH;
+            Check(request.keys_ == (read ? finishedKeys : writeKeys));
+            Check(request.operateIds_ == std::vector<uint64_t>(request.keys_.size(), read ? readOperateId : writeOperateId));
+            Check(request.ranks_ == std::vector<uint32_t>(request.keys_.size(), storageRank));
+            BatchUpdateResponse response;
+            response.results_.assign(request.keys_.size(), MMC_OK);
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
+    const auto read = client.BeginRead(keys, 0);
+    Check(read.pages == 1 && read.stop && client.FinishRead(read));
+    auto write = client.BeginWrite(keys, read.pages, pageBytes);
+    client.FinishWrite(write, true);
+    const std::vector<int16_t> expected{
+        ML_BATCH_IS_EXIST_REQ, ML_BATCH_GET_REQ, ML_BATCH_UPDATE_REQ, ML_BATCH_ALLOC_REQ, ML_BATCH_UPDATE_REQ};
+    Check(opcodes == expected && stats->successCount[kOpPut] == 1);
+}
+
+// With two active sessions, start both in seeded order before advancing either through a cold write.
+void RunConcurrentTraceReplayTest()
+{
+    const int fd = memfd_create("trace-replay-test", MFD_CLOEXEC);
+    Check(fd >= 0);
+    const std::string row = R"({"models":["test"],"block_size":64,"hash_id_scope":"local",)"
+        R"("requests":[{"t":0,"model":"test","in":64,"out":0,"hash_ids":[1],"api_time":0}]})";
+    const auto jsonl = row + "\n" + row + "\n";
+    Check(write(fd, jsonl.data(), jsonl.size()) == static_cast<ssize_t>(jsonl.size()));
+
+    BenchConfig config;
+    constexpr size_t traceCount = 2;
+    constexpr uint32_t clientRank = 0;
+    constexpr uint64_t pageBytes = 8192;
+    config.trace.path = "/proc/self/fd/" + std::to_string(fd);
+    config.trace.batchSize = 1;
+    config.trace.maxActiveTraces = traceCount;
+    config.trace.writeDelayMs = 0;
+    config.trace.modelPageBytes.emplace("test", pageBytes);
+    bench::IndexTraces(config.trace, pageBytes);
+
+    std::vector<std::string> started;
+    bench::AsyncTransport transport;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_IS_EXIST_REQ) {
+            BatchIsExistRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_.size() == 1);
+            started.push_back(request.keys_.front());
+            BatchIsExistResponse({MMC_UNMATCHED_KEY}).Serialize(reply);
+        } else if (opcode == ML_BATCH_ALLOC_REQ) {
+            Check(started.size() == traceCount);
+            BatchAllocResponse response;
+            response.results_ = {MMC_OK};
+            response.numBlobs_ = {1};
+            response.blobs_.resize(1);
+            response.blobs_.front().emplace_back();
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_UPDATE_REQ);
+            BatchUpdateRequest update;
+            Check(DecodeResponse(bytes, update) && update.actionResults_ == std::vector{MMC_WRITE_OK});
+            BatchUpdateResponse response;
+            response.results_ = {MMC_OK};
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    auto stats = std::make_unique<ThreadStats>();
+    Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr));
+    close(fd);
+    Check(started.size() == traceCount && stats->replayedRequests == traceCount);
+    Check(stats->readKeys.misses == traceCount && stats->successCount[kOpPut] == traceCount);
+    const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
+    for (size_t i = 0; i < order.size(); ++i) {
+        Check(started[i] == "trace:" + std::to_string(order[i]) + ":1");
+    }
+}
+
 // Exercise asynchronous completion and failure scenarios; counters and latency samples must match each outcome.
 int main()
 {
     RunChildReapingTest();
     RunRandomKeySamplerTest();
     RunRandomWorkloadTest();
+    RunTraceReaderTest();
+    RunTraceOrderTest();
+    RunTracePrefixRaceTest();
+    RunConcurrentTraceReplayTest();
     constexpr int testOperations = 8;
     constexpr int testDepth = 4;
     constexpr int allPut = 100;
