@@ -46,6 +46,10 @@ NUMA_NODES_RE = re.compile(r"!?[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*")
 BATCH_RE = re.compile(r"[0-9]+(,[0-9]+)?")
 MAX_INT = (1 << 31) - 1
 MAX_TRANSPORT_DEPTH = (1 << 16) - 1
+# MAX_BATCH_OP_COUNT in mmc_def.h. The native CLI checks against the linked source's limit.
+MAX_MMC_BATCH_SIZE = 16384
+MAX_KV_TOKEN_BYTES = ((1 << 64) - 1) // 64
+MAX_ACTIVE_TRACES = 64
 MAX_PROCESSES = 32
 MAX_NUMA_NODE = 1023
 WORKLOAD_OPTIONS = {
@@ -167,6 +171,38 @@ def parse_targets(bench):
 
 WORKLOAD_FIELDS = {"keyspace", "warmup", "put_percent"}
 RANDOM_MODES = ("randread", "randwrite", "randrw")
+TRACE_MODE = "reply-traces"
+TRACE_FORBIDDEN_FIELDS = WORKLOAD_FIELDS | {"threads", "ops", "blobsize", "batch", "queue_depth"}
+
+
+def validate_trace_workload(workload, location):
+    validate_fields(
+        workload, {"mode", "traces_file", "models"}, location,
+        optional=("batch_size", "read_delay_ms", "write_delay_ms", "max_active_traces", "max_idle_gap_ms",
+                  "shuffle_seed"),
+    )
+    validate_string(workload["traces_file"], f"{location}.traces_file")
+    if "batch_size" in workload:
+        validate_int(workload["batch_size"], 1, MAX_MMC_BATCH_SIZE, f"{location}.batch_size")
+    for field in ("read_delay_ms", "write_delay_ms"):
+        if field in workload:
+            validate_int(workload[field], 0, MAX_INT, f"{location}.{field}")
+    if workload.get("max_idle_gap_ms") is not None:
+        validate_int(workload["max_idle_gap_ms"], 0, MAX_INT, f"{location}.max_idle_gap_ms")
+    if "max_active_traces" in workload:
+        validate_int(workload["max_active_traces"], 1, MAX_ACTIVE_TRACES, f"{location}.max_active_traces")
+    if "shuffle_seed" in workload:
+        validate_int(workload["shuffle_seed"], 0, (1 << 32) - 1, f"{location}.shuffle_seed")
+    models = workload["models"]
+    if not isinstance(models, dict) or not models:
+        raise ValueError(f"{location}.models must map each trace model to its GQA KV bytes per token")
+    for name, model in models.items():
+        validate_string(name, f"{location}.models key")
+        model_location = f"{location}.models[{name!r}]"
+        validate_fields(model, {"model_type", "kv_bytes_per_token"}, model_location)
+        if model["model_type"] != "GQA":
+            raise ValueError(f"{model_location}.model_type must be GQA")
+        validate_int(model["kv_bytes_per_token"], 1, MAX_KV_TOKEN_BYTES, f"{model_location}.kv_bytes_per_token")
 
 
 def validate_workload(workload, batch_max, location):
@@ -174,7 +210,7 @@ def validate_workload(workload, batch_max, location):
         raise ValueError(f"{location} must be a mapping")
     mode = workload.get("mode")
     if mode not in ("legacy", *RANDOM_MODES):
-        raise ValueError(f"{location}.mode must be legacy, randread, randwrite, or randrw")
+        raise ValueError(f"{location}.mode must be legacy, randread, randwrite, randrw, or {TRACE_MODE}")
     required = {"mode", "keyspace", "warmup"}
     if mode in ("legacy", "randrw"):
         required.add("put_percent")
@@ -222,13 +258,23 @@ def parse_iterations(iterations):
     for name, values in iterations.items():
         location = f"iterations[{name!r}]"
         nested = isinstance(values, dict) and "workload" in values
-        if nested:
+        workload = values["workload"] if nested else None
+        trace = isinstance(workload, dict) and workload.get("mode") == TRACE_MODE
+        if trace:
+            if forbidden := (values.keys() | workload.keys()) & (TRACE_FORBIDDEN_FIELDS | {"distribution"}):
+                raise ValueError(f"{location}: {TRACE_MODE} forbids synthetic-only field(s): "
+                                 f"{', '.join(sorted(forbidden))}")
+            validate_fields(values, (required - TRACE_FORBIDDEN_FIELDS) | {"workload"}, location)
+            validate_trace_workload(workload, f"{location}.workload")
+        elif nested:
             validate_fields(values, (required - WORKLOAD_FIELDS) | {"workload"}, location)
         else:
             validate_fields(values, required, location, optional=("workload_generator",))
             if "workload_generator" in values:
                 validate_string(values["workload_generator"], f"{location}.workload_generator")
         for field, _, field_type, example, description in PARAMS:
+            if trace and field in TRACE_FORBIDDEN_FIELDS:
+                continue
             if nested and field in WORKLOAD_FIELDS:
                 continue
             value = values[field]
@@ -243,9 +289,9 @@ def parse_iterations(iterations):
                 bounds = [int(bound) for bound in value.split(",")]
                 if not 1 <= bounds[0] <= bounds[-1] <= MAX_INT:
                     raise ValueError(f"{field_location} must use positive, ascending bounds")
-        if nested:
+        if nested and not trace:
             validate_workload(values["workload"], bounds[-1], f"{location}.workload")
-        if values["threads"] * values["queue_depth"] > MAX_TRANSPORT_DEPTH:
+        if not trace and values["threads"] * values["queue_depth"] > MAX_TRANSPORT_DEPTH:
             raise ValueError(f"{location}: threads times queue_depth exceeds {MAX_TRANSPORT_DEPTH}")
         for field, choices in WORKLOAD_OPTIONS.items():
             if values[field] not in choices:
@@ -294,13 +340,20 @@ def tool_enabled(cfg, section):
 def build_command(cfg, args):
     cmd = [cfg["bench"]["binary"]]
     workload = getattr(args, "workload", None)
+    trace = workload is not None and workload["mode"] == TRACE_MODE
     for name, flag, _, _, _ in PARAMS:
+        if trace and name in TRACE_FORBIDDEN_FIELDS:
+            continue
         if workload is not None and name in WORKLOAD_FIELDS:
             if name in workload:
                 cmd += [flag, str(workload[name])]
         else:
             cmd += [flag, str(getattr(args, name))]
-    if workload is not None and workload["mode"] != "legacy":
+    if trace:
+        trace_options = {key: value for key, value in workload.items() if key not in {"mode", "traces_file"}}
+        cmd += ["--workload-generator", TRACE_MODE, "--traces-file", os.path.abspath(workload["traces_file"]),
+                "--trace-options", json.dumps(trace_options)]
+    elif workload is not None and workload["mode"] != "legacy":
         distribution = workload["distribution"]
         cmd += ["--workload-generator", workload["mode"], "--distribution", distribution["type"]]
         if distribution["type"] == "zipf":
@@ -456,8 +509,8 @@ def number(text):
 
 
 LATENCY_COLUMNS = ("samples", "avg_us", "p50_us", "p95_us", "p99_us", "p999_us", "min_us", "max_us")
-LATENCY_ROW_RE = re.compile(r"^(put-alloc|put-update|get|get-finish)((?:\s+[\d.]+){8})$")
-OUTCOME_RE = re.compile(r"^(put-alloc|put-update|get|get-finish): success=(\d+) fail=(\d+) "
+LATENCY_ROW_RE = re.compile(r"^(put-alloc|put-update|get|get-finish|exists)((?:\s+[\d.]+){8})$")
+OUTCOME_RE = re.compile(r"^(put-alloc|put-update|get|get-finish|exists): success=(\d+) fail=(\d+) "
                         r"transport failures=(\d+) timeouts=(\d+)$")
 LEGACY_NET_WORKER_ROW_RE = re.compile(
     r"^(net_pool|AccWrk)[ \t]+([a-z_]+)[ \t]+(\d+)[ \t]+(\d+\.\d+|N/A)[ \t]+(\d+\.\d+|N/A)$",
@@ -551,6 +604,8 @@ def parse_report(output):
             results[field] = None if value == "N/A" else int(value)
     if match := re.search(r"^Get keys: hits=(\d+) misses=(\d+) errors=(\d+)$", output, re.MULTILINE):
         results["read_keys"] = dict(zip(("hits", "misses", "errors"), map(int, match.groups())))
+    if match := re.search(r"^Replayed model requests: (\d+)$", output, re.MULTILINE):
+        results["replayed_requests"] = int(match.group(1))
     if worker_stats := parse_net_worker_stats(output):
         results["meta_net_worker_stats"] = worker_stats
     if match := META_RSS_CHANGE_RE.search(output):

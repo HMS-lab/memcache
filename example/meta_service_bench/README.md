@@ -1,6 +1,6 @@
 # MetaService metadata benchmark
 
-This tool runs MetaService and simulated local-service clients in separate child processes. It measures metadata RPC performance without device memory transfers or NPU hardware. Mock BM registration supplies fake HBM capacity; backup requests are acknowledged without copying cached data.
+This tool runs MetaService and simulated local-service clients in separate child processes. It measures metadata RPC performance without device memory transfers or NPU hardware. Mock BM registration supplies HBM capacity for synthetic workloads and L3 DRAM capacity for trace replay. Backup requests are acknowledged without copying cached data.
 
 Processes appear as `bench_coord` (coordinator), `meta_service` (server), and `bench_client_0`,
 `bench_client_1`, etc. (clients, numbered from zero) in `top` and `ps`, including command-line display
@@ -52,6 +52,72 @@ Runner tests use PyYAML to validate workload examples and fake processes to chec
 ```bash
 python3 -B example/meta_service_bench/runner_test.py
 ```
+
+## Replay SemiAnalysis JSONL traces
+
+From the benchmark directory, set the binary and trace paths in [config.trace.example.yml](config.trace.example.yml)
+and run `python3 runner.py --config config.trace.example.yml`. Relative `traces_file` paths resolve from the
+runner's working directory. Each JSONL record is a session. Every client process visits the full
+file once, admitting sessions in a shuffled order derived from `shuffle_seed` and the client rank.
+One workload thread advances multiple active sessions while others wait for transfer, prefill,
+decode, or an idle gap. Within each session, it flattens subagent groups and serves requests in
+timestamp order, with one request in progress per session. The coordinator indexes file offsets
+before launch. Each client seeks to a record and parses it when admitting that session.
+
+- Set `workload.mode: reply-traces` and provide `workload.traces_file`. The loader accepts records with
+  `block_size: 64` and `hash_id_scope: local`. A full page corresponds to 64 input tokens. Some records
+  also include an ID for their final partial page. Replay looks up and stores full prompt pages.
+  Keys encode the complete prefix within a trace and model, and are shared across replay processes.
+  [SemiAnalysis dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-with-subagents-052726-256k)
+- Under `workload.models`, specify `model_type: GQA` and `kv_bytes_per_token` for every model name in
+  the file. The allocation size is 64 times the configured token size. The example uses Qwen3-32B's
+  whole-model BF16 size as a proxy for the four Claude labels: K and V × 64 layers × 8 KV heads ×
+  128 elements per head × 2 bytes = 262,144 bytes per token, or 16 MiB per page. For a sharded
+  footprint, configure the number of bytes each replay object should represent.
+  [Qwen3-32B model configuration](https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json)
+- `workload.batch_size` defaults to MMC's maximum of 16,384 keys per call. Reads and writes use the
+  batch RPCs for chunks up to this limit, including a final chunk containing one key.
+  `workload.read_delay_ms` and `workload.write_delay_ms` each default to 500 ms per nonempty
+  simulated transfer batch. Set either to zero for a run without that transfer delay.
+- `workload.max_active_traces` defaults to 8 per client and accepts 1 through 64.
+  `workload.max_idle_gap_ms` caps the recorded idle time before each subsequent request. It defaults
+  to 5000. Use zero to remove idle gaps or `null` to preserve them. The gap starts after the previous
+  request finishes its simulated work. `workload.shuffle_seed` defaults to zero. A fixed seed and
+  client rank reproduce the session admission order for the same file and shuffle implementation.
+  RPC arrival order at MetaService depends on runtime scheduling.
+- Replay forbids `threads`, `ops`, `blobsize`, `batch`, `queue_depth`, `keyspace`, `warmup`,
+  `put_percent`, and `distribution`. Set `capacity_mb` to the mock L3 capacity **per rank**.
+
+Each request checks for the longest contiguous prefix in L3 using batched EXISTS, then acquires read
+leases with GET. After each simulated load it releases the leases with `MMC_READ_FINISH`. A miss ends
+prefix reuse. When eviction races with GET, replay also releases any leases returned beyond the first
+gap. Prefill takes the recorded `ttft` seconds when present. For non-streaming requests without
+TTFT, replay divides `api_time` between prefill and decode in proportion to input and output token
+counts. If both counts are zero, replay assigns the full duration to prefill. Replay allocates the
+remaining full prompt pages, waits for the simulated write, and commits
+them with `MMC_WRITE_OK`, which also releases the write lease.
+
+Decode uses the remainder of `api_time` after prefill and can overlap the simulated prompt write.
+The trace gives output lengths for timing. Decoding contributes to request pacing, and only full prompt
+pages have identities used for L3 writes.
+
+The full corpus contains 77,858 model requests in 470 sessions. Its recorded request durations
+sum to about 5.6 days and its recorded idle gaps sum to about 99.1 days. With one active session
+and the 5-second cap, the baseline is about 7 days per process before transfer and RPC overhead.
+Concurrent sessions overlap this work. Additional client processes increase offered load while
+each replays the whole file. For a short run, use a JSONL subset with complete session records.
+The existing RPC histograms measure submission and
+round-trip time for EXISTS, GET, read-finish, ALLOC, and write-completion. Transfer and compute
+delays contribute to elapsed workload time. `Get keys` counts usable contiguous prompt pages as
+hits and model requests are counted separately from logical cache operations.
+
+Production HiCache uses local prefix matching, an asynchronous backup worker, prefetch policies,
+and per-rank cache layout. This replay exercises the L3 metadata path with mock storage ranks,
+no KV payloads, and prefix reads starting at the first page. It considers short prefixes as well as
+long prefixes, while HiCache can apply a minimum prefix length. Recorded TTFT also includes the
+original deployment's effects, such as queueing, network time, and cache hits.
+[SGLang Ascend MemCache integration design](https://github.com/sgl-project/sglang/issues/35620)
+[HiCache prefetch threshold](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/sg-lang/hi-cache)
 
 ## Native profiling symbols (Alloy/Pyroscope)
 

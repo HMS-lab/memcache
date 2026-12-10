@@ -14,6 +14,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -122,6 +123,70 @@ iterations:
     def test_read_key_counts_are_saved(self):
         report = "Benchmark report:\nGet keys: hits=60 misses=3 errors=1\n"
         self.assertEqual(RUNNER.parse_report(report)["read_keys"], {"hits": 60, "misses": 3, "errors": 1})
+
+
+class TraceReplayConfigTest(unittest.TestCase):
+    def setUp(self):
+        import yaml
+
+        with mock.patch.object(RUNNER, "yaml", yaml):
+            example = Path(__file__).with_name("config.trace.example.yml").read_text(encoding="utf-8")
+            self.values = RUNNER.load_config(example)["iterations"]["semianalysis"]
+
+    # Validate the example and pass only replay arguments to the benchmark binary.
+    def test_trace_example_builds_command(self):
+        iteration = RUNNER.parse_iterations({"trace": self.values})["trace"]
+        args = SimpleNamespace(**iteration, perf=False, perf_target="meta")
+        command = RUNNER.build_command({"bench": {"binary": "bench"}}, args)
+        self.assertEqual(command[command.index("--workload-generator") + 1], "reply-traces")
+        self.assertEqual(command[command.index("--traces-file") + 1], self.values["workload"]["traces_file"])
+        self.assertFalse({"-t", "-n", "-k", "-w", "-s", "-r", "-b", "--queue-depth"} & set(command))
+        options = json.loads(command[command.index("--trace-options") + 1])
+        self.assertEqual(options["batch_size"], RUNNER.MAX_MMC_BATCH_SIZE)
+        self.assertEqual(options["models"]["claude-opus-4-7"]["kv_bytes_per_token"], 262144)
+        self.assertEqual(options["max_active_traces"], 8)
+        self.assertEqual(options["max_idle_gap_ms"], 5000)
+        self.assertEqual(options["shuffle_seed"], 0)
+        self.assertNotIn("store_decode_output", options)
+
+    # Reject synthetic workload settings, missing model sizes, and unsupported replay options with field names.
+    def test_trace_validation_errors(self):
+        workload = self.values["workload"]
+        for field in RUNNER.TRACE_FORBIDDEN_FIELDS:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"forbids.*{field}"):
+                RUNNER.parse_iterations({"trace": {**self.values, field: 1}})
+        for override, field in (
+            ({"models": {"model": {"model_type": "GQA"}}}, "kv_bytes_per_token"),
+            ({"models": {"model": {"model_type": "MLA", "kv_bytes_per_token": 1}}}, "model_type"),
+            ({"batch_size": RUNNER.MAX_MMC_BATCH_SIZE + 1}, "batch_size"),
+            ({"max_active_traces": 0}, "max_active_traces"),
+            ({"max_idle_gap_ms": -1}, "max_idle_gap_ms"),
+            ({"shuffle_seed": 1 << 32}, "shuffle_seed"),
+            ({"store_decode_output": True}, "store_decode_output"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, **override}}})
+
+    # Accept both an uncapped idle gap and a cap that removes all idle gaps.
+    def test_trace_gap_cap_can_be_disabled_or_zero(self):
+        workload = self.values["workload"]
+        for cap in (None, 0):
+            with self.subTest(cap=cap):
+                RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, "max_idle_gap_ms": cap}}})
+
+    # Persist the replay-only request totals and EXISTS stats through the ordinary report parser.
+    def test_trace_report_metrics(self):
+        report = (
+            "Benchmark report:\n"
+            "Client-observed RPC round-trip latency\n"
+            "exists 2 3.2 1 4 5 6 1 6\n"
+            "exists: success=1 fail=1 transport failures=1 timeouts=0\n"
+            "Replayed model requests: 2\n"
+        )
+        result = RUNNER.parse_report(report)
+        self.assertEqual(result["exists_transport_failures"], 1)
+        self.assertEqual(result["rpc_exists_avg_us"], 3.2)
+        self.assertEqual(result["replayed_requests"], 2)
 
 
 BENCHMARK = """
