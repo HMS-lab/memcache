@@ -25,8 +25,8 @@ namespace mmc {
 #define SIZE_32K (uint64_t)(32 * 1024)
 
 struct SpaceRange {
-    const uint64_t offset_ = 0;
-    const uint64_t size_ = 0;
+    uint64_t offset_ = 0;
+    uint64_t size_ = 0;
 
     SpaceRange(const uint64_t offset, const uint64_t size) : offset_(offset), size_(size) {}
 };
@@ -43,6 +43,9 @@ struct RangeSizeFirst {
 
 class MmcBlobAllocator : public MmcReferable {
 public:
+    enum class BatchAllocMode { SEQ, NOR, OPT };
+    static constexpr size_t kDefaultBatchChunkSize = 64;
+
     MmcBlobAllocator(const uint32_t rank, const MediaType mediaType, const uint64_t bmAddr, const uint64_t capacity,
                      bool enableMaxValueMode, std::atomic<uint64_t> *maxAlignedSize)
         : rank_(rank), mediaType_(mediaType), bmAddr_(bmAddr), capacity_(capacity),
@@ -67,21 +70,10 @@ public:
     // Każda pozycja odpowiada jednemu żądaniu. nullptr oznacza błąd tej pozycji.
     virtual std::vector<MmcMemBlobPtr> AllocBatch(const std::vector<uint64_t> &sizes)
     {
-        std::vector<MmcMemBlobPtr> result(sizes.size());
-        try {
-            for (size_t i = 0; i < sizes.size(); ++i) {
-                result[i] = Alloc(sizes[i]);
-            }
-        } catch (...) {
-            for (const auto &blob : result) {
-                if (blob != nullptr) {
-                    Release(blob);
-                }
-            }
-            throw;
-        }
-        return result;
+        return AllocBatch(sizes, BatchAllocMode::SEQ);
     }
+    std::vector<MmcMemBlobPtr> AllocBatch(const std::vector<uint64_t> &sizes, BatchAllocMode mode,
+                                          size_t chunkSize = kDefaultBatchChunkSize);
     virtual Result Release(const MmcMemBlobPtr &blob);
     virtual Result BuildFromBlobs(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList);
 
@@ -146,6 +138,11 @@ public:
 
 protected:
     Result ValidateAndAddAllocation(uint64_t offset, uint64_t size, uint64_t allocSize = 0);
+    std::vector<MmcMemBlobPtr> AllocBatchSequential(const std::vector<uint64_t> &sizes);
+    std::vector<MmcMemBlobPtr> AllocBatchNormal(const std::vector<uint64_t> &sizes, size_t chunkSize);
+    std::vector<MmcMemBlobPtr> AllocBatchOptimized(const std::vector<uint64_t> &sizes);
+    void AllocBatchUniform(uint64_t blobSize, const std::vector<size_t> &indices,
+                           std::vector<MmcMemBlobPtr> &result);
 
 protected:
     const uint32_t rank_;       /* rank id of the space */

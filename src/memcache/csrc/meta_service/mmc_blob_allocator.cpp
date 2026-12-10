@@ -13,6 +13,8 @@
 #include "mmc_blob_allocator.h"
 #include "mmc_slab_allocator.h"
 
+#include <numeric>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -107,6 +109,279 @@ MmcMemBlobPtr MmcBlobAllocator::Alloc(uint64_t blobSize)
     MMC_LOG_DEBUG("Alloc rank=" << rank_ << ", type=" << mediaType_ << " allocated=" << blobSize
                                 << " total=" << allocatedSize_ << "/" << capacity_);
     return MmcMakeRef<MmcMemBlob>(rank_, bmAddr_ + targetOffset, blobSize, mediaType_, ALLOCATED, allocSize);
+}
+
+/* Dispatcher: SEQ means allocating using Alloc in a loop, NOR means allocating
+   chunkSize blocks under one lock, OPT means faster allocation -- we group them
+   by size and allocate each group under one spin lock. OPT for one size is completelu
+   equivalent to best-fit but two sizes of more it can alloc in different order.
+*/
+std::vector<MmcMemBlobPtr> MmcBlobAllocator::AllocBatch(
+    const std::vector<uint64_t> &sizes,
+    BatchAllocMode mode,
+    size_t chunkSize)
+{
+    if (mode == BatchAllocMode::SEQ) {
+        return AllocBatchSequential(sizes);
+    }
+
+    else if (mode == BatchAllocMode::NOR) {
+        return AllocBatchNormal(sizes, chunkSize);
+    }
+
+    else {
+        return AllocBatchOptimized(sizes);
+    }
+}
+
+std::vector<MmcMemBlobPtr> MmcBlobAllocator::AllocBatchSequential(const std::vector<uint64_t> &sizes)
+{
+    std::vector<MmcMemBlobPtr> result(sizes.size());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        result[i] = Alloc(sizes[i]);
+    }
+    return result;
+}
+
+std::vector<MmcMemBlobPtr> MmcBlobAllocator::AllocBatchNormal(
+    const std::vector<uint64_t> &sizes, size_t chunkSize)
+{
+    std::vector<MmcMemBlobPtr> result(sizes.size());
+
+    // Chunck size 0 means allocating everything within one lock.
+    if (chunkSize == 0) {
+        chunkSize = sizes.size();
+    }
+
+    for (size_t begin = 0; begin < sizes.size();) {
+        // Last portion might be smaller.
+        const size_t end =
+            begin + std::min(chunkSize, sizes.size() - begin);
+
+        spinlock_.lock();
+
+        if (!started_) {
+            spinlock_.unlock();
+            break;
+        }
+
+        for (size_t i = begin; i < end; ++i) {
+            const auto blobSize = sizes[i];
+            const auto allocSize = AllocSizeAlignUp(blobSize);
+
+            if (allocSize == 0 || allocSize == UINT64_MAX) {
+                continue;
+            }
+
+            auto sizePos = sizeTree_.lower_bound({0, allocSize});
+
+            if (sizePos == sizeTree_.end()) {
+                continue;
+            }
+
+            const auto targetOffset = sizePos->offset_;
+            const auto targetSize = sizePos->size_;
+
+            auto addrPos = addressTree_.find(targetOffset);
+
+            if (addrPos == addressTree_.end()) {
+                continue;
+            }
+
+            result[i] = MmcMakeRef<MmcMemBlob>(
+                rank_, bmAddr_ + targetOffset, blobSize,
+                mediaType_, ALLOCATED, allocSize);
+
+            // Using extract instead of emplace because it's faster and safer.
+            if (targetSize > allocSize) {
+                auto sizeNode = sizeTree_.extract(sizePos);
+                auto addrNode = addressTree_.extract(addrPos);
+
+                sizeNode.value().offset_ = targetOffset + allocSize;
+                sizeNode.value().size_ = targetSize - allocSize;
+
+                addrNode.key() = targetOffset + allocSize;
+                addrNode.mapped() = targetSize - allocSize;
+
+                sizeTree_.insert(std::move(sizeNode));
+                addressTree_.insert(std::move(addrNode));
+            } else {
+                sizeTree_.erase(sizePos);
+                addressTree_.erase(addrPos);
+            }
+
+            allocatedSize_ += allocSize;
+            requestedSize_ += blobSize;
+        }
+
+        spinlock_.unlock();
+        begin = end;
+    }
+
+    return result;
+}
+
+// Fast best-fit allocation of blocks of the same size.
+void MmcBlobAllocator::AllocBatchUniform(
+    uint64_t blobSize,
+    const std::vector<size_t>& indices,
+    std::vector<MmcMemBlobPtr>& result)
+{
+    const size_t blobCount = indices.size();
+
+    const auto allocSize = AllocSizeAlignUp(blobSize);
+    if (allocSize == 0 || allocSize == UINT64_MAX) {
+        return;
+    }
+
+    struct AllocGroup {
+        uint64_t offset;
+        size_t count;
+    };
+
+    std::vector<AllocGroup> groups;
+    // To avoid reallocation under lock.
+    groups.reserve(blobCount);
+
+    spinlock_.lock();
+
+    if (!started_) {
+        spinlock_.unlock();
+        return;
+    }
+
+    // Only one find as after filling this space, the next one to be found will be the next in size.
+    auto it = sizeTree_.lower_bound({0, allocSize});
+    // How many we have already allocated.
+    size_t done = 0;
+
+    // When it == sizeTree.end(), then there's no more space.
+    // Each iteration allocated at least one block.
+    // Actually the number of allocated blocks doesn't decrease after each allocation.
+    while (done < blobCount && it != sizeTree_.end()) {
+        auto sizePos = it++;
+
+        const auto targetOffset = sizePos->offset_;
+        const auto targetSize = sizePos->size_;
+
+        auto addrPos = addressTree_.find(targetOffset);
+
+        // We can't alloc anything no more.
+        if (addrPos == addressTree_.end()) {
+            break;
+        }
+
+        // How many blocks can be allocated.
+        const size_t count = std::min<uint64_t>(
+            blobCount - done, targetSize / allocSize);
+
+        const auto consumed = count * allocSize;
+
+        if (targetSize > consumed) {
+            auto sizeNode = sizeTree_.extract(sizePos);
+            auto addrNode = addressTree_.extract(addrPos);
+
+            sizeNode.value().offset_ = targetOffset + consumed;
+            sizeNode.value().size_ = targetSize - consumed;
+
+            addrNode.key() = targetOffset + consumed;
+            addrNode.mapped() = targetSize - consumed;
+
+            sizeTree_.insert(std::move(sizeNode));
+            addressTree_.insert(std::move(addrNode));
+        } else {
+            sizeTree_.erase(sizePos);
+            addressTree_.erase(addrPos);
+        }
+
+        groups.push_back({targetOffset, count});
+        done += count;
+    }
+
+    allocatedSize_ += done * allocSize;
+    requestedSize_ += done * blobSize;
+
+    spinlock_.unlock();
+
+    // Create blob objects outside the critical section.
+    size_t index = 0;
+
+    for (const auto& group : groups) {
+        for (size_t i = 0; i < group.count; ++i) {
+            result[indices[index++]] = MmcMakeRef<MmcMemBlob>(
+                rank_,
+                bmAddr_ + group.offset + i * allocSize,
+                blobSize, mediaType_, ALLOCATED, allocSize);
+        }
+    }
+}
+
+std::vector<MmcMemBlobPtr> MmcBlobAllocator::AllocBatchOptimized(
+    const std::vector<uint64_t>& blobSizes)
+{
+    const size_t n = blobSizes.size();
+    std::vector<MmcMemBlobPtr> result(n);
+
+    if (n == 0) {
+        return result;
+    }
+
+    uint64_t first = blobSizes.front();
+    uint64_t second = first;
+    bool multiple = false;
+
+    // Detect up to two distinct sizes.
+    for (auto size : blobSizes) {
+        if (size == first || size == second) {
+            continue;
+        }
+        if (second == first) {
+            second = size;
+        } 
+        else {
+            multiple = true;
+            break;
+        }
+    }
+
+    if (multiple) {
+        // More than two distinct sizes.
+        // We alloc bigger blocks first.
+        std::map<uint64_t, std::vector<size_t>,
+                 std::greater<uint64_t>> groups;
+
+        for (size_t i = 0; i < n; ++i) {
+            groups[blobSizes[i]].push_back(i);
+        }
+
+        for (const auto& [size, indices] : groups) {
+            AllocBatchUniform(size, indices, result);
+        }
+    } else if (first == second) {
+        // One distinct size.
+        std::vector<size_t> indices(n);
+        std::iota(indices.begin(), indices.end(), size_t{0});
+        AllocBatchUniform(first, indices, result);
+    } else {
+        // Two distinct sizes.
+        const auto larger = std::max(first, second);
+        const auto smaller = std::min(first, second);
+        std::vector<size_t> largeIndices;
+        std::vector<size_t> smallIndices;
+
+        for (size_t i = 0; i < n; ++i) {
+            if (blobSizes[i] >= larger) {
+                largeIndices.push_back(i);
+            } else {
+                smallIndices.push_back(i);
+            }
+        }
+
+        AllocBatchUniform(larger, largeIndices, result);
+        AllocBatchUniform(smaller, smallIndices, result);
+    }
+
+    return result;
 }
 
 Result MmcBlobAllocator::Release(const MmcMemBlobPtr &blob)
