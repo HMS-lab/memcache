@@ -530,8 +530,7 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
 
     std::unique_lock<std::mutex> guard(memObj->Mutex());
     MmcBlobFilterPtr filterPtr = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_NONE, NONE);
-    auto blobs = memObj->GetBlobs(filterPtr);
-    if (blobs.empty()) {
+    if (!memObj->HasBlob(filterPtr)) {
         MMC_LOG_WARN("key " << key << " exists but has no blob, respond as unmatched");
         return;
     }
