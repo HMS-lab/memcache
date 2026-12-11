@@ -149,18 +149,34 @@ void MmcMemObjMeta::FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr 
 std::vector<MmcMemBlobPtr> MmcMemObjMeta::GetBlobs(const MmcBlobFilterPtr &filter, bool revert)
 {
     std::vector<MmcMemBlobPtr> blobs;
+    blobs.reserve(blobs_.size());
     for (auto blob : blobs_) {
         if ((blob != nullptr) && (blob->MatchFilter(filter) ^ revert)) {
             blobs.emplace_back(blob);
         }
     }
+    blobs.shrink_to_fit();
     return blobs;
+}
+
+MmcMemObjMeta::BlobRange MmcMemObjMeta::BlobsView(const MmcBlobFilterPtr &filter, bool revert) const
+{
+    return BlobRange(blobs_, filter, revert);
+}
+
+bool MmcMemObjMeta::HasBlob(const MmcBlobFilterPtr &filter, bool revert) const
+{
+    if (blobs_.empty()) {
+        return false;
+    }
+
+    auto blobs = BlobsView(filter, revert);
+    return blobs.begin() != blobs.end();
 }
 
 void MmcMemObjMeta::GetBlobsDesc(std::vector<MmcMemBlobDesc> &blobsDesc, const MmcBlobFilterPtr &filter, bool revert)
 {
-    std::vector<MmcMemBlobPtr> blobs = GetBlobs(filter, revert);
-    for (const auto &blob : blobs) {
+    for (const auto &blob : BlobsView(filter, revert)) {
         blobsDesc.emplace_back(blob->GetDesc());
     }
 }
@@ -168,13 +184,11 @@ void MmcMemObjMeta::GetBlobsDesc(std::vector<MmcMemBlobDesc> &blobsDesc, const M
 Result MmcMemObjMeta::UpdateBlobsState(const std::string &key, const MmcBlobFilterPtr &filter, uint64_t operateId,
                                        BlobActionResult actRet)
 {
-    std::vector<MmcMemBlobPtr> blobs = GetBlobs(filter);
-
     uint32_t opRankId = GetRankIdByOperateId(operateId);
     uint32_t opSeq = GetSequenceByOperateId(operateId);
 
     Result result = MMC_OK;
-    for (auto blob : blobs) {
+    for (auto blob : BlobsView(filter)) {
         auto ret = blob->UpdateState(key, opRankId, opSeq, actRet);
         if (ret != MMC_OK) {
             MMC_LOG_ERROR("Update rank:" << opRankId << ", seq:" << opSeq << " blob state by " << std::to_string(actRet)
