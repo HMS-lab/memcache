@@ -13,19 +13,21 @@
 #ifndef MF_HYBRID_MMC_META_LEASE_MANAGER_H
 #define MF_HYBRID_MMC_META_LEASE_MANAGER_H
 
-#include <unordered_set>
+#include <cstdint>
+#include <ostream>
 
 #include "mmc_define.h"
+#include "mmc_lease_holders.h"
 #include "mmc_logger.h"
 #include "mmc_montotonic.h"
-#include "mmc_ref.h"
 #include "mmc_types.h"
 
 namespace ock {
 namespace mmc {
 
 constexpr int RANK_ID_BIT_SHIFT = 32;
-class MmcMetaLeaseManager : public MmcReferable {
+
+class MmcMetaLeaseManager {
 public:
     explicit MmcMetaLeaseManager(uint64_t defaultTtlMs = MMC_DATA_TTL_MS)
         : defaultTtlMs_(defaultTtlMs == 0 ? MMC_DATA_TTL_MS : defaultTtlMs)
@@ -47,9 +49,7 @@ public:
     friend std::ostream &operator<<(std::ostream &os, const MmcMetaLeaseManager &leaseMgr)
     {
         os << "lease={" << leaseMgr.lease_ << ",client:";
-        for (const auto &c : leaseMgr.useClient) {
-            os << c << ",";
-        }
+        leaseMgr.useClient.ForEach([&os](uint64_t client) { os << client << ","; });
         os << "}";
         return os;
     }
@@ -57,19 +57,17 @@ public:
 private:
     uint64_t defaultTtlMs_{MMC_DATA_TTL_MS};
     uint64_t lease_{0}; /* lease of the memory object */
-    std::unordered_set<uint64_t> useClient;
+    MmcLeaseHolders useClient;
 };
-
-using MmcMetaLeaseManagerPtr = MmcRef<MmcMetaLeaseManager>;
 
 inline uint32_t MmcMetaLeaseManager::UseCount() const
 {
-    return useClient.size();
+    return static_cast<uint32_t>(useClient.Size());
 }
 
 inline bool MmcMetaLeaseManager::HasLease(uint32_t rankId, uint32_t requestId) const
 {
-    return useClient.find(GenerateClientId(rankId, requestId)) != useClient.end();
+    return useClient.Contains(GenerateClientId(rankId, requestId));
 }
 
 inline uint64_t MmcMetaLeaseManager::RemainingLeaseTtlMs() const

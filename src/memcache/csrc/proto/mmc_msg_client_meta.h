@@ -321,17 +321,18 @@ struct BatchAllocResponse : MsgBase {
     std::vector<uint8_t> fileSlots_;
     std::vector<std::vector<MmcMemBlobDesc>> blobs_;
     std::vector<uint8_t> numBlobs_;
+    /* 保留占位：维持与旧版本对端的字节布局一致，恒为 0，不得用于新逻辑，下个大版本删除 */
     std::vector<uint16_t> prots_;
     std::vector<uint8_t> priorities_;
     std::vector<uint64_t> leases_;
     std::vector<Result> results_;
 
     BatchAllocResponse() : MsgBase{0, ML_BATCH_ALLOC_RESP, 0} {}
-    BatchAllocResponse(const std::vector<uint8_t> &numBlobs, const std::vector<uint16_t> &prot,
-                       const std::vector<uint8_t> &priority, const std::vector<uint64_t> &lease,
-                       const std::vector<std::vector<MmcMemBlobDesc>> &blobs, const std::vector<Result> &results)
-        : MsgBase{0, ML_BATCH_ALLOC_RESP, 0}, numBlobs_(numBlobs), prots_(prot), priorities_(priority), leases_(lease),
-          blobs_(blobs), results_(results)
+    BatchAllocResponse(const std::vector<uint8_t> &numBlobs, const std::vector<uint8_t> &priority,
+                       const std::vector<uint64_t> &lease, const std::vector<std::vector<MmcMemBlobDesc>> &blobs,
+                       const std::vector<Result> &results)
+        : MsgBase{0, ML_BATCH_ALLOC_RESP, 0}, blobs_(blobs), numBlobs_(numBlobs), prots_(numBlobs.size(), 0),
+          priorities_(priority), leases_(lease), results_(results)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -460,13 +461,14 @@ struct BatchRemoveResponse : MsgBase {
 struct AllocResponse : MsgBase {
     std::vector<MmcMemBlobDesc> blobs_; /* pointers of blobs */
     uint8_t numBlobs_{0};               /* number of blob that the memory object, i.e. replica count */
-    uint16_t prot_{0};                  /* prot of the mem object, i.e. accessibility */
-    uint8_t priority_{0};               /* priority of the memory object, used for eviction */
-    Result result_{0};                  /* result of the operation */
+    /* 保留占位：维持与旧版本对端的字节布局一致，恒为 0，不得用于新逻辑，下个大版本删除 */
+    uint16_t prot_{0};
+    uint8_t priority_{0}; /* priority of the memory object, used for eviction */
+    Result result_{0};    /* result of the operation */
 
     AllocResponse() : MsgBase{0, ML_ALLOC_RESP, 0} {}
-    AllocResponse(const uint8_t &numBlobs, const uint16_t &prot, const uint8_t &priority)
-        : MsgBase{0, ML_ALLOC_RESP, 0}, numBlobs_(numBlobs), prot_(prot), priority_(priority)
+    AllocResponse(const uint8_t &numBlobs, const uint8_t &priority)
+        : MsgBase{0, ML_ALLOC_RESP, 0}, numBlobs_(numBlobs), prot_(0), priority_(priority)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override

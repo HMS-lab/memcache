@@ -738,6 +738,7 @@ TEST_F(MmcMetaServiceHttpTest, AllocAndBatchAllocDoNotRequireSeparatedStorageLoo
     EXPECT_EQ(metaManager_->Remove(batchAllocKey), MMC_OK);
 }
 
+// A batch hit and miss update the counters and clear both reserved slots in a reused response.
 TEST_F(MmcMetaServiceHttpTest, ProxyGetCountersTrackAttempts)
 {
     constexpr uint64_t getRequestDelta = 4;
@@ -760,7 +761,11 @@ TEST_F(MmcMetaServiceHttpTest, ProxyGetCountersTrackAttempts)
     const std::string missingBatchGetKey = "http-contract-missing-batch-get-key";
     const BatchGetRequest batchGetRequest({kHttpAllocKey, missingBatchGetKey}, kHttpRankId,
                                           GenerateOperateId(kHttpRankId));
+    constexpr uint16_t previousHitProt = 0x1111;
+    constexpr uint16_t previousMissProt = 0x2222;
+    batchGetResponse.prots_ = {previousHitProt, previousMissProt};
     EXPECT_EQ(metaMgrProxy_->BatchGet(batchGetRequest, batchGetResponse), MMC_OK);
+    EXPECT_EQ(batchGetResponse.prots_, (std::vector<uint16_t>{0, 0}));
     ASSERT_EQ(batchGetResponse.results_.size(), kHttpExpectedSegmentCount);
     EXPECT_EQ(batchGetResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
     EXPECT_EQ(batchGetResponse.results_.at(kHttpSecondItemIndex), MMC_UNMATCHED_KEY);

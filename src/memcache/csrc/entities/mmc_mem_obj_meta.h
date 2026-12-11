@@ -18,6 +18,9 @@
 #include <list>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <memory>
+#include <new>
 #include <string>
 
 #include "mmc_logger.h"
@@ -37,8 +40,7 @@ class MmcRankBlobIndex;
 class MmcMemObjMeta : public MmcReferable {
 public:
     MmcMemObjMeta() = default;
-    MmcMemObjMeta(uint16_t prot, uint8_t priority, std::vector<MmcMemBlobPtr> blobs, uint64_t size)
-        : prot_(prot), priority_(priority)
+    MmcMemObjMeta(uint8_t priority, std::vector<MmcMemBlobPtr> blobs, uint64_t size) : priority_(priority)
     {
         for (auto &blob : blobs) {
             AddBlob(blob);
@@ -94,12 +96,6 @@ public:
      */
     void FinalizeBlobs(const std::string &key, MmcGlobalAllocatorPtr &allocator, std::vector<MmcMemBlobPtr> &blobs,
                        bool doBackupRemove = true, bool triggerSsdPreFree = false);
-
-    /**
-     * @brief Get the prot
-     * @return prot
-     */
-    uint16_t Prot();
 
     /**
      * @brief Get the priority
@@ -183,24 +179,46 @@ public:
         return mutex_;
     }
 
-    // P7: 等待本 key 满足给定条件（默认等待出现任一 READABLE blob）
+    // 调用方持有 Mutex()。条件满足返回 true，超时或等待状态创建失败返回 false。
     template<typename Rep, typename Period, typename Predicate>
     bool WaitUntil(std::unique_lock<std::mutex> &guard, const std::chrono::duration<Rep, Period> &timeout,
                    Predicate pred)
     {
-        return cv_.wait_for(guard, timeout, pred);
+        if (!readWait_) {
+            // 用 nothrow new 避免分配失败抛异常，分配失败直接返回 false
+            readWait_.reset(new (std::nothrow) ReadWaitState());
+            if (!readWait_) {
+                MMC_LOG_ERROR_SIGNAL_SAFE("Cannot initialize read wait state: out of memory\n");
+                return false;
+            }
+        }
+
+        struct WaiterGuard {
+            std::unique_ptr<ReadWaitState> &state;
+            ~WaiterGuard()
+            {
+                if (--state->waiterCount == 0) {
+                    state.reset();
+                }
+            }
+        };
+        ++readWait_->waiterCount;
+        const WaiterGuard onExit{readWait_};
+        return readWait_->cv.wait_for(guard, timeout, pred);
     }
 
-    // P7: 通知本 key 的等待者（回温完成、状态 READABLE 等）
+    // 调用方持有 Mutex()，并已更新 blob 状态。
     void NotifyReadable()
     {
-        cv_.notify_all();
+        if (readWait_) {
+            readWait_->cv.notify_all();
+        }
     }
 
     friend std::ostream &operator<<(std::ostream &os, const MmcMemObjMeta &obj)
     {
         os << "MmcMemObjMeta{numBlobs=" << static_cast<int>(obj.numBlobs_) << ",size=" << obj.size_
-           << ",priority=" << static_cast<int>(obj.priority_) << ",prot=" << obj.prot_ << "}";
+           << ",priority=" << static_cast<int>(obj.priority_) << "}";
 
         for (const auto &blob : obj.blobs_) {
             os << blob;
@@ -218,16 +236,19 @@ private:
     Result RemoveBlobs(const MmcBlobFilterPtr &filter = nullptr, bool revert = false);
 
 private:
-    /* make sure the size of this class is 64 bytes */
+    struct ReadWaitState {
+        std::condition_variable cv;
+        std::size_t waiterCount{0};
+    };
+
     std::string sessionId_;
-    uint16_t prot_{0};                        /* prot of the mem object, i.e. accessibility */
     uint8_t priority_{0};                     /* priority of the memory object, used for eviction */
     uint8_t numBlobs_{0};                     /* number of blob that the memory object, i.e. replica count */
     std::atomic<bool> keepSsdOnEvict_{false}; /* 淘汰时仅释放内存层，保留 SSD 副本（LAZY|KEEP_SSD） */
     std::list<MmcMemBlobPtr> blobs_;          /* 24 bytes */
     uint64_t size_{0};                        /* byteSize of each blob */
     std::mutex mutex_;                        /* must lock before read/write this meta */
-    mutable std::condition_variable cv_;      /* key-level: 回温/状态变化时唤醒等待中的并发 Get() */
+    std::unique_ptr<ReadWaitState> readWait_; /* protected by mutex_ */
     /* rankBlobIndex_/key_ 为 (rank, media) 反向索引引入的附加字段：
      * key_ 为容器 key 的自有拷贝——断链 drain 清理在 blob 摘除后才收尾容器删除，
      * 且并发场景下不能依赖容器节点内 key 的生命周期 */
@@ -242,11 +263,6 @@ struct BackupReadLease {
     MmcMemObjMetaPtr object;
     uint32_t sequence{0};
 };
-
-inline uint16_t MmcMemObjMeta::Prot()
-{
-    return prot_;
-}
 
 inline uint8_t MmcMemObjMeta::Priority()
 {

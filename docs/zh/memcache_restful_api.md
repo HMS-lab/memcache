@@ -837,7 +837,7 @@ curl "http://127.0.0.1:8000/query_key?key=key_a"
 |---|---|---|
 | `key` | 当前查询的 key | HTTP 接口返回字段 |
 | `size` | 对象总大小 | `MemObjQueryInfo::size_` |
-| `prot` | 对象访问属性 | `MemObjQueryInfo::prot_` |
+| `prot` | 已废弃字段，恒为 0 | `MemObjQueryInfo::prot_` |
 | `numBlobs` | 当前对象对应的 blob 数量 | `MemObjQueryInfo::numBlobs_` |
 | `valid` | 当前 key 是否有效 | `MemObjQueryInfo::valid_` |
 | `blobs` | blob 描述信息列表 | `MemObjQueryInfo::blobs_` |
@@ -929,7 +929,7 @@ curl "http://127.0.0.1:8000/batch_query_keys?keys=key_a,key_b"
 | `data` | 按请求顺序返回的查询结果数组 | 成功体契约 |
 | `data[].key` | 当前结果对应的 key | 与 `/query_key` 保持一致 |
 | `data[].size` | 对象总大小 | 与 `/query_key` 保持一致 |
-| `data[].prot` | 对象访问属性 | 与 `/query_key` 保持一致 |
+| `data[].prot` | 已废弃字段，恒为 0 | 与 `/query_key` 保持一致 |
 | `data[].numBlobs` | 当前对象对应的 blob 数量 | 与 `/query_key` 保持一致 |
 | `data[].valid` | 当前 key 是否有效 | 与 `/query_key` 保持一致 |
 | `data[].blobs` | blob 描述信息列表 | 与 `/query_key` 保持一致 |

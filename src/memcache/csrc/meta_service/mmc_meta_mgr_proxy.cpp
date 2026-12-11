@@ -45,7 +45,6 @@ static void FillStorageQueryInfo(MemObjQueryInfo &queryInfo, uint32_t storageRan
     queryInfo.blobs_.emplace_back(storageRank, 0, storageSize, MEDIA_SSD, READABLE);
     queryInfo.numBlobs_ = static_cast<uint8_t>(queryInfo.blobs_.size());
     queryInfo.size_ = storageSize;
-    queryInfo.prot_ = 0;
     queryInfo.valid_ = true;
 }
 
@@ -87,7 +86,6 @@ Result MmcMetaMgrProxy::Alloc(const AllocRequest &req, AllocResponse &resp)
         }
     }
     resp.numBlobs_ = objMeta.numBlobs_;
-    resp.prot_ = objMeta.prot_;
     resp.priority_ = objMeta.priority_;
     resp.blobs_ = objMeta.blobs_;
     return MMC_OK;
@@ -150,7 +148,7 @@ Result MmcMetaMgrProxy::BatchAlloc(const BatchAllocRequest &req, BatchAllocRespo
             resp.blobs_[i] = {};
         } else {
             resp.numBlobs_.push_back(objMeta.numBlobs_);
-            resp.prots_.push_back(objMeta.prot_);
+            resp.prots_.push_back(0);
             resp.priorities_.push_back(objMeta.priority_);
             resp.leases_.push_back(objMeta.blobs_.empty() ? 0 : objMeta.blobs_[0].leaseTimeoutTtlMs_);
             resp.blobs_[i] = objMeta.blobs_;
@@ -322,7 +320,6 @@ Result MmcMetaMgrProxy::Get(const GetRequest &req, AllocResponse &resp)
     metricManager.IncrementSuccessCounter(RestMetricType::GET, rank);
     resp.blobs_ = objMeta.blobs_;
     resp.numBlobs_ = objMeta.blobs_.size();
-    resp.prot_ = objMeta.prot_;
     resp.priority_ = objMeta.priority_;
     return MMC_OK;
 }
@@ -388,7 +385,6 @@ void MmcMetaMgrProxy::FillBatchGetEntry(const BatchGetRequest &req, size_t i, Mm
                                       << ", blobs.size: " << objMeta.blobs_.size());
         resp.numBlobs_[i] = 0;
         resp.blobs_[i] = {};
-        resp.prots_[i] = 0;
         resp.priorities_[i] = 0;
         resp.results_[i] = objMeta.ssdRouteUnavailable || invalidSsdRoute ? MMC_SSD_NOT_AVAILABLE : MMC_UNMATCHED_KEY;
     } else {
@@ -400,7 +396,6 @@ void MmcMetaMgrProxy::FillBatchGetEntry(const BatchGetRequest &req, size_t i, Mm
             }
             resp.fileSlots_[i] = objMeta.fileSlot;
         }
-        resp.prots_[i] = objMeta.prot_;
         resp.priorities_[i] = objMeta.priority_;
         resp.results_[i] = MMC_OK;
     }
@@ -413,7 +408,7 @@ Result MmcMetaMgrProxy::BatchGet(const BatchGetRequest &req, BatchAllocResponse 
     metricManager.IncrementRequestCounter(RestMetricType::BATCH_GET, rank);
     const size_t keyCount = req.keys_.size();
     resp.numBlobs_.resize(keyCount, 0);
-    resp.prots_.resize(keyCount, 0);
+    resp.prots_.assign(keyCount, 0);
     resp.priorities_.resize(keyCount, 0);
     resp.leases_.resize(keyCount, 0);
     resp.blobs_.resize(keyCount);

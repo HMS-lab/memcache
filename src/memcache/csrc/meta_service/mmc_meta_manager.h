@@ -126,7 +126,6 @@ struct MmcRankInfo {
 };
 
 struct MmcMemMetaDesc {
-    uint16_t prot_{0};
     uint8_t priority_{0};
     uint8_t numBlobs_{0};
     uint8_t fileSlot{0};
@@ -135,13 +134,13 @@ struct MmcMemMetaDesc {
     std::vector<MmcMemBlobDesc> blobs_;
 
     MmcMemMetaDesc() = default;
-    MmcMemMetaDesc(const uint16_t &prot, const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size)
-        : prot_(prot), priority_(priority), numBlobs_(numBlobs), size_(size)
+    MmcMemMetaDesc(const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size)
+        : priority_(priority), numBlobs_(numBlobs), size_(size)
     {}
 
-    MmcMemMetaDesc(const uint16_t &prot, const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size,
+    MmcMemMetaDesc(const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size,
                    const std::vector<MmcMemBlobPtr> &blobs)
-        : prot_(prot), priority_(priority), numBlobs_(numBlobs), size_(size)
+        : priority_(priority), numBlobs_(numBlobs), size_(size)
     {
         for (const auto &blob : blobs) {
             AddBlob(blob);
@@ -162,18 +161,12 @@ struct MmcMemMetaDesc {
 
     void FillFrom(const MmcMemObjMetaPtr &memObj, const MmcMemBlobPtr &blob)
     {
-        prot_ = memObj->Prot();
         priority_ = memObj->Priority();
         size_ = memObj->Size();
         blobs_.clear();
         blobs_.push_back(blob->GetDesc());
         numBlobs_ = static_cast<uint8_t>(blobs_.size());
     }
-
-    uint16_t Prot()
-    {
-        return prot_;
-    };
 
     uint8_t Priority()
     {
@@ -192,7 +185,6 @@ struct MmcMemMetaDesc {
 
     void FillFromMeta(const MmcMemObjMetaPtr &memObj, std::vector<MmcMemBlobDesc> blobDescs)
     {
-        prot_ = memObj->Prot();
         priority_ = memObj->Priority();
         size_ = memObj->Size();
         numBlobs_ = static_cast<uint8_t>(blobDescs.size());

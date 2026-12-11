@@ -114,7 +114,6 @@ void FillSingleBlobQueryInfo(const MmcMemObjMetaPtr &objMeta, const MmcMemBlobPt
     queryInfo.blobs_.push_back(blob->GetDesc());
     queryInfo.numBlobs_ = static_cast<uint8_t>(queryInfo.blobs_.size());
     queryInfo.size_ = objMeta->Size();
-    queryInfo.prot_ = objMeta->Prot();
     queryInfo.valid_ = true;
 }
 
@@ -265,7 +264,6 @@ static bool ShouldWaitForRewarm(const BlobClassification &blobs, bool separated)
 
 static void FillObjectAttributes(const MmcMemObjMetaPtr &memObj, MmcMemMetaDesc &objMeta)
 {
-    objMeta.prot_ = memObj->Prot();
     objMeta.priority_ = memObj->Priority();
     objMeta.size_ = memObj->Size();
 }
@@ -3039,7 +3037,6 @@ Result MmcMetaManager::Query(const std::string &key, uint64_t operateId, uint32_
     }
     queryInfo.numBlobs_ = static_cast<uint8_t>(queryInfo.blobs_.size());
     queryInfo.size_ = queryInfo.blobs_.size() == 0 ? 0 : objMeta->Size();
-    queryInfo.prot_ = objMeta->Prot();
     queryInfo.valid_ = !queryInfo.blobs_.empty();
     return MMC_OK;
 }

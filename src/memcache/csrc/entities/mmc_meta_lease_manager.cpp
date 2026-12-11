@@ -30,16 +30,19 @@ Result MmcMetaLeaseManager::Add(uint32_t id, uint32_t requestId, uint64_t ttl)
     if (ttl > std::numeric_limits<uint64_t>::max() - nowMs) {
         return MMC_INVALID_PARAM;
     }
+    const Result ret = useClient.Insert(GenerateClientId(id, requestId));
+    if (ret != MMC_OK) {
+        return ret;
+    }
     lease_ = std::max(lease_, nowMs + ttl);
-    useClient.insert(GenerateClientId(id, requestId));
     return MMC_OK;
 }
 
 Result MmcMetaLeaseManager::Remove(uint32_t id, uint32_t requestId)
 {
     MMC_LOG_DEBUG("MmcMetaLeaseManager Remove id " << id << " requestId " << requestId);
-    useClient.erase(GenerateClientId(id, requestId));
-    if (useClient.empty()) {
+    useClient.Erase(GenerateClientId(id, requestId));
+    if (useClient.Empty()) {
         lease_ = 0;
     }
     return MMC_OK;
@@ -60,7 +63,7 @@ Result MmcMetaLeaseManager::Wait()
 {
     const uint64_t waitIntervalMs =
         std::min<uint64_t>(std::max<uint64_t>(1, defaultTtlMs_ / 10ULL), MMC_DATA_TTL_MS / 10ULL);
-    while (!useClient.empty()) {
+    while (!useClient.Empty()) {
         if ((ock::dagger::Monotonic::TimeUs() / 1000ULL) >= lease_) {
             TP_TRACE_RECORD(TP_MMC_META_LEASE_TIMEOUT_COUNT, defaultTtlMs_ * 1000ULL, 0);
             return MMC_TIMEOUT;

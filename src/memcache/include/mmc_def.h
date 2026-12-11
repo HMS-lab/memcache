@@ -211,6 +211,7 @@ typedef struct {
 
 typedef struct {
     uint64_t size;
+    /* 已废弃：恒为 0，仅为保持结构体布局与旧版本应用二进制兼容，下个大版本删除 */
     uint16_t prot;
     uint8_t numBlobs;
     bool valid;

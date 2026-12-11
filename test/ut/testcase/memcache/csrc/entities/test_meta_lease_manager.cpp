@@ -61,5 +61,38 @@ TEST(TestMmcMetaLeaseManager, NextAddUsesFreshDeadline)
     EXPECT_GT(manager.RemainingLeaseTtlMs(), 0U);
     EXPECT_LE(manager.RemainingLeaseTtlMs(), 5000U);
 }
+
+// 堆模式下同一客户端重复获取只延长租期；降回两个持有者时其余租约有效，最后释放后期限归零。
+TEST(TestMmcMetaLeaseManager, DuplicateAcquireRenewsDeadlineWithoutAddingHolder)
+{
+    constexpr uint32_t firstRank = 1;
+    constexpr uint32_t secondRank = 2;
+    constexpr uint32_t firstRequest = 10;
+    constexpr uint32_t secondRequest = 11;
+    constexpr uint64_t initialTtlMs = 300000;
+    constexpr uint64_t renewedTtlMs = 900000;
+    constexpr uint32_t initialHolderCount = 3;
+    MmcMetaLeaseManager manager;
+    ASSERT_EQ(manager.Add(firstRank, firstRequest, initialTtlMs), MMC_OK);
+    ASSERT_EQ(manager.Add(firstRank, secondRequest, initialTtlMs), MMC_OK);
+    ASSERT_EQ(manager.Add(secondRank, firstRequest, initialTtlMs), MMC_OK);
+    ASSERT_EQ(manager.UseCount(), initialHolderCount);
+    ASSERT_LE(manager.RemainingLeaseTtlMs(), initialTtlMs);
+
+    ASSERT_EQ(manager.Add(firstRank, secondRequest, renewedTtlMs), MMC_OK);
+    EXPECT_EQ(manager.UseCount(), initialHolderCount);
+    EXPECT_GT(manager.RemainingLeaseTtlMs(), initialTtlMs);
+
+    ASSERT_EQ(manager.Remove(firstRank, firstRequest), MMC_OK);
+    EXPECT_EQ(manager.UseCount(), initialHolderCount - 1);
+    EXPECT_FALSE(manager.HasLease(firstRank, firstRequest));
+    EXPECT_TRUE(manager.HasLease(firstRank, secondRequest));
+    EXPECT_TRUE(manager.HasLease(secondRank, firstRequest));
+    ASSERT_EQ(manager.Remove(secondRank, firstRequest), MMC_OK);
+    EXPECT_GT(manager.RemainingLeaseTtlMs(), initialTtlMs);
+    ASSERT_EQ(manager.Remove(firstRank, secondRequest), MMC_OK);
+    EXPECT_EQ(manager.UseCount(), 0U);
+    EXPECT_EQ(manager.RemainingLeaseTtlMs(), 0U);
+}
 } // namespace mmc
 } // namespace ock

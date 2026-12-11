@@ -164,6 +164,46 @@ TEST_F(TestMmcMetaManager, Init)
     metaMng->Stop();
 }
 
+// A single Get on a pending DRAM rewarm must return MMC_TIMEOUT without publishing a descriptor or taking a read lease.
+TEST_F(TestMmcMetaManager, SingleGetPendingRewarmTimeoutPreservesLeases)
+{
+    constexpr uint32_t blobRank = 0;
+    constexpr uint32_t readerRank = 1;
+    constexpr uint32_t writerRequest = 0;
+    constexpr uint16_t highWatermark = 70;
+    constexpr uint16_t lowWatermark = 60;
+    constexpr uint64_t ssdGva = SIZE_32K;
+    constexpr uint64_t dramGva = 2 * SIZE_32K;
+    MmcMetaExtConfig config;
+    config.pendingWaitTimeoutMs = 0;
+    auto manager = MmcMakeRef<MmcMetaManager>(MMC_DATA_TTL_MS, highWatermark, lowWatermark, config);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+
+    const std::string key = "single_get_pending_rewarm_timeout";
+    auto object = MmcMakeRef<MmcMemObjMeta>();
+    object->SetKey(key);
+    auto ssd = MmcMakeRef<MmcMemBlob>(blobRank, ssdGva, SIZE_32K, MEDIA_SSD, READABLE, SIZE_32K);
+    auto dram = MmcMakeRef<MmcMemBlob>(blobRank, dramGva, SIZE_32K, MEDIA_DRAM, ALLOCATED, SIZE_32K);
+    ASSERT_EQ(dram->UpdateState(key, blobRank, writerRequest, MMC_ALLOCATED_OK), MMC_OK);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+    ASSERT_EQ(object->AddBlob(dram), MMC_OK);
+    ASSERT_EQ(MetaContainer(manager)->Insert(object->Key(), object), MMC_OK);
+
+    const uint64_t operateId = GenerateOperateId(readerRank);
+    const uint32_t readerRequest = GetSequenceByOperateId(operateId);
+    const auto ssdUseCount = ssd->UseCount();
+    const auto dramUseCount = dram->UseCount();
+    MmcMemMetaDesc result;
+    EXPECT_EQ(manager->Get(key, operateId, nullptr, result), MMC_TIMEOUT);
+    EXPECT_EQ(result.numBlobs_, 0U);
+    EXPECT_TRUE(result.blobs_.empty());
+    EXPECT_EQ(ssd->UseCount(), ssdUseCount);
+    EXPECT_EQ(dram->UseCount(), dramUseCount);
+    EXPECT_FALSE(ssd->HasLease(readerRank, readerRequest));
+    EXPECT_FALSE(dram->HasLease(readerRank, readerRequest));
+    EXPECT_TRUE(dram->HasLease(blobRank, writerRequest));
+}
+
 TEST_F(TestMmcMetaManager, PendingGetDoesNotDependOnRewarmWorkerAvailability)
 {
     MmcMetaExtConfig extConfig;
