@@ -1,0 +1,56 @@
+# Set both cwd and binary paths on the testing host. Use equivalent RELEASE builds.
+# Baseline source 7cde46a98be4f76efd61893d22c89e8c09e48ca8.
+# Candidate source 471a6d8114081a98e8f17e042ed439a9230aaec4. The config commit has the same source code.
+# Fixed batches of 32 enter GetByRank via BatchGet. Single GET is the control.
+# Compare the get row and verify batch_get is nonzero for the rank-aware iteration.
+tag: pr12-change-4-rank-read-1b8af907
+stdout_file: pr12-change-4-rank-read-1b8af907.log
+bench:
+  baseline:
+    cwd: /path/to/baseline-checkout
+    binary: /path/to/baseline/bench_meta_service
+  candidate:
+    cwd: /path/to/candidate-checkout
+    binary: /path/to/candidate/bench_meta_service
+  rerun: 3
+iterations:
+  single-get-control:
+    processes: 4
+    threads: 2
+    ops: 40000
+    blobsize: 32768
+    batch: 1,1
+    capacity_mb: 2048
+    log_file: pr12-rank-read-control.log
+    metrics_interval_ms: 1000
+    queue_depth: 1
+    completion_mode: wait
+    meta_numa: null
+    worker_numa: null
+    numa_mem: none
+    workload:
+      mode: randread
+      keyspace: 16384
+      warmup: 16384
+      distribution:
+        type: uniform
+  rank-aware-batch-get:
+    processes: 4
+    threads: 2
+    ops: 8000
+    blobsize: 32768
+    batch: 32,32
+    capacity_mb: 2048
+    log_file: pr12-rank-read-batch.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: wait
+    meta_numa: null
+    worker_numa: null
+    numa_mem: none
+    workload:
+      mode: randread
+      keyspace: 16384
+      warmup: 16384
+      distribution:
+        type: uniform
