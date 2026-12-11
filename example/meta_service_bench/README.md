@@ -1,8 +1,27 @@
 # MetaService metadata benchmark
 
-This tool runs MetaService and simulated local-service clients in separate child processes. It measures metadata RPC performance without device memory transfers or NPU hardware. Mock BM registration supplies fake HBM capacity; backup requests are acknowledged without copying cached data.
+This tool runs MetaService and simulated local-service clients in separate child processes. It measures metadata RPC performance without device memory transfers or NPU hardware. Mock BM registration supplies HBM capacity for synthetic workloads and L3 DRAM capacity for trace replay. Backup requests are acknowledged without copying cached data.
+
+Processes appear as `bench_coord` (coordinator), `meta_service` (server), and `bench_client_0`,
+`bench_client_1`, etc. (clients, numbered from zero) in `top` and `ps`, including command-line display
+(`top -c`). Linux short process names are limited to 15 visible characters; the command-line title
+retains the full name when the original argument storage has enough space.
 
 Each client process retains its `MetaNetClient` connection for registration, warmup, and server callbacks. A separate MemFabric connection submits measured requests asynchronously. Its handshake uses an invalid rank so it does not replace the registered connection. Request messages carry the registered rank where required.
+
+All processes finish registration, validated warmup, and async connection setup before the coordinator releases the startup barrier. Once a process drains its workload, it stops its timer and waits at the teardown barrier with its clients connected. Clients disconnect only after every process has drained its requests, including dependent Updates. Both barriers are outside workload measurement. Setup errors, failed warmup, or a client exiting before a barrier completes abort the run and release waiting peers.
+
+Ctrl+C and SIGTERM request cleanup of clients, MetaService, and perf. The coordinator waits for its
+children, retries interrupted waits, and kills and reaps children that exceed the shutdown timeout.
+Native children also receive a parent-death signal if the coordinator exits unexpectedly. MetaService
+blocks shutdown signals before creating service threads so its main thread can perform graceful shutdown.
+
+The Python runner uses private process groups for the benchmark and off-CPU collector. It acts as a
+Linux child subreaper, adopts orphaned descendants, and stops and reaps those groups on completion,
+errors, Ctrl+C, and SIGTERM. This prevents exited descendants from remaining as `<defunct>` processes
+when a coordinator or collector wrapper exits early. Killing the runner itself with SIGKILL bypasses
+cleanup; its remaining children must then be reaped by the system's parent process. Existing zombies
+from older runs can only be reaped by their current parent; rerunning the updated benchmark cannot remove them.
 
 ## Build and verify
 
@@ -11,9 +30,157 @@ From the repository root, use the supported build entrypoint:
 ```bash
 bash script/build_and_pack_run.sh --build_mode DEBUG --incremental --build_cpp_example ON
 ./build/example/meta_service_bench/bench_meta_service_async_test
+./build/example/meta_service_bench/bench_meta_service_barrier_test
+./build/example/meta_service_bench/bench_meta_service_latency_test
 ```
 
+An activated Python 3.11 virtual environment is selected automatically:
+
+```bash
+python3.11 -m venv .venv311
+source .venv311/bin/activate
+python -m pip install pybind11
+bash script/build_and_pack_run.sh --build_mode DEBUG --incremental --build_cpp_example ON
+```
+
+Alternatively, pass `--python /absolute/path/to/python3.11`. The selected interpreter supplies its own headers and shared-library paths, including base-installation paths for a venv. Matching Python development files are required. Incremental builds refresh the Python selection; manual CMake cache edits are unnecessary.
+
 The local test executable is built with the example and is not installed in the runtime package. Building requires the repository dependencies, including pybind11, spdlog, and MemFabric. Standalone CMake integration is retained for existing users with installed libraries exporting internal symbols; the in-tree static-library build is recommended.
+
+Runner tests use PyYAML to validate workload examples and fake processes to check profiling handshakes:
+
+```bash
+python3 -B example/meta_service_bench/runner_test.py
+```
+
+## Replay SemiAnalysis JSONL traces
+
+From the benchmark directory, set the binary and trace paths in [config.trace.example.yml](config.trace.example.yml)
+and run `python3 runner.py --config config.trace.example.yml`. Relative `traces_file` paths resolve from the
+runner's working directory. Each JSONL record is a session. Every client process visits the full
+file once, admitting sessions in a shuffled order derived from `shuffle_seed` and the client rank.
+One workload thread advances multiple active sessions while others wait for transfer, prefill,
+decode, or an idle gap. Within each session, it flattens subagent groups and serves requests in
+timestamp order, with one request in progress per session. The coordinator indexes file offsets
+before launch. Each client seeks to a record and parses it when admitting that session.
+
+- Set `workload.mode: reply-traces` and provide `workload.traces_file`. The loader accepts records with
+  `block_size: 64` and `hash_id_scope: local`. A full page corresponds to 64 input tokens. Some records
+  also include an ID for their final partial page. Replay looks up and stores full prompt pages.
+  Keys encode the complete prefix within a trace and model, and are shared across replay processes.
+  [SemiAnalysis dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-with-subagents-052726-256k)
+- Under `workload.models`, specify `model_type: GQA` and `kv_bytes_per_token` for every model name in
+  the file. The allocation size is 64 times the configured token size. The example uses Qwen3-32B's
+  whole-model BF16 size as a proxy for the four Claude labels: K and V × 64 layers × 8 KV heads ×
+  128 elements per head × 2 bytes = 262,144 bytes per token, or 16 MiB per page. For a sharded
+  footprint, configure the number of bytes each replay object should represent.
+  [Qwen3-32B model configuration](https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json)
+- `workload.batch_size` defaults to MMC's maximum of 16,384 keys per call. Reads and writes use the
+  batch RPCs for chunks up to this limit, including a final chunk containing one key.
+  `workload.read_delay_ms` and `workload.write_delay_ms` each default to 500 ms per nonempty
+  simulated transfer batch. Set either to zero for a run without that transfer delay.
+- `workload.max_active_traces` defaults to 8 per client and accepts 1 through 64.
+  `workload.max_idle_gap_ms` caps the recorded idle time before each subsequent request. It defaults
+  to 5000. Use zero to remove idle gaps or `null` to preserve them. The gap starts after the previous
+  request finishes its simulated work. `workload.shuffle_seed` defaults to zero. A fixed seed and
+  client rank reproduce the session admission order for the same file and shuffle implementation.
+  RPC arrival order at MetaService depends on runtime scheduling.
+- Replay forbids `threads`, `ops`, `blobsize`, `batch`, `queue_depth`, `keyspace`, `warmup`,
+  `put_percent`, and `distribution`. Set `capacity_mb` to the mock L3 capacity **per rank**.
+
+Each request checks for the longest contiguous prefix in L3 using batched EXISTS, then acquires read
+leases with GET. After each simulated load it releases the leases with `MMC_READ_FINISH`. A miss ends
+prefix reuse. When eviction races with GET, replay also releases any leases returned beyond the first
+gap. Prefill takes the recorded `ttft` seconds when present. For non-streaming requests without
+TTFT, replay divides `api_time` between prefill and decode in proportion to input and output token
+counts. If both counts are zero, replay assigns the full duration to prefill. Replay allocates the
+remaining full prompt pages, waits for the simulated write, and commits
+them with `MMC_WRITE_OK`, which also releases the write lease.
+
+Decode uses the remainder of `api_time` after prefill and can overlap the simulated prompt write.
+The trace gives output lengths for timing. Decoding contributes to request pacing, and only full prompt
+pages have identities used for L3 writes.
+
+The full corpus contains 77,858 model requests in 470 sessions. Its recorded request durations
+sum to about 5.6 days and its recorded idle gaps sum to about 99.1 days. With one active session
+and the 5-second cap, the baseline is about 7 days per process before transfer and RPC overhead.
+Concurrent sessions overlap this work. Additional client processes increase offered load while
+each replays the whole file. For a short run, use a JSONL subset with complete session records.
+The existing RPC histograms measure submission and
+round-trip time for EXISTS, GET, read-finish, ALLOC, and write-completion. Transfer and compute
+delays contribute to elapsed workload time. `Get keys` counts usable contiguous prompt pages as
+hits and model requests are counted separately from logical cache operations.
+
+Production HiCache uses local prefix matching, an asynchronous backup worker, prefetch policies,
+and per-rank cache layout. This replay exercises the L3 metadata path with mock storage ranks,
+no KV payloads, and prefix reads starting at the first page. It considers short prefixes as well as
+long prefixes, while HiCache can apply a minimum prefix length. Recorded TTFT also includes the
+original deployment's effects, such as queueing, network time, and cache hits.
+[SGLang Ascend MemCache integration design](https://github.com/sgl-project/sglang/issues/35620)
+[HiCache prefetch threshold](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/sg-lang/hi-cache)
+
+## Native profiling symbols (Alloy/Pyroscope)
+
+Built-in `--perf` recording starts after every client completes registration, warmup, and async transport
+setup, before the startup barrier releases the workload. This applies to all `--perf-target` selections
+(`meta`, `clients`, and `client0`). Recording stops after every client drains its workload, before the
+teardown barrier releases clients to disconnect. Warmup and client teardown are excluded from `perf.data`
+and the flamegraph uploaded from it by `runner.py`. A small amount of barrier and profiler startup overhead
+can still be sampled. External Alloy collection keeps its own collection window.
+
+When `offcpu.enabled` is true, `runner.py` starts its collector only after all clients finish warmup.
+A private control socket holds the clients at the startup barrier until the runner acknowledges startup.
+The runner stops and reaps the collector at the drained barrier before acknowledging client teardown.
+The runner and benchmark executable must both include this control protocol. Collector startup or runtime
+failure aborts the run rather than silently releasing an unprofiled workload.
+
+Folded-output BCC tools do not expose a readiness signal. `offcpu.startup_wait_seconds` (default: 2)
+provides a startup grace period while clients remain paused; increase it if BPF compilation and probe
+attachment take longer on your host. A live collector after this delay does not prove attachment completed.
+Collector initialization and small amounts of barrier overhead can be sampled, but warmup is excluded.
+Pyroscope uploads use the workload window; MongoDB also stores `workload_started_at` and `workload_duration_s`
+separately from the full run's existing timestamps. The off-CPU duration limit (`max_seconds`) includes collector
+startup; set it longer than the expected workload plus startup time.
+The collector uses `-p` to select the same process IDs as `perf.target`, including all their named worker
+threads. `offcpu.comm_filter`, if set, further filters the folded output by thread name.
+
+For GCC/Clang builds, the benchmark and its in-tree MemCache objects explicitly use `-g3`,
+`-fno-omit-frame-pointer`, `-fno-optimize-sibling-calls`, and `-fasynchronous-unwind-tables`.
+The executable retains its symbols even in a RELEASE build, exports dynamic symbols, and has a GNU build ID.
+Standalone builds default to DEBUG. The DEBUG command above also disables optimization in in-tree MemCache code;
+optimization can inline functions even when full debug info is present. Compare measurements using the same build flags.
+
+These settings do not rebuild externally loaded libraries. In standalone mode this includes MemCache itself;
+in both modes it includes MemFabric, libc, libstdc++, and libpython. Each needs its own symbols for complete stacks.
+If using the matching MemFabric source checkout, build its DEBUG package, install it, and source that installation's
+environment before launching the benchmark. For this metadata-only benchmark a CPU build is sufficient:
+
+```bash
+# Run from the matching MemFabric source root, after fetching its build dependencies.
+bash script/build_and_pack_run.sh --build_mode DEBUG --xpu_type NONE --build_python OFF
+```
+
+To inspect the exact benchmark executable being used (from the MemCache repository root):
+
+```bash
+readelf -W -S build/example/meta_service_bench/bench_meta_service \
+  | rg '\.(debug_info|debug_line|symtab|dynsym|eh_frame|note.gnu.build-id)\s'
+nm -C build/example/meta_service_bench/bench_meta_service | rg 'Worker\(|RunClient\('
+```
+
+`AccWrk` and client names in a thread-grouped profile are labels, not function names. If deep stacks resolve but
+their common outermost frames are unknown, missing libc/libstdc++ thread-start symbols are one possibility.
+Use an unknown frame's address and mapped module to identify the owner; the flame graph alone cannot establish
+whether it belongs to the benchmark, MemFabric, a system library, or the kernel.
+
+Alloy must be able to read the running client's executable and mapped libraries in its mount/PID namespace,
+as well as matching system-library debug files (for example, Ubuntu's `libc6-dbg` and matching libstdc++ debug symbols).
+Keep the profiled binaries available and do not replace them during collection. For short runs, ensure Alloy has
+time to discover the client processes and read their symbols before they exit. An executable with symbols does not
+repair collector access problems or missing symbols in another library. Frame pointers help older collectors;
+newer implementations may unwind using `.eh_frame` instead. See the documentation matching your Alloy version:
+[unknown-symbol troubleshooting](https://grafana.com/docs/pyroscope/latest/configure-client/grafana-alloy/ebpf/troubleshooting/)
+and [pyroscope.ebpf configuration](https://grafana.com/docs/alloy/latest/reference/components/pyroscope/pyroscope.ebpf/).
 
 ## Run
 
@@ -26,12 +193,17 @@ The local test executable is built with the example and is not installed in the 
 | `-p` | Client process count | 4 |
 | `-t` | Generator threads per process | 4 |
 | `-q`, `--queue-depth` | Outstanding logical operations per generator | 1 |
+| `--workload-generator` | `legacy`, `randread`, `randwrite`, or `randrw` | legacy |
+| `--distribution` | `uniform` or `zipf` for random modes | uniform |
+| `--zipf-theta` | Finite positive Zipf exponent | required for Zipf |
+| `--hot-shift-ms` | Positive interval between Zipf rotations | required for Zipf |
+| `--hot-shift-keys` | Zipf rotation step, from 1 to keyspace minus 1 | 10% of keyspace rounded down, minimum 1 |
 | `--completion-mode` | `poll` or `wait` when no completion is available | poll |
 | `-n` | Logical operations issued per thread | 5000 |
-| `-r` | Put percentage, restricted to 1–99 | 50 |
+| `-r` | Put percentage for `legacy` and `randrw`, restricted to 1–99 | 50 for legacy, required for randrw |
 | `-b` | Batch range `min,max`; a single number means `1,max` | 1,32 |
 | `-w` | Warmup key count | 5000 |
-| `-k` | Legacy key-space setting; reads select warmup keys | 20000 |
+| `-k` | Shared key count for random modes | 20000 |
 | `-s` | Blob size in bytes | 32768 |
 | `-c` | Mock HBM capacity per process in MB | 16384 |
 | `-l` | Library log file | bench_meta_service.log |
@@ -41,7 +213,41 @@ The local test executable is built with the example and is not installed in the 
 
 Maximum logical concurrency is `processes × threads × queue depth`. Within a process, `threads × queue depth` must fit the transport's 16-bit send-queue capacity. Near the end of a run the window drains naturally. Poll mode consumes CPU continuously; wait mode sleeps only when its completion queue is empty.
 
-A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail. Get performs a metadata RPC only. No data copy is timed or performed.
+The `legacy` generator pre-fills the warmup keys and samples Gets from that fixed pool. Each measured Put
+creates fresh keys. Warmup and Get keys use `bench_key_<64 lowercase hex characters>_<index>`. Measured Put keys use
+`bench_<64 lowercase hex characters>_p<rank>_t<thread>_<counter>`. All keys share the fixed hex segment
+`2e3f71ee82c2e0f4c0e5dbe107b92d368cc34dc724c15dee5862abec4d25f437`, which resembles SHA-256 text.
+Before warmup and the profiling/start barrier, each client precomputes all read keys and one complete
+Put prefix per worker. During the measured workload, Gets copy cached warmup keys and Puts append only
+the decimal counter to their cached worker prefix. The rank/thread/counter suffix keeps each Put key unique.
+No hashing or hex generation is performed.
+
+In `randread`, `randwrite`, and `randrw` the clients warm up the first `-w` keys, then sample from
+the entire `-k` keyspace. A batch contains distinct keys, even under strong Zipf skew. Require
+warmup and the maximum batch size to fit the keyspace. In `randrw`, `-r` sets the chance of a Put
+batch. `randread` and `randwrite` issue only their respective operation and omit `-r`.
+A Put to an absent key inserts it. A Put to a present key uses MetaService's repeat-allocation path
+and still sends Alloc and Update. MetaService can perform temporary allocator work before finding
+the existing blob. Leave mock capacity above the expected resident set if you want to avoid eviction.
+
+Zipf draws ranks with weights proportional to `rank^-theta` and rotates the entire ranking by the
+configured step at each interval. For example, rotating 20,000 keys by 2,000 moves the hottest key
+from 0 to 2,000 to 4,000. Use at least two keys. Each client starts its timer when it clears the
+warmup barrier and selects one rotation per new batch. Clients can cross the boundary at slightly
+different times. Full warmup gives a hit-heavy read run. Partial warmup can produce misses and lets
+timed writes fill keys that future Gets can read. The random-mode report counts hits and misses per key
+from server responses, with a separate error count for all other attempted read keys, including failed RPCs.
+
+A logical Put is Alloc followed by Update, or BatchAlloc followed by BatchUpdate. Its slot remains occupied across both stages. Successful entries from partial batch allocation are updated, but any failed allocation or update makes the logical Put fail.
+
+After Get or BatchGet, the client sends a BatchUpdate with `MMC_READ_FINISH` for every blob returned by a successful lookup, including hits in a partial batch. The update uses the original operation ID and the returned blob's rank and media type. The Get holds its logical slot until the update completes or fails. A reply with no hits needs no update. The benchmark performs no data copy.
+
+During the workload, a queue-depth table refreshes in place every second using ANSI cursor controls,
+with one fixed row per client process and one
+column per generator worker. Values are instantaneous pending RPC counts (up to `--queue-depth`),
+not averages or transport send-queue occupancy. A Put or a Get hit retains its logical slot across both RPCs;
+the transition may briefly sample as one fewer pending RPC. The table also prints at workload start and end.
+Publishing counters and printing snapshots add a small amount of monitoring overhead.
 
 ## Timing and results
 
@@ -53,10 +259,87 @@ Each RPC captures steady-clock timestamps:
 
 **Submission duration** is T1−T0. **Client-observed RPC round-trip latency** is T2−T0. These overlap: do not add them, or subtract submission duration to claim server-only timing. A response may arrive before submission returns.
 
-RPC timing includes submission internals, transport queues and scheduling, network time, and server queues and processing. It excludes benchmark request construction, response copying/deserialization, completion-queue handling, and work between Alloc and Update. Client overhead still affects achieved throughput.
+RPC timing includes submission internals, transport queues and scheduling, network time, and server queues and processing. It excludes benchmark request construction, response copying/deserialization, completion-queue handling, and work between dependent RPCs. Client overhead still affects achieved throughput.
 
-The main report prints Put counts, then Alloc and Update detail rows, followed by Get. Put has no latency statistic. Detail rows combine single and batch RPCs. A second table reports submission duration for Alloc, Update, and Get. Each timing distribution includes its sample count, average, P50/P95/P99/P999, minimum, and maximum in microseconds. Percentiles use merged power-of-two histogram buckets and are approximate upper bounds.
+The report prints one RPC round-trip latency table and one submission duration table for all client processes.
+Each table has rows for `put-alloc`, `put-update`, `get`, and `get-finish`, with columns for Samples, Avg (us), P50 (us),
+P95 (us), P99 (us), P999 (us), Min (us), and Max (us). Latencies use microseconds and display two decimal places.
+Each row pools observations from single and batch RPCs across all client threads and processes. Logical Put counts
+and per-RPC outcomes appear below the tables. Each percentile is the exact observation at the one-based rank
+`ceil(p × Samples)` in the pooled distribution. Samples counts RPC timing observations.
+
+The startup configuration section shows the executable's build mode and the effective MetaService LRU type,
+LRU shard count, async request workers, and TCP transport workers on separate lines. The runner stores them in
+MongoDB as `build_mode`, `meta_lru_type`, `meta_lru_shard_count`, `meta_net_async_workers`, and
+`meta_net_tcp_workers`. Plain LRU shows `N/A` for shards and stores that field as `null`.
+
+For each run, the startup configuration section shows Bench name from `bench`, Iteration name from
+`iterations`, and the Git commit hash and title from HEAD in the selected benchmark's `cwd`. MongoDB
+stores them as `bench_name`, `iteration_name`, `git_commit`, and `git_commit_title`. Unavailable Git
+fields display as `N/A` and are stored as `null`.
+
+The runner executes `bench.rerun` rounds. Each round visits the workloads in `iterations` order and runs
+each workload against all builds in `bench` order before moving to the next workload. Stdout marks each
+round's beginning and end and shows the build, workload, and round number before each benchmark.
+
+Set an optional top-level `tag`, for example `tag: "metadata-baseline"`, to label every MongoDB
+result from the config with the same nonempty string across all builds, workloads, and reruns.
+The runner writes `tag` as the first application field in each tagged document. Omit the setting
+to save results without a tag.
+
+In Metabase, filter by `tag`. If the field is missing after a tagged run, sync the collection schema.
+To show `tag` first, drag it to the top of the visualization's Columns list and save the question.
+For a collection-wide default, set a custom column order in table metadata.
+[Table visualization settings](https://www.metabase.com/docs/latest/questions/visualizations/table)
+and [table metadata settings](https://www.metabase.com/docs/latest/data-modeling/metadata/metadata-editing).
+
+Set the optional top-level `stdout_file` to a path such as `bench-run.log` to save a live copy of the
+runner's stdout, including benchmark results, in one file for the entire invocation. Relative paths
+use the runner's working directory, and the parent directory must exist. The runner inserts its UTC
+start time before the extension, producing a name like `bench-run-2026-12-01_14-30-05.123456Z.log`.
+If the name already exists, the runner adds a numeric suffix. Omit `stdout_file` or set it to `null`
+for terminal output only.
+
+Set `iterations.<name>.workload` to a mapping with `mode`, `keyspace`, and `warmup`. Add
+`put_percent` for `legacy` and `randrw`. Random modes require a `distribution` mapping with
+`type: uniform` or `type: zipf`. Zipf also takes `theta`, `hot_shift_ms`, and optional
+`hot_shift_keys`. Keep `batch`, `ops`, and other existing settings at the iteration level.
+See [config.example.yml](config.example.yml) for a legacy baseline, fully warmed uniform reads,
+partially warmed mixed Zipf, and cold write-only Zipf. Flat legacy iterations remain accepted.
+Use the nested `legacy` iteration when comparing with binaries that predate the selector.
+
+When Grafana annotations are enabled, each run creates a multiline annotation with the build name, workload,
+run number, commit hash, commit title, and command. The command includes the executable's full path.
+
+The final report shows the mean and population standard deviation across MetaService workers in each pool
+(`net_pool<N>` for MemCache async requests and `AccWrk:<N>` for TCP transport). The coordinator takes
+per-thread Linux `/proc` snapshots after warmup, immediately before it releases the workload, and after all
+clients drain, before teardown. CPU, user-space CPU, kernel CPU, runnable wait, and estimated sleep are
+percentages of elapsed wall time per worker, with standard deviations in percentage points (pp). Voluntary and
+involuntary context switches are counts per worker over that interval. The table displays every average and
+standard deviation to two decimal places. The sleep estimate subtracts on-CPU runtime and run-queue wait from
+elapsed time, with a floor of zero. CPU tick
+granularity and scheduler counters that update at scheduling boundaries can affect short runs. The Worker count
+row counts threads observed at both snapshots, and `(n=...)` shows when a metric uses fewer threads. Counts use
+comma separators for thousands. Unavailable measurements, including wait and sleep on kernels without usable
+per-thread scheduler counters, show as `N/A`. With MongoDB enabled the runner stores these values under
+`meta_net_worker_stats`, keyed by pool and metric. Each metric contains numeric `workers`, `avg`, and `stddev`
+fields, with `null` for unavailable averages and standard deviations.
+
+The final report also shows the signed change in MetaService resident memory (RSS) between the start and end
+of the workload, excluding warmup and teardown. The report scales the unit to match the size of the change.
+If either snapshot is unavailable, the report shows `N/A`. With MongoDB enabled, `meta_rss_delta` stores the
+displayed numeric `value` and `unit`, or `null` when the change is unavailable.
+
+Recording stores original `double` microsecond measurements in 64 power-of-two buckets, with capacity for at least
+1,024 observations reserved per bucket before measurement (3 MiB of sample capacity per generator thread across
+three operations and two timing distributions). Buckets grow as needed. After every client drains and profiling stops,
+each client merges its thread samples and writes the buckets to an anonymous memory-backed file.
+The coordinator merges those buckets and sorts only the buckets containing requested percentile ranks.
+Transfer, merging, and sorting take place outside workload timing and the built-in profiling window. Memory grows
+with the number of recorded RPCs, and vector growth during recording can affect performance. P999 means P99.9.
+With fewer than 1,000 samples it is the maximum.
 
 Success requires valid response structure and successful application statuses, including all requested entries for batches. Send failures and 30-second RPC timeouts count as failures but contribute no round-trip samples. Submission calls that returned contribute submission samples. Late and duplicate completions are discarded. A broken workload connection aborts the run; requests are not automatically retried.
 
-Logical totals and achieved logical operations/sec count Put and Get only; Alloc and Update detail rows do not increase those totals. Failed logical operations are included in the achieved operation rate. Initialization and warmup are outside each process's measured interval. Throughput uses the longest client process duration, as in the original benchmark.
+Logical totals and achieved logical operations/sec count each Put and Get once. Failed operations are included in the achieved operation rate. The measured duration includes waiting for the read-finish updates, whose failures and timeouts appear in the `get-finish` RPC outcome row. Initialization and warmup are outside each process's measured interval. Throughput uses the longest client process duration, as in the original benchmark.

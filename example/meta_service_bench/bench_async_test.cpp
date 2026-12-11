@@ -14,6 +14,7 @@
 #define main BenchmarkMain
 #include "bench_meta_service.cpp"
 #undef main
+#include <memory>
 #include <stdexcept>
 
 namespace bench {
@@ -39,8 +40,371 @@ void Check(bool condition)
 {
     if (!condition) throw std::runtime_error("async benchmark assertion failed");
 }
+
+void RunChildReapingTest()
+{
+    pid_t child = fork();
+    Check(child >= 0);
+    if (child == 0) {
+        _exit(EXIT_SUCCESS);
+    }
+    Check(ReapChildren({child}));
+    Check(waitpid(child, nullptr, WNOHANG) == -1 && errno == ECHILD);
+
+    int channel[bench::kBarrierSocketCount];
+    Check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, channel) == 0);
+    child = fork();
+    Check(child >= 0);
+    if (child == 0) {
+        close(channel[bench::kBarrierParentEnd]);
+        signal(SIGTERM, SIG_IGN);
+        Check(bench::SendBarrierMessage(channel[bench::kBarrierClientEnd], bench::BarrierMessage::READY));
+        while (true) {
+            pause();
+        }
+    }
+    close(channel[bench::kBarrierClientEnd]);
+    Check(bench::ReceiveBarrierMessage(channel[bench::kBarrierParentEnd], bench::BarrierMessage::READY));
+    close(channel[bench::kBarrierParentEnd]);
+    constexpr int immediateTimeoutSec = 0;
+    Check(!ReapChildren({child}, SIGTERM, immediateTimeoutSec));
+    Check(waitpid(child, nullptr, WNOHANG) == -1 && errno == ECHILD);
+}
+
+// Sample every key exactly once in full batches and verify Zipf weights and rotation boundaries.
+void RunRandomKeySamplerTest()
+{
+    constexpr uint32_t keyCount = 128;
+    constexpr unsigned int seed = 1729;
+    constexpr int batchTrials = 4;
+    constexpr double testThetas[] = {0.0, 0.9, 1.0, 1.2, 1000.0};
+    std::mt19937 rng(seed);
+    for (double theta : testThetas) {
+        bench::RandomKeySampler sampler(keyCount, theta);
+        for (int trial = 0; trial < batchTrials; ++trial) {
+            const auto &keys = sampler.Sample(keyCount, rng);
+            Check(keys.size() == keyCount);
+            std::set<uint32_t> unique(keys.begin(), keys.end());
+            Check(unique.size() == keyCount && *unique.rbegin() < keyCount);
+        }
+    }
+    constexpr uint32_t smallKeyspace = 3;
+    constexpr uint32_t trials = 12000;
+    bench::RandomKeySampler sampler(smallKeyspace, 1.0);
+    uint32_t firstRank = 0;
+    for (uint32_t trial = 0; trial < trials; ++trial) {
+        firstRank += sampler.Sample(1, rng).front() == 0;
+    }
+    // The first rank has probability 1 / (1 + 1/2 + 1/3).
+    constexpr double expected = 6.0 / 11;
+    constexpr double tolerance = 0.02;
+    Check(std::abs(static_cast<double>(firstRank) / trials - expected) < tolerance);
+
+    constexpr uint32_t intervalMs = 2000;
+    constexpr uint32_t step = 32;
+    constexpr uint64_t skippedPhases = 5;
+    Check(bench::RotateKey(0, keyCount, intervalMs - 1, intervalMs, step) == 0);
+    Check(bench::RotateKey(0, keyCount, intervalMs, intervalMs, step) == step);
+    Check(bench::RotateKey(0, keyCount, intervalMs * skippedPhases, intervalMs, step) == step);
+}
+
+// Cold reads send no acknowledgements, and full or partial hits acknowledge exactly the returned leases.
+void RunRandomWorkloadTest()
+{
+    BenchConfig config;
+    constexpr int keyCount = 8;
+    config.keySpaceSize = keyCount;
+    config.minBatch = config.maxBatch = keyCount;
+    config.opsPerThread = 1;
+    config.warmupKeyCount = 0;
+    bench::AsyncTransport transport;
+    bool readable = false;
+    bool partialHit = false;
+    std::set<std::string> allocated;
+    std::vector<std::string> leasedKeys;
+    uint64_t readOperateId = 0;
+    constexpr uint32_t blobRank = 2;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t sequence, int16_t opcode, const std::string &bytes) {
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_ALLOC_REQ) {
+            BatchAllocRequest request;
+            Check(DecodeResponse(bytes, request));
+            Check(request.keys_.size() == keyCount && request.options_.size() == keyCount);
+            allocated.insert(request.keys_.begin(), request.keys_.end());
+            Check(allocated.size() == keyCount);
+            Check(std::all_of(request.options_.begin(), request.options_.end(),
+                [](const AllocOptions &option) { return option.flags_ == ALLOC_FLAGS_GVA_MALLOC_MASK; }));
+            BatchAllocResponse response;
+            response.results_.assign(keyCount, MMC_OK);
+            response.blobs_.assign(keyCount, std::vector<MmcMemBlobDesc>(1));
+            response.Serialize(reply);
+        } else if (opcode == ML_BATCH_UPDATE_REQ) {
+            BatchUpdateRequest request;
+            Check(DecodeResponse(bytes, request));
+            if (readable) {
+                Check(!leasedKeys.empty() && request.keys_ == leasedKeys);
+                Check(request.ranks_ == std::vector<uint32_t>(leasedKeys.size(), blobRank));
+                Check(request.mediaTypes_ == decltype(request.mediaTypes_)(leasedKeys.size(), MEDIA_HBM));
+                Check(request.operateIds_ == std::vector<uint64_t>(leasedKeys.size(), readOperateId));
+                Check(request.actionResults_ == std::vector<BlobActionResult>(leasedKeys.size(), MMC_READ_FINISH));
+                leasedKeys.clear();
+            } else {
+                const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
+                Check(request.keys_.size() == keyCount && keys == allocated);
+                Check(request.actionResults_ == std::vector<BlobActionResult>(keyCount, MMC_WRITE_OK));
+                readable = true;
+            }
+            BatchUpdateResponse response;
+            response.results_.assign(request.keys_.size(), MMC_OK);
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_GET_REQ);
+            BatchGetRequest request;
+            Check(DecodeResponse(bytes, request));
+            Check(request.keys_.size() == keyCount);
+            const std::set<std::string> keys(request.keys_.begin(), request.keys_.end());
+            Check(keys.size() == keyCount && (!readable || keys == allocated));
+            BatchAllocResponse response;
+            response.results_.assign(keyCount, MMC_UNMATCHED_KEY);
+            response.blobs_.resize(keyCount);
+            if (readable) {
+                readOperateId = request.operateId_;
+                const size_t hitCount = partialHit ? keyCount - 1 : keyCount;
+                for (size_t i = 0; i < hitCount; ++i) {
+                    response.results_[i] = MMC_OK;
+                    response.blobs_[i].emplace_back();
+                    response.blobs_[i].back().rank_ = blobRank;
+                    response.blobs_[i].back().mediaType_ = MEDIA_HBM;
+                    leasedKeys.push_back(request.keys_[i]);
+                }
+            }
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, sequence, reply.String());
+        return MMC_OK;
+    });
+    auto run = [&](const std::string &mode) {
+        config.workloadGenerator = mode;
+        auto stats = std::make_unique<ThreadStats>();
+        RandomWorkloadGenerator generator(config, 0);
+        RunWorkload(transport, config, generator, *stats, 0, 0, std::chrono::steady_clock::now());
+        return stats;
+    };
+    const auto cold = run(kRandomRead);
+    Check(cold->readKeys.requested == keyCount && cold->readKeys.misses == keyCount && cold->readKeys.hits == 0);
+    Check(cold->submission[kOpReadFinish].count == 0);
+    const auto written = run(kRandomWrite);
+    Check(written->successCount[kOpPut] == 1 && written->readKeys.requested == 0);
+    const auto warm = run(kRandomRead);
+    Check(warm->readKeys.hits == keyCount && warm->readKeys.misses == 0);
+    Check(warm->successCount[kOpReadFinish] == 1 && leasedKeys.empty());
+    partialHit = true;
+    const auto partial = run(kRandomRead);
+    Check(partial->readKeys.hits == keyCount - 1 && partial->readKeys.misses == 1);
+    Check(partial->failureCount[kOpGet] == 1 && partial->successCount[kOpReadFinish] == 1 && leasedKeys.empty());
+}
+
+// Flatten nested requests, split non-streaming time by token count, and distinguish divergent prompt histories.
+void RunTraceReaderTest()
+{
+    const int fd = memfd_create("trace-reader-test", MFD_CLOEXEC);
+    Check(fd >= 0);
+    const std::string json = R"({"id":"example","models":["test"],"block_size":64,"hash_id_scope":"local",
+        "requests":[{"t":7,"model":"test","in":128,"out":64,"hash_ids":[1,4],"api_time":9},
+                    {"t":0,"model":"test","in":129,"out":63,"hash_ids":[2,4,5],"api_time":5,"ttft":2},
+                    {"t":1,"requests":[{"t":1,"model":"test","in":128,"out":0,"hash_ids":[1,4],
+                                        "api_time":1}]}]})";
+    auto line = json;
+    line.erase(std::remove(line.begin(), line.end(), '\n'), line.end());
+    Check(write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size()));
+    bench::TraceReplayConfig cfg;
+    cfg.path = "/proc/self/fd/" + std::to_string(fd);
+    constexpr uint64_t pageBytes = 8192;
+    cfg.modelPageBytes.emplace("test", pageBytes);
+    bench::IndexTraces(cfg, pageBytes);
+    std::ifstream file(cfg.path, std::ios::binary);
+    const auto requests = bench::ReadTrace(file, cfg, 0);
+    close(fd);
+    constexpr size_t requestCount = 3;
+    constexpr size_t fullPages = 2;
+    constexpr double streamingPrefill = 2;
+    constexpr double streamingDecode = 3;
+    constexpr double estimatedPrefill = 6;
+    constexpr double estimatedDecode = 3;
+    constexpr double finalIdleGap = 2;
+    Check(requests.size() == requestCount && requests.front().promptPages.size() == fullPages);
+    Check(requests.front().promptPages.back() != requests.back().promptPages.back());
+    Check(requests[1].promptPages == requests.back().promptPages);
+    Check(requests.front().prefillSec == streamingPrefill && requests.front().decodeSec == streamingDecode);
+    Check(requests.back().prefillSec == estimatedPrefill && requests.back().decodeSec == estimatedDecode);
+    Check(requests.front().idleBeforeSec == 0 && requests[1].idleBeforeSec == 0);
+    Check(requests.back().idleBeforeSec == finalIdleGap);
+}
+
+// Keep the shuffled session order reproducible by seed and rank while visiting every trace exactly once.
+void RunTraceOrderTest()
+{
+    constexpr size_t traceCount = 32;
+    constexpr uint32_t seed = 42;
+    constexpr uint32_t rank = 3;
+    auto order = bench::TraceOrder(traceCount, seed, rank);
+    Check(order == bench::TraceOrder(traceCount, seed, rank));
+    std::sort(order.begin(), order.end());
+    for (size_t i = 0; i < order.size(); ++i) {
+        Check(order[i] == i);
+    }
+}
+
+// Eviction between EXISTS and GET shortens the usable prefix but every returned lease must be finished.
+void RunTracePrefixRaceTest()
+{
+    BenchConfig config;
+    config.trace.readDelayMs = 0;
+    config.trace.writeDelayMs = 0;
+    const std::vector<std::string> keys{"first", "gap", "suffix"};
+    config.trace.batchSize = keys.size();
+    constexpr uint32_t clientRank = 0;
+    constexpr uint32_t storageRank = 7;
+    constexpr uint64_t pageBytes = 8192;
+    const std::vector<std::string> finishedKeys{keys.front(), keys.back()};
+    const std::vector<std::string> writeKeys(keys.begin() + 1, keys.end());
+    bench::AsyncTransport transport;
+    auto stats = std::make_unique<ThreadStats>();
+    std::vector<int16_t> opcodes;
+    uint64_t readOperateId = 0;
+    uint64_t writeOperateId = 0;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        opcodes.push_back(opcode);
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_IS_EXIST_REQ) {
+            BatchIsExistRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_ == keys);
+            BatchIsExistResponse(std::vector<Result>(keys.size(), MMC_OK)).Serialize(reply);
+        } else if (opcode == ML_BATCH_GET_REQ || opcode == ML_BATCH_ALLOC_REQ) {
+            const bool read = opcode == ML_BATCH_GET_REQ;
+            const auto &batch = read ? keys : writeKeys;
+            if (read) {
+                BatchGetRequest request;
+                Check(DecodeResponse(bytes, request) && request.keys_ == batch);
+                readOperateId = request.operateId_;
+            } else {
+                BatchAllocRequest request;
+                Check(DecodeResponse(bytes, request) && request.keys_ == batch);
+                Check(std::all_of(request.options_.begin(), request.options_.end(),
+                                  [](const auto &option) { return option.blobSize_ == pageBytes; }));
+                writeOperateId = request.operateId_;
+            }
+            BatchAllocResponse response;
+            response.results_.resize(batch.size(), MMC_OK);
+            response.numBlobs_.resize(batch.size(), 1);
+            response.blobs_.resize(batch.size());
+            for (auto &blobs : response.blobs_) {
+                auto &blob = blobs.emplace_back();
+                blob.rank_ = storageRank;
+                blob.mediaType_ = MEDIA_DRAM;
+            }
+            if (read) {
+                constexpr size_t gap = 1;
+                response.results_[gap] = MMC_UNMATCHED_KEY;
+                response.numBlobs_[gap] = 0;
+                response.blobs_[gap].clear();
+            }
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_UPDATE_REQ);
+            BatchUpdateRequest request;
+            Check(DecodeResponse(bytes, request));
+            const bool read = request.actionResults_.front() == MMC_READ_FINISH;
+            Check(request.keys_ == (read ? finishedKeys : writeKeys));
+            Check(request.operateIds_ == std::vector<uint64_t>(request.keys_.size(), read ? readOperateId : writeOperateId));
+            Check(request.ranks_ == std::vector<uint32_t>(request.keys_.size(), storageRank));
+            BatchUpdateResponse response;
+            response.results_.assign(request.keys_.size(), MMC_OK);
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
+    const auto read = client.BeginRead(keys, 0);
+    Check(read.pages == 1 && read.stop && client.FinishRead(read));
+    auto write = client.BeginWrite(keys, read.pages, pageBytes);
+    client.FinishWrite(write, true);
+    const std::vector<int16_t> expected{
+        ML_BATCH_IS_EXIST_REQ, ML_BATCH_GET_REQ, ML_BATCH_UPDATE_REQ, ML_BATCH_ALLOC_REQ, ML_BATCH_UPDATE_REQ};
+    Check(opcodes == expected && stats->successCount[kOpPut] == 1);
+}
+
+// With two active sessions, start both in seeded order before advancing either through a cold write.
+void RunConcurrentTraceReplayTest()
+{
+    const int fd = memfd_create("trace-replay-test", MFD_CLOEXEC);
+    Check(fd >= 0);
+    const std::string row = R"({"models":["test"],"block_size":64,"hash_id_scope":"local",)"
+        R"("requests":[{"t":0,"model":"test","in":64,"out":0,"hash_ids":[1],"api_time":0}]})";
+    const auto jsonl = row + "\n" + row + "\n";
+    Check(write(fd, jsonl.data(), jsonl.size()) == static_cast<ssize_t>(jsonl.size()));
+
+    BenchConfig config;
+    constexpr size_t traceCount = 2;
+    constexpr uint32_t clientRank = 0;
+    constexpr uint64_t pageBytes = 8192;
+    config.trace.path = "/proc/self/fd/" + std::to_string(fd);
+    config.trace.batchSize = 1;
+    config.trace.maxActiveTraces = traceCount;
+    config.trace.writeDelayMs = 0;
+    config.trace.modelPageBytes.emplace("test", pageBytes);
+    bench::IndexTraces(config.trace, pageBytes);
+
+    std::vector<std::string> started;
+    bench::AsyncTransport transport;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_IS_EXIST_REQ) {
+            BatchIsExistRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_.size() == 1);
+            started.push_back(request.keys_.front());
+            BatchIsExistResponse({MMC_UNMATCHED_KEY}).Serialize(reply);
+        } else if (opcode == ML_BATCH_ALLOC_REQ) {
+            Check(started.size() == traceCount);
+            BatchAllocResponse response;
+            response.results_ = {MMC_OK};
+            response.numBlobs_ = {1};
+            response.blobs_.resize(1);
+            response.blobs_.front().emplace_back();
+            response.Serialize(reply);
+        } else {
+            Check(opcode == ML_BATCH_UPDATE_REQ);
+            BatchUpdateRequest update;
+            Check(DecodeResponse(bytes, update) && update.actionResults_ == std::vector{MMC_WRITE_OK});
+            BatchUpdateResponse response;
+            response.results_ = {MMC_OK};
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    auto stats = std::make_unique<ThreadStats>();
+    Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr));
+    close(fd);
+    Check(started.size() == traceCount && stats->replayedRequests == traceCount);
+    Check(stats->readKeys.misses == traceCount && stats->successCount[kOpPut] == traceCount);
+    const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
+    for (size_t i = 0; i < order.size(); ++i) {
+        Check(started[i] == "trace:" + std::to_string(order[i]) + ":1");
+    }
+}
+
+// Exercise asynchronous completion and failure scenarios; counters and latency samples must match each outcome.
 int main()
 {
+    RunChildReapingTest();
+    RunRandomKeySamplerTest();
+    RunRandomWorkloadTest();
+    RunTraceReaderTest();
+    RunTraceOrderTest();
+    RunTracePrefixRaceTest();
+    RunConcurrentTraceReplayTest();
     constexpr int testOperations = 8;
     constexpr int testDepth = 4;
     constexpr int allPut = 100;
@@ -52,7 +416,7 @@ int main()
         config.putPercent = allPut;
         config.minBatch = config.maxBatch = 1;
         config.waitCompletions = wait;
-        ThreadStats stats;
+        auto stats = std::make_unique<ThreadStats>();
         int allocations = 0;
         int updates = 0;
         bench::AsyncTransportTest::SetSend(transport, [&](uint32_t sequence, int16_t opcode, const std::string &) {
@@ -74,11 +438,11 @@ int main()
             bench::AsyncTransportTest::Reply(transport, sequence, packer.String());
             return MMC_OK;
         });
-        Worker(transport, config, stats, 0, 0);
+        Worker(transport, config, *stats, 0, 0);
         Check(allocations == testOperations && updates == testOperations);
-        Check(stats.successCount[kOpPut] == testOperations && stats.histogram[kOpPut].count == 0);
-        Check(stats.histogram[kOpAlloc].count == testOperations && stats.submission[kOpUpdate].count == testOperations);
-        Check(stats.failureCount[kOpPut] == 0);
+        Check(stats->successCount[kOpPut] == testOperations && stats->histogram[kOpPut].count == 0);
+        Check(stats->histogram[kOpAlloc].count == testOperations && stats->submission[kOpUpdate].count == testOperations);
+        Check(stats->failureCount[kOpPut] == 0);
     }
     // A rejected send must release each logical slot without producing RTT samples.
     bench::AsyncTransport transport;
@@ -86,24 +450,43 @@ int main()
     BenchConfig config;
     config.opsPerThread = testOperations;
     config.putPercent = allPut;
-    ThreadStats stats;
-    Worker(transport, config, stats, 0, 0);
-    Check(stats.failureCount[kOpPut] == testOperations && stats.histogram[kOpAlloc].count == 0);
-    Check(stats.submission[kOpAlloc].count == testOperations && stats.submission[kOpUpdate].count == 0);
+    auto stats = std::make_unique<ThreadStats>();
+    Worker(transport, config, *stats, 0, 0);
+    Check(stats->failureCount[kOpPut] == testOperations && stats->histogram[kOpAlloc].count == 0);
+    Check(stats->submission[kOpAlloc].count == testOperations && stats->submission[kOpUpdate].count == 0);
     // Hold replies until the full window has been submitted, then complete in reverse order.
     for (bool wait : {false, true}) {
         bench::AsyncTransport unorderedTransport;
         std::vector<uint32_t> held;
+        std::unordered_map<uint64_t, std::string> leaseKeys;
         BenchConfig reads;
         reads.opsPerThread = testOperations;
         reads.queueDepth = testDepth;
         reads.putPercent = 0;
         reads.minBatch = reads.maxBatch = 1;
         reads.waitCompletions = wait;
-        ThreadStats readStats;
+        auto readStats = std::make_unique<ThreadStats>();
         bench::AsyncTransportTest::SetSend(unorderedTransport,
-            [&](uint32_t sequence, int16_t opcode, const std::string &) {
+            [&](uint32_t sequence, int16_t opcode, const std::string &bytes) {
+                if (opcode == ML_BATCH_UPDATE_REQ) {
+                    BatchUpdateRequest request;
+                    Check(DecodeResponse(bytes, request) && request.operateIds_.size() == 1);
+                    auto lease = leaseKeys.find(request.operateIds_[0]);
+                    Check(lease != leaseKeys.end());
+                    Check(request.keys_ == std::vector<std::string>{lease->second});
+                    Check(request.actionResults_ == std::vector<BlobActionResult>{MMC_READ_FINISH});
+                    leaseKeys.erase(lease);
+                    BatchUpdateResponse response;
+                    response.results_ = {MMC_OK};
+                    NetMsgPacker packer;
+                    response.Serialize(packer);
+                    bench::AsyncTransportTest::Reply(unorderedTransport, sequence, packer.String());
+                    return MMC_OK;
+                }
                 Check(opcode == ML_GET_REQ);
+                GetRequest request;
+                Check(DecodeResponse(bytes, request));
+                Check(leaseKeys.emplace(request.operateId_, request.key_).second);
                 held.push_back(sequence);
                 Check(held.size() <= testDepth);
                 if (held.size() == testDepth) {
@@ -118,19 +501,20 @@ int main()
                 }
                 return MMC_OK;
             });
-        Worker(unorderedTransport, reads, readStats, 0, 0);
-        Check(readStats.successCount[kOpGet] == testOperations);
-        Check(readStats.histogram[kOpGet].count == testOperations);
+        Worker(unorderedTransport, reads, *readStats, 0, 0);
+        Check(readStats->successCount[kOpGet] == testOperations);
+        Check(readStats->histogram[kOpGet].count == testOperations);
+        Check(readStats->successCount[kOpReadFinish] == testOperations && leaseKeys.empty());
     }
     // No response: release slots as timeouts, without manufacturing RTT samples.
     bench::AsyncTransport silent;
     bench::AsyncTransportTest::SetSend(silent, [](uint32_t, int16_t, const std::string &) { return MMC_OK; });
     config.rpcTimeoutMs = 0;
-    ThreadStats timeoutStats;
-    Worker(silent, config, timeoutStats, 0, 0);
-    Check(timeoutStats.timeouts[kOpAlloc] == testOperations);
-    Check(timeoutStats.failureCount[kOpPut] == testOperations);
-    Check(timeoutStats.histogram[kOpAlloc].count == 0);
+    auto timeoutStats = std::make_unique<ThreadStats>();
+    Worker(silent, config, *timeoutStats, 0, 0);
+    Check(timeoutStats->timeouts[kOpAlloc] == testOperations);
+    Check(timeoutStats->failureCount[kOpPut] == testOperations);
+    Check(timeoutStats->histogram[kOpAlloc].count == 0);
     // Partial batch allocation updates its successful entries but fails the logical Put.
     bench::AsyncTransport partial;
     constexpr int testBatchSize = 2;
@@ -160,10 +544,10 @@ int main()
     batches.queueDepth = testDepth;
     batches.putPercent = allPut;
     batches.minBatch = batches.maxBatch = testBatchSize;
-    ThreadStats batchStats;
-    Worker(partial, batches, batchStats, 0, 0);
-    Check(batchUpdates == testOperations && batchStats.failureCount[kOpPut] == testOperations);
-    Check(batchStats.failureCount[kOpAlloc] == testOperations && batchStats.successCount[kOpUpdate] == testOperations);
+    auto batchStats = std::make_unique<ThreadStats>();
+    Worker(partial, batches, *batchStats, 0, 0);
+    Check(batchUpdates == testOperations && batchStats->failureCount[kOpPut] == testOperations);
+    Check(batchStats->failureCount[kOpAlloc] == testOperations && batchStats->successCount[kOpUpdate] == testOperations);
 
     // A disconnect aborts issuance and fails the in-flight logical operation once.
     bench::AsyncTransport disconnected;
@@ -171,14 +555,18 @@ int main()
         bench::AsyncTransportTest::Break(disconnected);
         return MMC_OK;
     });
-    ThreadStats disconnectedStats;
-    Worker(disconnected, config, disconnectedStats, 0, 0);
-    Check(disconnected.Failed() && disconnectedStats.failureCount[kOpPut] == 1);
+    auto disconnectedStats = std::make_unique<ThreadStats>();
+    Worker(disconnected, config, *disconnectedStats, 0, 0);
+    Check(disconnected.Failed() && disconnectedStats->failureCount[kOpPut] == 1);
 
     // Response arrival and submission return can overlap: never subtract the intervals.
     bench::AsyncTransport delayedReturn;
     constexpr int submissionDelayMs = 2;
-    bench::AsyncTransportTest::SetSend(delayedReturn, [&](uint32_t sequence, int16_t, const std::string &) {
+    bench::AsyncTransportTest::SetSend(delayedReturn, [&](uint32_t sequence, int16_t opcode, const std::string &) {
+        if (opcode == ML_BATCH_UPDATE_REQ) {
+            return MMC_ERROR;
+        }
+        Check(opcode == ML_GET_REQ);
         AllocResponse response;
         response.blobs_.resize(1);
         NetMsgPacker packer;
@@ -191,10 +579,11 @@ int main()
     reads.opsPerThread = testOperations;
     reads.putPercent = 0;
     reads.minBatch = reads.maxBatch = 1;
-    ThreadStats timingStats;
-    Worker(delayedReturn, reads, timingStats, 0, 0);
-    Check(timingStats.submission[kOpGet].totalUs > timingStats.histogram[kOpGet].totalUs);
-    Check(timingStats.histogram[kOpGet].count == testOperations);
+    auto timingStats = std::make_unique<ThreadStats>();
+    Worker(delayedReturn, reads, *timingStats, 0, 0);
+    Check(timingStats->submission[kOpGet].totalUs > timingStats->histogram[kOpGet].totalUs);
+    Check(timingStats->histogram[kOpGet].count == testOperations);
+    Check(timingStats->failureCount[kOpReadFinish] == testOperations);
     AllocResponse malformed;
     Check(!DecodeResponse(std::string(), malformed));
     std::cout << "Async benchmark tests passed\n";
