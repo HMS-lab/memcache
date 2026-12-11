@@ -219,8 +219,7 @@ public:
         for (size_t i = 0; i < numCandidates; ++i) {
             indices.push_back(i);
         }
-        std::random_device rd;
-        std::mt19937 rng(rd());
+        static thread_local std::mt19937 rng(std::random_device{}());
         std::shuffle(indices.begin(), indices.end(), rng);
         size_t allocatedCount = 0;
         for (size_t i = 0; i < numCandidates; ++i) {
