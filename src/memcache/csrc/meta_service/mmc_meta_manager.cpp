@@ -530,8 +530,7 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
 
     std::unique_lock<std::mutex> guard(memObj->Mutex());
     MmcBlobFilterPtr filterPtr = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_NONE, NONE);
-    auto blobs = memObj->GetBlobs(filterPtr);
-    if (blobs.empty()) {
+    if (!memObj->HasBlob(filterPtr)) {
         MMC_LOG_WARN("key " << key << " exists but has no blob, respond as unmatched");
         return;
     }
@@ -1298,7 +1297,7 @@ bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, co
         shouldErase = (objMeta->NumBlobs() == 0);
         if (!shouldErase) {
             MmcBlobFilterPtr anyStateFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, media, NONE);
-            hasSameMediaBlob = (anyStateFilter != nullptr) && !objMeta->GetBlobs(anyStateFilter).empty();
+            hasSameMediaBlob = (anyStateFilter != nullptr) && objMeta->HasBlob(anyStateFilter);
         }
     }
     // 重新判空（锁序：容器锁 → objMeta 锁，与 EvictDefragTargets 一致）
@@ -2045,8 +2044,8 @@ bool MmcMetaManager::TryKeepSsdRemove(const std::string &key, Result &ret, Remov
     bool hasMemBlob = false;
     {
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
-        hasSsdBlob = !objMeta->GetBlobs(ssdFilter).empty();
-        hasMemBlob = !objMeta->GetBlobs(memFilter).empty();
+        hasSsdBlob = objMeta->HasBlob(ssdFilter);
+        hasMemBlob = objMeta->HasBlob(memFilter);
     }
     if (!hasSsdBlob) {
         // No SSD replica: fall back to ordinary deletion, bound to the examined object version (examinedObj).
