@@ -214,17 +214,15 @@ public:
                                                                    << ", available: " << numCandidates);
             return MMC_ERROR;
         }
-        std::vector<size_t> indices;
-        indices.reserve(numCandidates);
-        for (size_t i = 0; i < numCandidates; ++i) {
-            indices.push_back(i);
+        std::vector<MmcAllocators::const_iterator> candidates;
+        candidates.reserve(numCandidates);
+        for (auto it = first; it != last; ++it) {
+            candidates.push_back(it);
         }
         static thread_local std::mt19937 rng(std::random_device{}());
-        std::shuffle(indices.begin(), indices.end(), rng);
+        std::shuffle(candidates.begin(), candidates.end(), rng);
         size_t allocatedCount = 0;
-        for (size_t i = 0; i < numCandidates; ++i) {
-            auto it = first;
-            std::advance(it, indices[i]);
+        for (const auto &it : candidates) {
             if (IsRankExcluded(it->first.rank_, excludeRanks, drainingFlags, unavailableFlags)) {
                 continue;
             }
