@@ -49,10 +49,10 @@ stages:
           - name: 暂存同步脚本
             run: |
               set -e
-              # sync_pypi.py 顶层会读取 Path(__file__).resolve().parents[3]，保持足够目录深度
+              # sync_ascend_artifacts.py 顶层会读取 Path(__file__).resolve().parents[3]，保持足够目录深度
               mkdir -p /tmp/memcache_ci/workflows/scripts
-              cp -f "${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py" \
-                /tmp/memcache_ci/workflows/scripts/sync_pypi.py
+              cp -f "${WORKSPACE}/.gitcode/workflows/scripts/sync_ascend_artifacts.py" \
+                /tmp/memcache_ci/workflows/scripts/sync_ascend_artifacts.py
 
           - name: 源码准备
             uses: checkout
@@ -137,14 +137,14 @@ stages:
               obsutil cp -r -f "${WORKSPACE}/BeiMing_output" \
                 obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/memcache-hybrid/ -flat
 
-          - name: 同步 wheel 到 Ascend PyPI
+          - name: 同步 wheel 到 Ascend 社区制品仓
             run: |
               set -e
-              sync_script="${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py"
+              sync_script="${WORKSPACE}/.gitcode/workflows/scripts/sync_ascend_artifacts.py"
               if [ ! -f "${sync_script}" ]; then
-                sync_script="/tmp/memcache_ci/workflows/scripts/sync_pypi.py"
+                sync_script="/tmp/memcache_ci/workflows/scripts/sync_ascend_artifacts.py"
               fi
-              /opt/python/cp310-cp310/bin/python3 "${sync_script}" \
+              python3 "${sync_script}" \
                 --root "${WORKSPACE}/BeiMing_output" \
                 --component memcache-hybrid \
                 --version "$(tr -d '[:space:]' < "${WORKSPACE}/VERSION")" \
