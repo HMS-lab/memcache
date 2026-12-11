@@ -231,9 +231,6 @@ static BlobClassification ClassifyBlobs(const MmcMemObjMetaPtr &objMeta, MmcBlob
 {
     BlobClassification result{};
     for (auto &blob : objMeta->BlobsView(filter)) {
-        if (blob == nullptr) {
-            continue;
-        }
         if (skipRank != nullptr && skipRank(blob->Rank())) {
             continue; // rank no longer available for external reading
         }
@@ -1656,7 +1653,7 @@ bool MmcMetaManager::GetDefragColdKeys(MediaType media, std::unordered_set<std::
 
 static bool MatchesDefragLocation(const MmcMemBlobPtr &blob, MediaType media, uint32_t rank)
 {
-    return blob != nullptr && static_cast<MediaType>(blob->Type()) == media && blob->Rank() == rank;
+    return static_cast<MediaType>(blob->Type()) == media && blob->Rank() == rank;
 }
 
 static bool HasDefragLocation(const MmcMemObjMetaPtr &objMeta, MediaType media, uint32_t rank)
@@ -1916,7 +1913,7 @@ static void FillAllocatedMeta(const MmcMemObjMetaPtr &tempMetaObj, uint64_t oper
     const auto opSeq = GetSequenceByOperateId(operateId);
     std::unique_lock<std::mutex> guard(tempMetaObj->Mutex());
     for (auto &blob : tempMetaObj->BlobsView()) {
-        if (blob != nullptr && repeated && blob->Type() != MEDIA_SSD) {
+        if (repeated && blob->Type() != MEDIA_SSD) {
             auto leaseRet = blob->UpdateState(key, opRankId, opSeq, MMC_REPEAT_ALLOC);
             if (leaseRet != MMC_OK) {
                 MMC_LOG_WARN("Alloc: grant write lease failed, key=" << key << ", ret=" << leaseRet);
@@ -2087,7 +2084,7 @@ bool MmcMetaManager::CheckActiveLease(const std::string &key, const MmcMemObjMet
     uint64_t leaseRemainTtlMs = 0;
     const char *leaseType = "read";
     for (const auto &blob : meta->BlobsView(filter)) {
-        if (blob != nullptr && blob->UseCount() > 0) {
+        if (blob->UseCount() > 0) {
             hasActiveLease = true;
             leaseUseCount = blob->UseCount();
             leaseRemainTtlMs = blob->LeaseTimeoutTtlMs();
@@ -4066,7 +4063,7 @@ Result MmcMetaManager::PrepareDrainSourceRanks(const std::vector<uint32_t> &srcR
 
 static bool IsDrainSourceBlob(const MmcMemBlobPtr &blob, const std::unordered_set<uint32_t> &srcRanks)
 {
-    return blob != nullptr && srcRanks.count(blob->Rank()) != 0 &&
+    return srcRanks.count(blob->Rank()) != 0 &&
            IsDrainMigratableMedia(static_cast<MediaType>(blob->Type()));
 }
 
@@ -4076,7 +4073,7 @@ static std::vector<MmcMemBlobPtr> SnapshotDrainBlobs(const MmcMemObjMetaPtr &obj
         return {};
     }
     std::lock_guard<std::mutex> guard(obj->Mutex());
-    return obj->GetBlobs();
+    return obj->GetBlobs(nullptr);
 }
 
 std::vector<DrainBlobTask> MmcMetaManager::CollectDrainTasks(const std::unordered_set<uint32_t> &srcRanks,
@@ -4520,9 +4517,6 @@ namespace {
 bool HasRemainingBlobsAfterEvict(const MmcMemObjMetaPtr &objMeta, const MmcBlobFilterPtr &srcFilter, MediaType dstMedia)
 {
     for (auto &blob : objMeta->BlobsView()) {
-        if (blob == nullptr) {
-            continue;
-        }
         // 与异步 FreeBlobs 使用同一过滤语义：命中的 blob 才会被释放，其余视为保留
         if (blob->MatchFilter(srcFilter)) {
             continue;
@@ -4593,7 +4587,7 @@ static MmcMemBlobPtr FindEvictionSource(const MmcMemObjMeta &objMeta, MediaType 
 {
     MmcMemBlobPtr source;
     for (const auto &blob : objMeta.BlobsView()) {
-        if (blob == nullptr || blob->Type() != srcMediaType)
+        if (blob->Type() != srcMediaType)
             continue;
         if (blob->UseCount() > 0 && blob->LeaseTimeoutTtlMs() > 0)
             return nullptr;
