@@ -2691,6 +2691,22 @@ Result MmcMetaManager::Unmount(const MmcLocation &loc, bool deadRank)
     return MMC_OK;
 }
 
+Result MmcMetaManager::EraseAllForReset()
+{
+    // 整库作废：blob 引用随容器清空直接丢弃（与断链 dead-rank 路径的丢弃语义一致），
+    // 逐 key 的 FinalizeBlobs 归还、备份摘除与 kv 事件均跳过——降备场景 allocators
+    // 随后整体 ForceUnmount，旧状态无保存价值，恢复由新 leader 接管重放。
+    TP_TRACE_BEGIN(TP_MMC_META_ERASE_ALL_RESET);
+    Result ret = metaContainer_->EraseAll([](std::string_view, const MmcMemObjMetaPtr &) {});
+    if (ret == MMC_OK) {
+        // 容器已丢弃对 meta 的引用，但反向索引链上 blob 仍持有 owner 强引用；必须清索引
+        // 归还引用，否则 meta+blobs 形成引用环永不析构，且残留索引会在重注册后被再次 drain。
+        blobIndex_.Clear();
+    }
+    TP_TRACE_END(TP_MMC_META_ERASE_ALL_RESET, ret);
+    return ret;
+}
+
 Result MmcMetaManager::GetRandomStorageRank(uint32_t preferredRank, uint32_t &storageRank) const noexcept
 {
     if (!IsSsdMetadataSeparated()) {
@@ -4307,6 +4323,21 @@ Result MmcMetaManager::GetRegisteredRanks(std::vector<uint32_t> &ranks) const
         ranks.push_back(rank);
     }
     std::sort(ranks.begin(), ranks.end());
+    return MMC_OK;
+}
+
+Result MmcMetaManager::GetRegisteredMediaTypes(uint32_t rank, std::vector<uint16_t> &mediaTypes) const
+{
+    std::shared_lock<std::shared_mutex> guard(rankRegistryMutex_);
+    auto it = rankRegistry_.find(rank);
+    if (it == rankRegistry_.end()) {
+        // 对齐声明注释：rank 未注册时保留入参原值，由调用方按错误码自行处理
+        return MMC_UNMATCHED_KEY;
+    }
+    mediaTypes.clear();
+    mediaTypes.reserve(it->second.mediaTypes.size());
+    mediaTypes.assign(it->second.mediaTypes.begin(), it->second.mediaTypes.end());
+    std::sort(mediaTypes.begin(), mediaTypes.end());
     return MMC_OK;
 }
 

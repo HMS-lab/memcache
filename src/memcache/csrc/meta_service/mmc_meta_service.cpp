@@ -300,6 +300,14 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
         MMC_RETURN_ERROR(StartMetaNetServer(), "Failed to start MetaNetServer in non-HA mode");
     }
 
+    // 生命周期复位仅限非 HA 模式：standby 是运行态标志，非 HA 永远不会再收到 leader
+    // 回调，残留 true 会让 BmRegister 永久被拒。HA 模式下上面的注册回调可能已同步
+    // 重发 leader 状态，此处不得覆盖回调设定的初始角色，否则 follower 窗口期会
+    // 误放行 BmRegister，直到下一次 leader 变更才被纠正。
+    if (!metaNetServerPending_) {
+        standby_.store(false, std::memory_order_release);
+    }
+
     started_ = true;
     MMC_LOG_TRACE("Started MetaService (" << name_ << ") at " << options_.discoveryURL
                                           << ", metaNetServerPending=" << metaNetServerPending_);
@@ -335,19 +343,20 @@ Result MmcMetaService::LoadRankBackup(uint32_t rank, const StorageOptions &stora
     return MMC_OK;
 }
 
-Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
-                                  std::vector<uint64_t> capacity,
-                                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
-                                  const StorageOptions &storageOptions, const std::string &backendId,
-                                  const std::string &nodeLabel, const std::string &role,
-                                  const SessionRebuildHints &sessionIds)
+Result MmcMetaService::ValidateBmRegisterState(uint32_t rank, const std::vector<uint16_t> &mediaType,
+                                               const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
+                                               const StorageOptions &storageOptions, const std::string &nodeLabel) const
 {
-    std::lock_guard<std::mutex> guard(mutex_);
     if (!started_) {
         MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
         return MMC_NOT_STARTED;
     }
-
+    // 降备守卫：net server 已停后，在途的 BmRegister 会在整库重置释放锁后到达，
+    // 若放行将在降备节点上重建资源；rank 重新发现 leader 后到新节点注册即可恢复。
+    if (standby_.load(std::memory_order_acquire)) {
+        MMC_LOG_ERROR("MetaService (" << name_ << ") is standby, reject BmRegister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
     MMC_VALIDATE_RETURN(IsValidNodeLabel(nodeLabel), NODE_LABEL_REQUIREMENT, MMC_INVALID_PARAM);
     MMC_VALIDATE_RETURN(
         storageOptions.slot <= MAX_LOCAL_FILE_SLOT,
@@ -358,6 +367,19 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
                                                   << ", capacity size:" << capacity.size());
         return MMC_INVALID_PARAM;
     }
+    return MMC_OK;
+}
+
+Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
+                                  std::vector<uint64_t> capacity,
+                                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                  const StorageOptions &storageOptions, const std::string &backendId,
+                                  const std::string &nodeLabel, const std::string &role,
+                                  const SessionRebuildHints &sessionIds)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    MMC_RETURN_ERROR(ValidateBmRegisterState(rank, mediaType, bm, capacity, storageOptions, nodeLabel),
+                     "BmRegister rejected");
 
     std::vector<MmcLocation> locs;
     std::vector<MmcLocalMemlInitInfo> infos;
@@ -392,6 +414,8 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
 Result MmcMetaService::BmUnregister(uint32_t rank, uint16_t mediaType)
 {
     std::lock_guard<std::mutex> guard(mutex_);
+    // 存活客户端主动注销：DrainRank 超时即放弃（与断链清理 ClearResource 的"超时继续"刻意不同）——
+    // 主动下线是优雅路径，备份未排空前不卸载介质，交由客户端重试保证备份完整性。
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
         MMC_LOG_WARN("Drain rank timeout, rank=" << rank);
         return MMC_TIMEOUT;
@@ -455,8 +479,9 @@ Result MmcMetaService::ClearResource(uint32_t rank)
         return MMC_NOT_STARTED;
     }
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
-        MMC_LOG_WARN("Drain rank timeout, rank=" << rank);
-        return MMC_TIMEOUT;
+        // 超时不再放弃清理：死 rank 的在途备份随 ForceUnmount 一并丢弃，继续清理，
+        // 避免断链资源因一次排空超时整体滞留（复活重挂时还要绕开旧元数据）。
+        MMC_LOG_WARN("Drain rank timeout, rank=" << rank << ", continue cleanup");
     }
     std::unordered_set<uint16_t> mediaTypes;
     auto it = rankMediaTypeMap_.find(rank);
@@ -488,6 +513,71 @@ Result MmcMetaService::ClearResource(uint32_t rank)
     return MMC_OK;
 }
 
+void MmcMetaService::CollectResetRanks(std::vector<uint32_t> &ranks)
+{
+    // 重置范围取 manager registry（每批 BmRegister 都登记，覆盖重建中途的 rank）
+    // ∪ 服务侧 rankMediaTypeMap_（仅收尾批次写入，兜底 registry 写入失败的场景），
+    // 替代原先仅按 rankMediaTypeMap_ 取范围导致重建中途降备漏清的缺陷。
+    if (metaMgrProxy_ != nullptr) {
+        (void)metaMgrProxy_->GetRegisteredRanks(ranks);
+    }
+    for (const auto &entry : rankMediaTypeMap_) {
+        if (std::find(ranks.begin(), ranks.end(), entry.first) == ranks.end()) {
+            ranks.push_back(entry.first);
+        }
+    }
+}
+
+Result MmcMetaService::EraseContainerForReset()
+{
+    // 容器整库作废：blob 引用随清空直接丢弃（同 dead-rank 丢弃语义），
+    // 跳过逐 key 的 FinalizeBlobs 归还、备份摘除与 kv 事件（降备后 publisher 已关闭）。
+    // 失败即中止重置并保留 allocator：半清空容器 + ForceUnmount 会产生悬垂 blob，
+    // 留待下次降备/Stop 重试，宁可慢不能错。
+    if (metaMgrProxy_ == nullptr) {
+        MMC_LOG_ERROR("ClearAllResources: metaMgrProxy_ is nullptr, abort reset");
+        return MMC_NOT_INITIALIZED;
+    }
+    const Result eraseRet = metaMgrProxy_->EraseAllForReset();
+    if (eraseRet != MMC_OK) {
+        MMC_LOG_ERROR("EraseAllForReset failed, ret=" << eraseRet << ", abort reset and keep allocators");
+        return eraseRet;
+    }
+    return MMC_OK;
+}
+
+void MmcMetaService::UnmountAllForReset(const std::vector<uint32_t> &ranks)
+{
+    // allocator 逐 loc 收尾：Stop + ForceUnmount + storage 登记摘除，O(rank×介质) 树销毁。
+    // 容器与反向索引已整体清空，Unmount 的 dead-rank 摘除在此退化为 O(1)。
+    // 范围按 registry 的介质表展开（重建中途的 rank 也覆盖），并与服务侧介质表取并集
+    for (uint32_t rank : ranks) {
+        std::vector<uint16_t> mediaTypes;
+        (void)metaMgrProxy_->GetRegisteredMediaTypes(rank, mediaTypes);
+        auto it = rankMediaTypeMap_.find(rank);
+        if (it != rankMediaTypeMap_.end()) {
+            for (const uint16_t mediaType : it->second) {
+                if (std::find(mediaTypes.begin(), mediaTypes.end(), mediaType) == mediaTypes.end()) {
+                    mediaTypes.push_back(mediaType);
+                }
+            }
+        }
+        for (const uint16_t mediaType : mediaTypes) {
+            MmcLocation loc{rank, static_cast<MediaType>(mediaType)};
+            const Result ret = metaMgrProxy_->Unmount(loc, true);
+            if (ret != MMC_OK) {
+                MMC_LOG_WARN("Reset unmount allocator failed, loc=" << loc << ", ret=" << ret);
+            }
+        }
+    }
+
+    // 服务/manager 登记与指标批量清空
+    for (uint32_t rank : ranks) {
+        (void)metaMgrProxy_->UnregisterRank(rank);
+        MmcClientMetricStore::GetInstance().Remove(rank);
+    }
+}
+
 Result MmcMetaService::ClearAllResources()
 {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -496,38 +586,38 @@ Result MmcMetaService::ClearAllResources()
         return MMC_NOT_STARTED;
     }
 
+    // 前置条件：调用方（OnBecomeStandby）须已 SetPublishActive(false) 关闭 kv 事件，
+    // 否则整库作废不会发布 cleared 事件。
+    // 降备/整库作废快速路径：容器单遍 EraseAll（shard 间并行）+ allocator 逐 loc 收尾，
+    // 替代原先逐 rank 串行的清理路径（CleanSsdBlobs + 逐介质 RemoveBlobs 的索引 drain）：
+    // 全库累计仍要遍历一遍所有 blob，并逐 key 付出 FinalizeBlobs 空间归还与 kv 事件开销；
+    // 本路径整库单遍作废，逐 key 收尾全跳过。旧状态无保存价值：
+    // 恢复由新 leader 接管（rank 重放 BmRegister），本节点重晋升时同样走全量重建。
+
+    // ① 收集重置范围（registry ∪ 服务侧介质表）
     std::vector<uint32_t> ranks;
-    for (const auto &entry : rankMediaTypeMap_) {
-        ranks.push_back(entry.first);
+    CollectResetRanks(ranks);
+
+    // ② 备份通道仅标记：批量 draining + 清空待发送队列（O(ranks)，无等待）——
+    //    重置语义下在途备份无消费者，等待其完成没有意义（在途 RPC 完成回调持 shared_ptr 无 UAF），
+    //    ForceUnmount 整体丢弃兜底；标记即可挡住新备份入队（Add/Remove 对 draining rank 短路）
+    if (metaBackUpMgrPtr_ == nullptr) {
+        MMC_LOG_ERROR("ClearAllResources: metaBackUpMgrPtr_ is nullptr, abort reset");
+        return MMC_NOT_INITIALIZED;
     }
+    metaBackUpMgrPtr_->MarkRanksDraining(ranks);
 
-    for (uint32_t rank : ranks) {
-        auto it = rankMediaTypeMap_.find(rank);
-        if (it == rankMediaTypeMap_.end()) {
-            continue;
-        }
-        std::unordered_set<uint16_t> mediaTypes = it->second;
+    // ③ 容器整库作废（失败即中止，保留 allocator）
+    MMC_RETURN_ERROR(EraseContainerForReset(), "EraseAllForReset failed, abort reset and keep allocators");
 
-        // 同 ClearResource：SSD 清理必须在 Unmount 移除 rank 的存储记录之前执行
-        if (metaMgrProxy_ != nullptr) {
-            Result ret = metaMgrProxy_->CleanSsdBlobs(rank);
-            if (ret != MMC_OK) {
-                MMC_LOG_WARN("Clean SSD blobs failed for rank=" << rank << ", ret=" << ret);
-            }
-        }
+    // ④ allocator 逐 loc 收尾 + 登记与指标批量清空
+    UnmountAllForReset(ranks);
+    rankMediaTypeMap_.clear();
+    // 重发空会话亲和拓扑：升主后到首个 rank 重新注册前，分配侧仍会读取拓扑快照，
+    // 不重发会读到降备前的脏 rank 拓扑（Stop() 置空、BmUnregister 重建为同源语义）。
+    RebuildSessionAffinityTopology();
 
-        for (const auto &mediaType : mediaTypes) {
-            Result ret = BmUnregisterWithoutLock(rank, mediaType);
-            if (ret != MMC_OK) {
-                MMC_LOG_WARN("ClearAllResources unmount failed, rank=" << rank << ", mediaType=" << mediaType
-                                                                       << ", ret=" << ret);
-            }
-        }
-        EraseRankRegistryIfEmpty(rank);
-        MmcClientMetricStore::GetInstance().Remove(rank);
-    }
-
-    MMC_LOG_INFO("ClearAllResources cleared all " << ranks.size() << " ranks");
+    MMC_LOG_INFO("ClearAllResources fast reset cleared " << ranks.size() << " ranks");
     return MMC_OK;
 }
 
@@ -618,6 +708,8 @@ void MmcMetaService::Stop()
         UnregisterPeriodicTask("metrics_report");
         started_ = false;
         std::atomic_store_explicit(&sessionAffinityTopology_, SessionAffinityTopologyPtr{}, std::memory_order_release);
+        // 运行态标志复位：避免同对象 Stop 后再次 Start 时残留上次降备状态
+        standby_.store(false, std::memory_order_release);
     }
     // 反注册 broken handler：停机期间断链不再触发 ClearResource（started_=false 也会早退，
     // 但这里先解绑可避免停机过程中反复进入 ClearResource 抢 mutex_）。
@@ -921,7 +1013,7 @@ void MmcMetaService::RegisterHaLeaderCallback()
     haStore->RegisterLeaderChangeCallback([this](const ock::smem::HaConfigStore::LeaderAddresses &addrs) {
         if (addrs.isLeader) {
             metaServiceAddr_ = addrs.metaServiceAddr;
-            OnBecomeLeader();
+            (void)OnBecomeLeader();
         } else {
             OnBecomeStandby();
         }
@@ -957,22 +1049,30 @@ void MmcMetaService::StopMetaNetServer()
     }
 }
 
-void MmcMetaService::OnBecomeLeader()
+Result MmcMetaService::OnBecomeLeader()
 {
     MMC_LOG_TRACE("HaConfigStore elected as leader, starting MetaNetServer and enabling KvEvents");
-    if (StartMetaNetServer() != MMC_OK) {
-        MMC_LOG_ERROR("Failed to start MetaNetServer after becoming leader");
-        return;
+    const Result startRet = StartMetaNetServer();
+    if (startRet != MMC_OK) {
+        // 保持 standby 拒绝注册（网络面未就绪），排障时该 ERROR 与 BmRegister 的拒绝日志对应。
+        // 无自动重试：仅下一次 leader 变更回调会再次尝试晋升；端口/资源瞬时占用等
+        // 可自愈故障需运维依据本条含错误码的日志介入。
+        MMC_LOG_ERROR("Failed to start MetaNetServer after becoming leader, ret=" << startRet);
+        return MMC_ERROR;
     }
     SetPublishActive(true);
     SetPeriodicEvictActive(true);
+    // 网络面就绪后才解除降备：启动失败时保持 standby，拒绝注册直到下次成功升主
+    standby_.store(false, std::memory_order_release);
     MMC_LOG_TRACE("MetaService leader ready, MetaNetServer listening on "
                   << netOptions_.ip << ":" << netOptions_.port << ", discoveryURL: " << options_.discoveryURL);
+    return MMC_OK;
 }
 
 void MmcMetaService::OnBecomeStandby()
 {
     MMC_LOG_TRACE("HaConfigStore became standby/follower, stopping MetaNetServer and disabling KvEvents");
+    standby_.store(true, std::memory_order_release);
     SetPeriodicEvictActive(false);
     SetPublishActive(false);
     StopMetaNetServer();

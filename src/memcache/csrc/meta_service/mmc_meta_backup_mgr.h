@@ -39,6 +39,12 @@ public:
     virtual void ActivateRank(uint32_t rank) = 0;
 
     virtual Result Load(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList) = 0;
+
+    // 批量标记 draining 并清空待发送队列，不等待在途备份完成（O(ranks)，无阻塞等待）。
+    // 降备整库重置专用：状态随后整体作废，等待在途完成没有意义，标记即可挡住新备份入队。
+    // 声明为纯虚：强制各实现自行给出非阻塞语义。基类不提供默认实现——逐 rank
+    // DrainRank 会阻塞等待在途备份，与本接口"无阻塞等待"的契约矛盾。
+    virtual void MarkRanksDraining(const std::vector<uint32_t> &ranks) = 0;
 };
 using MMCMetaBackUpMgrPtr = MmcRef<MMCMetaBackUpMgr>;
 } // namespace mmc

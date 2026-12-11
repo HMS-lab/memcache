@@ -204,6 +204,8 @@ enum TP_MMC_MOD {
     // 断链清理耗时：存活节点 / 死节点两条 blob 摘除路径
     TP_MMC_META_REMOVE_BLOBS,
     TP_MMC_META_REMOVE_BLOBS_DEAD,
+    // 降备/整库作废：容器单遍 EraseAll 重置耗时（区别于逐 key 摘除）
+    TP_MMC_META_ERASE_ALL_RESET,
 
     // 携带值语义复用：以 internalFragBytes (字节) 替代时间差槽位，tracer 聚合出内部碎片事件的次数/avg/max 分布
     TP_MMC_ALLOC_FRAG,

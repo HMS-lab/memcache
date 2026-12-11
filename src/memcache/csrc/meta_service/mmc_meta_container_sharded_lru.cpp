@@ -102,10 +102,13 @@ public:
 
     Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) override
     {
-        for (size_t i = 0; i < shards_.size(); ++i) {
-            shards_[i]->EraseAll(removeFunc);
+        if (shards_.empty()) {
+            return MMC_OK;
         }
-        return MMC_OK;
+        if (shardLruPool_ == nullptr) {
+            return EraseAllSerial(removeFunc);
+        }
+        return EraseAllParallel(removeFunc);
     }
 
     void SetShardLruPool(MmcThreadPoolPtr pool) override
@@ -368,6 +371,56 @@ public:
 
 private:
     using Candidate = typename MmcMetaContainerLRU<Key, Value>::EvictionCandidate;
+
+    // EraseAll 串行路径：未注入并行池（或池不可用）时逐 shard 顺序清理，保留首个非 MMC_OK 返回值。
+    Result EraseAllSerial(std::function<void(const Key &, const Value &)> removeFunc)
+    {
+        Result ret = MMC_OK;
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            const Result shardRet = shards_[i]->EraseAll(removeFunc);
+            if (shardRet != MMC_OK && ret == MMC_OK) {
+                ret = shardRet;
+            }
+        }
+        return ret;
+    }
+
+    // EraseAll 并行路径：向 shardLruPool_ 逐 shard 投递清理任务，收割全部 future 后才返回，
+    // 调用方在函数返回后才能安全进入 Unmount 等收尾流程；
+    // Enqueue 返回无效 future（线程池已停止）时该 shard 退化为串行执行，与 EraseIf 先例一致。
+    // 回调按值捕获：任务与形参生命周期解耦，杜绝函数返回后栈引用悬垂；
+    // shard 失败记录首个错误码并继续清理其余 shard（对齐 EraseAllSerial 语义）；
+    // 任务内异常不捕获，与串行路径同款语义直接向调用方传播，由上层 HA/net 边界统一收口。
+    Result EraseAllParallel(std::function<void(const Key &, const Value &)> removeFunc)
+    {
+        std::vector<std::pair<size_t, std::future<Result>>> futures;
+        futures.reserve(shards_.size());
+        Result ret = MMC_OK;
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            auto future = shardLruPool_->Enqueue([this, i, fn = removeFunc]() { return shards_[i]->EraseAll(fn); });
+            if (!future.valid()) {
+                const Result shardRet = shards_[i]->EraseAll(removeFunc);
+                if (shardRet != MMC_OK) {
+                    MMC_LOG_WARN("EraseAll serial fallback failed, shard=" << i << ", ret=" << shardRet);
+                    if (ret == MMC_OK) {
+                        ret = shardRet;
+                    }
+                }
+                continue;
+            }
+            futures.emplace_back(i, std::move(future));
+        }
+        for (auto &entry : futures) {
+            const Result shardRet = entry.second.get();
+            if (shardRet != MMC_OK) {
+                MMC_LOG_WARN("EraseAll shard task failed, shard=" << entry.first << ", ret=" << shardRet);
+                if (ret == MMC_OK) {
+                    ret = shardRet;
+                }
+            }
+        }
+        return ret;
+    }
 
     struct ShardCandidate {
         size_t shard;

@@ -167,6 +167,8 @@ public:
 
     bool DrainRank(uint32_t rank) override;
 
+    void MarkRanksDraining(const std::vector<uint32_t> &ranks) override;
+
     void ActivateRank(uint32_t rank) override;
 
     Result Load(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList) override

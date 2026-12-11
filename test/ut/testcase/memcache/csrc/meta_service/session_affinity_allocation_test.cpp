@@ -622,6 +622,11 @@ TEST_F(SessionAffinityMetaTest, FailedUnmountKeepsMountedPoolAndSuccessRemovesIt
     EXPECT_EQ(original->media[MEDIA_DRAM].rankCount, RANK_COUNT);
 }
 
+// 场景：整库快速重置后必须重发空会话亲和拓扑——升主到首个 rank 重新注册前的
+// 窗口期内，session 分配备料仍会读取拓扑快照，脏拓扑会把分配路由到已死 rank。
+// 预期：ClearAllResources 返回 MMC_OK；拓扑被替换为空快照（默认介质 MEDIA_NONE、
+// DRAM 0 rank、backend 列表为空），session 备料返回 MMC_INVALID_PARAM，
+// 旧快照持引用读数不受影响。
 TEST_F(SessionAffinityMetaTest, ClearAllResourcesPublishesEmptyTopology)
 {
     const auto original = Topology();

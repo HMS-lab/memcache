@@ -32,9 +32,9 @@ constexpr const char *EXCEEDS_LIMIT_LOG = "exceeds limit";
 constexpr const char *PACKER_LOG_TAG = "mmc_msg_packer.h";
 } // namespace
 
-class TestMmcMetaService : public testing::Test {
+class TestMmcMetaServiceNet : public testing::Test {
 public:
-    TestMmcMetaService();
+    TestMmcMetaServiceNet();
 
     void SetUp() override;
 
@@ -42,14 +42,14 @@ public:
 
 protected:
 };
-TestMmcMetaService::TestMmcMetaService() {}
+TestMmcMetaServiceNet::TestMmcMetaServiceNet() {}
 
-void TestMmcMetaService::SetUp()
+void TestMmcMetaServiceNet::SetUp()
 {
     cout << "this is NetEngine TEST_F setup:" << endl;
 }
 
-void TestMmcMetaService::TearDown()
+void TestMmcMetaServiceNet::TearDown()
 {
     cout << "this is NetEngine TEST_F teardown" << endl;
 }
@@ -62,7 +62,7 @@ static void UrlStringToChar(std::string &urlString, char *urlChar)
     urlChar[urlString.length()] = '\0';
 }
 
-TEST_F(TestMmcMetaService, Init)
+TEST_F(TestMmcMetaServiceNet, Init)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -113,7 +113,7 @@ TEST_F(TestMmcMetaService, Init)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, ExistRequest)
+TEST_F(TestMmcMetaServiceNet, ExistRequest)
 {
     GTEST_SKIP() << "stuck for long time, skipping test";
     std::string metaUrl = "tcp://127.0.0.1:5678";
@@ -176,7 +176,7 @@ TEST_F(TestMmcMetaService, ExistRequest)
 // 通过真实客户端 MmcClientDefault::IsExist 走完整 TCP + 序列化/反序列化链路，
 // 校验命中/未命中返回值，并断言捕获窗口内没有反序列化 ERROR 日志（旧 bug 误用 Response 解析
 // IsExistResponse，流耗尽后会打出 "Deserialize container size: 0 exceeds limit" 误报）。
-TEST_F(TestMmcMetaService, IsExistClientRoundTrip)
+TEST_F(TestMmcMetaServiceNet, IsExistClientRoundTrip)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -264,7 +264,7 @@ TEST_F(TestMmcMetaService, IsExistClientRoundTrip)
         << "IsExist triggered packer error log: " << capturedLogs;
 }
 
-TEST_F(TestMmcMetaService, BatchExistRequest)
+TEST_F(TestMmcMetaServiceNet, BatchExistRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -342,7 +342,7 @@ TEST_F(TestMmcMetaService, BatchExistRequest)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, QueryRequest)
+TEST_F(TestMmcMetaServiceNet, QueryRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -404,7 +404,7 @@ TEST_F(TestMmcMetaService, QueryRequest)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, BatchQueryRequest)
+TEST_F(TestMmcMetaServiceNet, BatchQueryRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";

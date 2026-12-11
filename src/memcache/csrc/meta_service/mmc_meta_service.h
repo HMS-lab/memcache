@@ -95,7 +95,10 @@ public:
     void SetPublishActive(bool active);
     void SetPeriodicEvictActive(bool active);
 
-    void OnBecomeLeader();
+    // HA 升降主回调（etcd HaConfigStore leader 变更触发）。
+    // OnBecomeLeader 返回 MMC_ERROR 表示 net server 启动失败：保持 standby 拒绝注册；
+    // 无自动重试，仅在下一次 leader 变更回调时才会再次尝试晋升。
+    Result OnBecomeLeader();
     void OnBecomeStandby();
 
     void PrepareAllocationOptions(AllocOptions &options, uint32_t callerRank);
@@ -147,9 +150,20 @@ private:
     void RegisterHaLeaderCallback();
     Result StartMetaNetServer();
     void StopMetaNetServer();
+    // BmRegister 前置校验：启动/降备守卫与参数合法性（不含锁，由调用方持锁后调用）
+    Result ValidateBmRegisterState(uint32_t rank, const std::vector<uint16_t> &mediaType,
+                                   const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
+                                   const StorageOptions &storageOptions, const std::string &nodeLabel) const;
+    // 断链清理复用：deadRank=true 时走 ForceUnmount 丢弃语义
     Result BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType, bool deadRank = false);
     // rank 已无任何介质时清掉 MetaManager 里的 rank registry（含 0G 纯 client rank）
     void EraseRankRegistryIfEmpty(uint32_t rank);
+    // 整库重置：收集 registry ∪ 服务侧介质表的 rank 范围（覆盖重建中途的 rank）
+    void CollectResetRanks(std::vector<uint32_t> &ranks);
+    // 整库重置：容器 EraseAllForReset（失败即中止重置并保留 allocator）
+    Result EraseContainerForReset();
+    // 整库重置：逐 rank 介质 Unmount 收尾 + registry/指标清空（rankMediaTypeMap_ 由调用方清理）
+    void UnmountAllForReset(const std::vector<uint32_t> &ranks);
 
 private:
     MetaNetServerPtr metaNetServer_;
@@ -168,6 +182,9 @@ private:
     std::unordered_map<std::string, std::string> metadata_;
     ock::smem::StorePtr confStore_ = nullptr;
     std::atomic<bool> periodicEvictActive_{false};
+    // etcd HA 降备标志：OnBecomeStandby 置位、OnBecomeLeader 成功后清零，
+    // 用于拒绝降备期间在途的 BmRegister 在本节点重建资源
+    std::atomic<bool> standby_{false};
     void StartMetricsReportTask();
     bool IsSsdAvailable(uint32_t rank) const;
     void OnAsyncFlushComplete(uint32_t rank, const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobs);

@@ -273,6 +273,19 @@ bool MMCMetaBackUpMgrDefault::DrainRank(uint32_t rank)
                                     [this, rank] { return inFlightBackups_.count(rank) == 0; });
 }
 
+void MMCMetaBackUpMgrDefault::MarkRanksDraining(const std::vector<uint32_t> &ranks)
+{
+    std::lock_guard<std::mutex> lock(backupThreadLock_);
+    for (const uint32_t rank : ranks) {
+        drainingRanks_.insert(rank);
+        auto pending = backupListsByRank_.find(rank);
+        if (pending != backupListsByRank_.end()) {
+            backupPendingCount_ -= pending->second.size();
+            backupListsByRank_.erase(pending);
+        }
+    }
+}
+
 void MMCMetaBackUpMgrDefault::ActivateRank(uint32_t rank)
 {
     std::lock_guard<std::mutex> lock(backupThreadLock_);

@@ -504,6 +504,11 @@ public:
      */
     Result Unmount(const MmcLocation &loc, bool deadRank = false);
 
+    // 降备/整库作废专用：单遍 EraseAll 清空容器并清空 rank 反向索引（归还 blob 持有的 owner 引用），
+    // 不做逐 key 归还、备份摘除与事件发布。
+    // 前提：调用方随后整体 ForceUnmount allocators，状态必然作废（HA 降备场景）。
+    Result EraseAllForReset();
+
     /**
      * @brief Clean SSD blobs of a rank from the meta container
      * @param rank [in] rank whose SSD blobs should be removed
@@ -771,6 +776,10 @@ public:
     Result ResolveRanksByNodeLabel(const std::string &nodeLabel, std::vector<uint32_t> &ranks) const;
     // 选源/选目标的统一解析：① node_label 精确匹配；② 回退为十进制 rank id；③ 都没有则报错
     Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const;
+
+    // 查询某 rank 在 registry 中登记的介质列表（降备重置按真实状态展开 loc 用）；
+    // rank 未注册时返回 MMC_UNMATCHED_KEY 且不改动 mediaTypes
+    Result GetRegisteredMediaTypes(uint32_t rank, std::vector<uint16_t> &mediaTypes) const;
     std::string GetBackendRole(const std::string &backendId) const;
 
     // ---------------------------------------------------------------------

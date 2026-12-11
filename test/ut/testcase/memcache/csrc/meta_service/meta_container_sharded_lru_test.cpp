@@ -16,6 +16,7 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
@@ -137,6 +138,31 @@ TEST_F(TestMmcMetaContainerShardedLRU, EraseAll)
     container->EraseAll([&removedCount](const std::string &, const int &) { removedCount++; });
     EXPECT_EQ(removedCount, keyCount);
 
+    std::vector<std::string> keys;
+    container->GetAllKeys(keys);
+    EXPECT_TRUE(keys.empty());
+}
+
+// 池化版 EraseAll：注入线程池后 shard 间并行清空，removeFunc 逐 key 语义与串行一致。
+// 计数必须原子：注入池后 removeFunc 会被多个 shard 线程并发调用
+TEST_F(TestMmcMetaContainerShardedLRU, EraseAllWithPoolClearsAllShards)
+{
+    constexpr int keyCount = 300;
+    for (int i = 0; i < keyCount; ++i) {
+        container->Insert(std::string("pk") + std::to_string(i), i);
+    }
+
+    auto pool = MmcMakeRef<MmcThreadPool>("erase_all_pool", 8);
+    ASSERT_NE(pool, nullptr);
+    ASSERT_EQ(pool->Start(), MMC_OK);
+    container->SetShardLruPool(pool);
+
+    std::atomic<int> removedCount{0};
+    ASSERT_EQ(container->EraseAll([&removedCount](const std::string &, const int &) { removedCount++; }), MMC_OK);
+    container->SetShardLruPool(nullptr);
+    pool->Destroy();
+
+    EXPECT_EQ(removedCount.load(), keyCount);
     std::vector<std::string> keys;
     container->GetAllKeys(keys);
     EXPECT_TRUE(keys.empty());

@@ -166,6 +166,11 @@ public:
         return ret;
     }
 
+    Result EraseAllForReset()
+    {
+        return metaMangerPtr_->EraseAllForReset();
+    }
+
     Result CleanSsdBlobs(uint32_t rank, bool deadRank = false)
     {
         return metaMangerPtr_->CleanSsdBlobs(rank, deadRank);
@@ -191,6 +196,11 @@ public:
     Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const
     {
         return metaMangerPtr_->GetRegisteredRanks(ranks);
+    }
+
+    Result GetRegisteredMediaTypes(uint32_t rank, std::vector<uint16_t> &mediaTypes) const
+    {
+        return metaMangerPtr_->GetRegisteredMediaTypes(rank, mediaTypes);
     }
 
     // 节点亲和分配（local_first）：双向表与分布表都在 manager

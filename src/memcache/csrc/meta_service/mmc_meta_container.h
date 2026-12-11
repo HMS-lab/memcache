@@ -71,10 +71,12 @@ public:
     // @return 实际删除的 key 数
     virtual size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
                                      const std::function<bool(const Value &)> &isEmptyFunc) = 0;
+    // 注入并行池后 removeFunc 可能被多个 shard 线程并发调用，调用方需自行保证线程安全；
+    // 未注入池时为串行调用。任一 shard 失败时返回首个非 MMC_OK 错误码（其余 shard 仍会执行完）。
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
-    // shard 级并行池（ShardLruPool）：EraseIf / IterateIf 共用，由 meta manager 启动时注入；
-    // 未注入时两者都退化为串行。
+    // shard 级并行池（ShardLruPool）：EraseAll / EraseIf / IterateIf 共用，由 meta manager 启动时注入；
+    // 未注入时三者都退化为串行。
     virtual void SetShardLruPool(MmcThreadPoolPtr pool)
     {
         (void)pool;
