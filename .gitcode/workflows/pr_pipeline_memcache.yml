@@ -32,6 +32,61 @@ stages :
   stage_1:
     name: Codecheck
     jobs:
+      filter_check:
+        name: Filter Check
+        runs-on: [ self-hosted, default, x86, cpu=2 ]
+        steps:
+          - name: Checkout Repository
+            uses: checkout
+
+          - name: Check Docs Only Changes
+            env:
+              PR_BASE_REF: ${{ atomgit.event.pull_request.base.ref }}
+            run: |
+              set -eo pipefail
+
+              BASE_BRANCH="${ATOMGIT_BASE_REF}"
+              if [ -z "${BASE_BRANCH}" ]; then
+                BASE_BRANCH="${PR_BASE_REF}"
+              fi
+              if [ -z "${BASE_BRANCH}" ]; then
+                BASE_BRANCH="master"
+              fi
+
+              if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+                git fetch --unshallow --no-tags origin
+              fi
+              git fetch --no-tags origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+
+              CHANGED_FILES=$(git -c core.quotePath=false diff --name-only "refs/remotes/origin/${BASE_BRANCH}...HEAD")
+              echo "Changed files:"
+              echo "${CHANGED_FILES}"
+
+              FILE_COUNT=0
+              DOCS_ONLY="true"
+              while IFS= read -r file; do
+                if [ -z "$file" ]; then
+                  continue
+                fi
+                FILE_COUNT=$((FILE_COUNT + 1))
+                case "$file" in
+                  docs/*|pre-commit/*|requirements/*|mkdocs.yml|*.md|*.yaml|.agents/*|.clang-format|.devcontainer/*|.gitattributes|.gitignore)
+                    ;;
+                  *)
+                    DOCS_ONLY="false"
+                    echo "Non-filtered file: ${file}"
+                    break
+                    ;;
+                esac
+              done <<< "${CHANGED_FILES}"
+
+              if [ "$FILE_COUNT" -eq 0 ]; then
+                DOCS_ONLY="false"
+              fi
+
+              echo "docs_only=${DOCS_ONLY}" >> $ATOMGIT_OUTPUT
+              echo "docs_only=${DOCS_ONLY}"
+
       # 1.1 关联 PR 评论
       associate_pr_comment:
         name: Associate Pr Comment
@@ -109,6 +164,7 @@ stages :
     jobs:
       Build:
         name: Build
+        if: ${{ jobs.filter_check.outputs.docs_only != 'true' }}
         runs-on: [ self-hosted, default, arm, cpu=32 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2
@@ -133,6 +189,7 @@ stages :
       # 2.2 单元测试
       UT:
         name: UT
+        if: ${{ jobs.filter_check.outputs.docs_only != 'true' }}
         runs-on: [ self-hosted, default, arm, cpu=32 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2
