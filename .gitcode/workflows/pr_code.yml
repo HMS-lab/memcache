@@ -1,4 +1,4 @@
-name: pr_non_docs
+name: pr_code
 
 # ========== 并发控制 ==========
 concurrency:
