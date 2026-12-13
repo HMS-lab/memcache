@@ -261,7 +261,10 @@ Result MmcMetaService::ApplyStartupOptions(const mmc_meta_service_config_t &opti
 
 Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
 {
-    std::unique_lock<std::mutex> lock(mutex_);
+    // 生命周期互斥：与 Stop 全程串行，防止 Start 重建与 Stop 在闸门外的 teardown 并发操作同一批成员
+    // （HA 回调的同步 leader 重发路径会进入 OnBecomeStandby，该路径不取本锁，否则与本等待互锁）
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMutex_);
+    std::unique_lock<std::mutex> lock(stateMutex_);
     if (started_) {
         MMC_LOG_TRACE("MetaService " << name_ << " already started");
         return MMC_OK;
@@ -309,37 +312,13 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
     }
 
     started_ = true;
+    // 配对复位 Stop 置位的停止标志：服务完整重启（含网络层）后才放行新注册
+    stopping_.store(false, std::memory_order_release);
     MMC_LOG_TRACE("Started MetaService (" << name_ << ") at " << options_.discoveryURL
                                           << ", metaNetServerPending=" << metaNetServerPending_);
 
     StartMetricsReportTask();
     StartPeriodicEviction();
-    return MMC_OK;
-}
-
-void MmcMetaService::ActivateRegisteredRank(uint32_t rank, const std::vector<uint16_t> &mediaTypes, size_t rebuildSize)
-{
-    metaBackUpMgrPtr_->ActivateRank(rank);
-    MMC_LOG_TRACE("Mount loc {rank:" << rank << ", rebuild size:" << rebuildSize << ", mediaNum:" << mediaTypes.size()
-                                     << "} finish");
-    if (rebuildSize == 0) {
-        auto &registered = rankMediaTypeMap_[rank];
-        registered.insert(mediaTypes.begin(), mediaTypes.end());
-    }
-}
-
-Result MmcMetaService::LoadRankBackup(uint32_t rank, const StorageOptions &storageOptions,
-                                      std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList)
-{
-    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
-    MMC_ASSERT_LOG_AND_RETURN(metaMgrProxy_ != nullptr, "metaMgrProxy_ is nullptr", MMC_MALLOC_FAILED);
-    if (storageOptions.storageEnabled) {
-        MMC_RETURN_ERROR(
-            metaMgrProxy_->GetMetaManager()->ValidateSsdMetadataSeparation(storageOptions.ssdMetadataSeparated),
-            "Storage metadata separation rejected, rank=" << rank
-                                                          << ", separated=" << storageOptions.ssdMetadataSeparated);
-    }
-    MMC_RETURN_ERROR(metaBackUpMgrPtr_->Load(blobList), "Mount loc { " << rank << " } load backup failed");
     return MMC_OK;
 }
 
@@ -370,6 +349,53 @@ Result MmcMetaService::ValidateBmRegisterState(uint32_t rank, const std::vector<
     return MMC_OK;
 }
 
+void MmcMetaService::BuildRegisterLocations(uint32_t rank, const std::vector<uint16_t> &mediaType,
+                                            const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
+                                            std::vector<MmcLocation> &locs, std::vector<MmcLocalMemlInitInfo> &infos)
+{
+    const size_t typeNum = mediaType.size();
+    for (size_t i = 0; i < typeNum; i++) {
+        locs.emplace_back(rank, static_cast<MediaType>(mediaType[i]));
+        MmcLocalMemlInitInfo locInfo{bm[i], capacity[i]};
+        infos.emplace_back(locInfo);
+    }
+}
+
+Result MmcMetaService::ValidateStorageModePrecheck(uint32_t rank, const StorageOptions &storageOptions)
+{
+    if (storageOptions.storageEnabled) {
+        MMC_RETURN_ERROR(
+            metaMgrProxy_->GetMetaManager()->ValidateSsdMetadataSeparation(storageOptions.ssdMetadataSeparated),
+            "Storage metadata separation rejected, rank=" << rank
+                                                          << ", separated=" << storageOptions.ssdMetadataSeparated);
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaService::ValidateBmRegisterPayload(const std::vector<MmcLocation> &locs,
+                                                 const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                                 uint32_t rank)
+{
+    if (locs.empty() && !blobList.empty()) {
+        // mediaType 为空却携带备份 blobList：重建只会插入无法按介质清理的孤儿元数据（网络层无交叉校验）
+        MMC_LOG_ERROR("BmRegister rejected: empty mediaType with blobs, rank=" << rank
+                                                                               << ", blobNum=" << blobList.size());
+        return MMC_INVALID_PARAM;
+    }
+    return MMC_OK;
+}
+
+void MmcMetaService::RecordRankMediaTypes(uint32_t rank, const std::vector<uint16_t> &mediaType)
+{
+    std::lock_guard<std::mutex> book(rankBookMutex_);
+    if (rankMediaTypeMap_.find(rank) == rankMediaTypeMap_.end()) {
+        rankMediaTypeMap_.insert({rank, {}});
+    }
+    for (size_t i = 0; i < mediaType.size(); i++) {
+        rankMediaTypeMap_[rank].insert(mediaType[i]);
+    }
+}
+
 Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
                                   std::vector<uint64_t> capacity,
                                   std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
@@ -377,29 +403,45 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
                                   const std::string &nodeLabel, const std::string &role,
                                   const SessionRebuildHints &sessionIds)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    MMC_RETURN_ERROR(ValidateBmRegisterState(rank, mediaType, bm, capacity, storageOptions, nodeLabel),
-                     "BmRegister rejected");
+    // Stop 有界返回的无锁预检：置位后新注册即刻返回，闸门内的 ValidateBmRegisterState 仍是权威校验
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject BmRegister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    bool enableMaxValueMode = false;
+    {
+        // 入口校验（含降备守卫）复用 ValidateBmRegisterState：started_ 读取需持锁，且 UpdateConfig 并发改写 options_
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        MMC_RETURN_ERROR(ValidateBmRegisterState(rank, mediaType, bm, capacity, storageOptions, nodeLabel),
+                         "BmRegister rejected");
+        enableMaxValueMode = options_.enableMaxValueMode;
+    }
 
     std::vector<MmcLocation> locs;
     std::vector<MmcLocalMemlInitInfo> infos;
-    size_t typeNum = mediaType.size();
-    for (size_t i = 0; i < typeNum; i++) {
-        locs.emplace_back(rank, static_cast<MediaType>(mediaType[i]));
-        MmcLocalMemlInitInfo locInfo{bm[i], capacity[i]};
-        infos.emplace_back(locInfo);
-    }
-    const Result loadRet = LoadRankBackup(rank, storageOptions, blobList);
-    if (loadRet != MMC_OK) {
-        return loadRet;
-    }
+    BuildRegisterLocations(rank, mediaType, bm, capacity, locs, infos);
+    const size_t typeNum = mediaType.size();
+    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
+    MMC_ASSERT_LOG_AND_RETURN(metaMgrProxy_ != nullptr, "metaMgrProxy_ is nullptr", MMC_MALLOC_FAILED);
+    MMC_RETURN_ERROR(ValidateStorageModePrecheck(rank, storageOptions),
+                     "BmRegister storage mode precheck, rank=" << rank);
+    // 同 rank 条带锁：重连风暴/断链清理下同一 rank 的 Mount 与 Clear 不交错；各 rank 注册可并行
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
+    // 入参校验先于一切副作用：Load 会消费/搬运 blobList，校验放在其后会先产生半套备份状态才被拒绝
+    MMC_RETURN_ERROR(ValidateBmRegisterPayload(locs, blobList, rank), "BmRegister payload rejected, rank=" << rank);
+    MMC_RETURN_ERROR(metaBackUpMgrPtr_->Load(blobList), "Mount loc { " << rank << " } load backup failed");
     const auto mountResult =
-        metaMgrProxy_->Mount(locs, infos, blobList, storageOptions, options_.enableMaxValueMode, sessionIds);
+        metaMgrProxy_->Mount(locs, infos, blobList, storageOptions, enableMaxValueMode, sessionIds);
     if (mountResult != MMC_OK) {
         RebuildSessionAffinityTopology();
         MMC_RETURN_ERROR(mountResult, "Mount loc { " << rank << " } failed");
     }
-    ActivateRegisteredRank(rank, mediaType, blobList.size());
+    metaBackUpMgrPtr_->ActivateRank(rank);
+    MMC_LOG_TRACE("Mount loc {rank:" << rank << ", rebuild size:" << blobList.size() << ", mediaNum:" << typeNum
+                                     << "} finish");
+    // 每批成功 Mount 后登记介质（幂等并集）：中途断链时漏登介质无法逐项清理，会连坐泄漏 allocator 段与 key 元数据
+    RecordRankMediaTypes(rank, mediaType);
 
     // rank 描述统一由 MetaManager 追踪（node_label / backend_id / 介质 / storage）。
     // 注意放在 Mount 之后：Mount 失败时不应该留下 registry 条目。
@@ -413,21 +455,39 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
 
 Result MmcMetaService::BmUnregister(uint32_t rank, uint16_t mediaType)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    // Stop 有界返回预检（同 BmRegister 入口）：注销流量不参与对独占等待者的插队
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject BmUnregister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
+            return MMC_NOT_STARTED;
+        }
+    }
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
     // 存活客户端主动注销：DrainRank 超时即放弃（与断链清理 ClearResource 的"超时继续"刻意不同）——
     // 主动下线是优雅路径，备份未排空前不卸载介质，交由客户端重试保证备份完整性。
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
         MMC_LOG_WARN("Drain rank timeout, rank=" << rank);
         return MMC_TIMEOUT;
     }
-    return BmUnregisterWithoutLock(rank, mediaType);
+    return BmUnregisterUnderRankStripe(rank, mediaType);
 }
 
-Result MmcMetaService::BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType, bool deadRank)
+Result MmcMetaService::BmUnregisterUnderRankStripe(uint32_t rank, uint16_t mediaType, bool deadRank)
 {
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
-        return MMC_NOT_STARTED;
+    // 契约：调用方必须已持有该 rank 的条带锁（rankOpMutexes_[RankOpStripeIndex(rank)]）与共享注册闸门，
+    // 本函数不重取，故可在 ClearResource 的逐介质循环内复用；内部仍自查 stateMutex_ 与 rankBookMutex_
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
+            return MMC_NOT_STARTED;
+        }
     }
 
     MmcLocation loc{rank, static_cast<MediaType>(mediaType)};
@@ -437,12 +497,15 @@ Result MmcMetaService::BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType
         MMC_RETURN_ERROR(unmountResult, "Unmount loc { " << rank << ", " << mediaType << " } failed");
     }
     MMC_LOG_DEBUG("Unmount loc: " << loc << " finish");
-    if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() &&
-        rankMediaTypeMap_[rank].find(mediaType) != rankMediaTypeMap_[rank].end()) {
-        rankMediaTypeMap_[rank].erase(mediaType);
-    }
-    if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() && rankMediaTypeMap_[rank].empty()) {
-        rankMediaTypeMap_.erase(rank);
+    {
+        std::lock_guard<std::mutex> book(rankBookMutex_);
+        if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() &&
+            rankMediaTypeMap_[rank].find(mediaType) != rankMediaTypeMap_[rank].end()) {
+            rankMediaTypeMap_[rank].erase(mediaType);
+        }
+        if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() && rankMediaTypeMap_[rank].empty()) {
+            rankMediaTypeMap_.erase(rank);
+        }
     }
     // 介质全部摘除后，rank 已不属于集群：清掉 MetaManager 里的 registry
     EraseRankRegistryIfEmpty(rank);
@@ -452,6 +515,7 @@ Result MmcMetaService::BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType
 
 void MmcMetaService::EraseRankRegistryIfEmpty(uint32_t rank)
 {
+    std::lock_guard<std::mutex> book(rankBookMutex_);
     auto it = rankMediaTypeMap_.find(rank);
     if (it == rankMediaTypeMap_.end()) {
         // 已不在本 map：可能是重复路径，直接保证 registry 干净
@@ -472,23 +536,35 @@ void MmcMetaService::EraseRankRegistryIfEmpty(uint32_t rank)
 
 Result MmcMetaService::ClearResource(uint32_t rank)
 {
-    // 持锁与 BmRegister 串行，避免清理期间重连恢复的 SSD 元数据被误清
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+    // Stop 有界返回预检（同 BmRegister 入口）：断链风暴下的清理流量不参与对独占等待者的插队
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject ClearResource for rank=" << rank);
         return MMC_NOT_STARTED;
     }
+    // 共享闸门 + 同 rank 条带锁：清理与该 rank 重连恢复的 BmRegister 串行，避免误清其 SSD 元数据
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+            return MMC_NOT_STARTED;
+        }
+    }
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
         // 超时不再放弃清理：死 rank 的在途备份随 ForceUnmount 一并丢弃，继续清理，
         // 避免断链资源因一次排空超时整体滞留（复活重挂时还要绕开旧元数据）。
         MMC_LOG_WARN("Drain rank timeout, rank=" << rank << ", continue cleanup");
     }
     std::unordered_set<uint16_t> mediaTypes;
-    auto it = rankMediaTypeMap_.find(rank);
-    if (it == rankMediaTypeMap_.end()) {
-        MMC_LOG_DEBUG("Rank " << rank << " has no registered media types.");
-    } else {
-        mediaTypes = it->second;
+    {
+        std::lock_guard<std::mutex> book(rankBookMutex_);
+        auto it = rankMediaTypeMap_.find(rank);
+        if (it == rankMediaTypeMap_.end()) {
+            MMC_LOG_DEBUG("Rank " << rank << " has no registered media types.");
+        } else {
+            mediaTypes = it->second;
+        }
     }
 
     // SSD 数据由 UBS IO 管理，未注册为 allocator segment；断链时需单独清理容器中的 SSD blob。
@@ -503,7 +579,7 @@ Result MmcMetaService::ClearResource(uint32_t rank)
 
     for (const auto &mediaType : mediaTypes) {
         MMC_LOG_TRACE("Clear resource {rank, mediaType} -> { " << rank << ", " << mediaType << " }");
-        (void)BmUnregisterWithoutLock(rank, mediaType, true);
+        (void)BmUnregisterUnderRankStripe(rank, mediaType, true);
     }
     // 0G 纯 client rank 没有 Unmount 机会，这里补一次 registry 清理
     EraseRankRegistryIfEmpty(rank);
@@ -516,7 +592,7 @@ Result MmcMetaService::ClearResource(uint32_t rank)
 void MmcMetaService::CollectResetRanks(std::vector<uint32_t> &ranks)
 {
     // 重置范围取 manager registry（每批 BmRegister 都登记，覆盖重建中途的 rank）
-    // ∪ 服务侧 rankMediaTypeMap_（仅收尾批次写入，兜底 registry 写入失败的场景），
+    // ∪ 服务侧 rankMediaTypeMap_（每批成功 Mount 后登记，兜底 registry 写入失败的场景），
     // 替代原先仅按 rankMediaTypeMap_ 取范围导致重建中途降备漏清的缺陷。
     if (metaMgrProxy_ != nullptr) {
         (void)metaMgrProxy_->GetRegisteredRanks(ranks);
@@ -580,10 +656,14 @@ void MmcMetaService::UnmountAllForReset(const std::vector<uint32_t> &ranks)
 
 Result MmcMetaService::ClearAllResources()
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
-        return MMC_NOT_STARTED;
+    // 独占闸门：切备/停机路径，等待全部在途注册/清理返回后整体清理，避免边清边注册
+    std::unique_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+            return MMC_NOT_STARTED;
+        }
     }
 
     // 前置条件：调用方（OnBecomeStandby）须已 SetPublishActive(false) 关闭 kv 事件，
@@ -623,7 +703,7 @@ Result MmcMetaService::ClearAllResources()
 
 void MmcMetaService::SetPublishActive(bool active)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (metaMgrProxy_ != nullptr) {
         metaMgrProxy_->SetKvEventPublishActive(active);
     }
@@ -636,7 +716,7 @@ void MmcMetaService::SetPeriodicEvictActive(bool active)
 
 Result MmcMetaService::UpdateConfig(const mmc_meta_service_config_t &options)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (!started_) {
         MMC_LOG_WARN("MmcMetaService not started, cannot update config");
         return MMC_NOT_STARTED;
@@ -672,7 +752,7 @@ Result MmcMetaService::UpdateConfig(const mmc_meta_service_config_t &options)
 
 Result MmcMetaService::UpdateDefragEvictThreshold(uint16_t defragEvictThreshold)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (!started_) {
         MMC_LOG_WARN("MmcMetaService not started, cannot update defrag evict waste percent threshold");
         return MMC_NOT_STARTED;
@@ -694,11 +774,15 @@ Result MmcMetaService::UpdateDefragEvictThreshold(uint16_t defragEvictThreshold)
 
 void MmcMetaService::Stop()
 {
-    // 持锁阶段：仅做状态翻转与快读，随即释锁。必须在 join 之前置 started_=false，
-    // 使 worker 线程在 ClearResource(213行)/BmUnregister(189行) 检查到未启动后早退，
-    // 避免持锁等待 join 而 worker 又反过等同一把 mutex_ 的死锁。
+    // 生命周期互斥：与 Start 全程串行（lifecycleMutex_ 先于本函数所有锁）
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMutex_);
+    // Stop 有界返回：置位早于独占闸门获取，使新请求不再插队；Start 复位
+    stopping_.store(true, std::memory_order_release);
+    // 持闸门阶段：独占等待全部在途注册/清理返回后仅做状态翻转并释放闸门。必须在 join 之前置
+    // started_=false，使 worker 早退，避免持锁等待 join 而 worker 反等同一把锁的死锁。
     {
-        std::lock_guard<std::mutex> guard(mutex_);
+        std::unique_lock<std::shared_mutex> gate(registrationGate_);
+        std::lock_guard<std::mutex> guard(stateMutex_);
         if (!started_) {
             MMC_LOG_WARN("MmcMetaService has not been started");
             return;
@@ -711,8 +795,8 @@ void MmcMetaService::Stop()
         // 运行态标志复位：避免同对象 Stop 后再次 Start 时残留上次降备状态
         standby_.store(false, std::memory_order_release);
     }
-    // 反注册 broken handler：停机期间断链不再触发 ClearResource（started_=false 也会早退，
-    // 但这里先解绑可避免停机过程中反复进入 ClearResource 抢 mutex_）。
+    // 闸门已释放且 started_=false 已生效：含 join 的停止不得再持独占闸门——net worker 处理断链时要在
+    // ClearResource 等共享闸门，持有独占闸门即永久挂死；反注册 broken handler 避免停机期间抢闸门与回调崩溃
     if (confStore_ != nullptr) {
         confStore_->RegisterServerBrokenHandler(nullptr);
     }
@@ -725,7 +809,10 @@ void MmcMetaService::Stop()
     metaBackUpMgrPtr_->Stop();
     metaMgrProxy_->Stop();
     confStore_ = nullptr;
-    metadata_.clear();
+    {
+        std::lock_guard<std::mutex> guard(metadataMutex_);
+        metadata_.clear();
+    }
     ock::smem::StoreFactory::DestroyStore(options_.configStoreURL);
     MMC_LOG_TRACE("Stop MmcMetaServiceDefault (" << name_ << ") at " << options_.discoveryURL);
 }
@@ -852,7 +939,9 @@ void MmcMetaService::LogSessionAffinityTopology(const SessionAffinityTopology &t
 
 void MmcMetaService::RebuildSessionAffinityTopology()
 {
-    // Topology writers hold mutex_; publish only after allocator and backend mapping updates.
+    // 注册闸门对写者只是共享锁，多写者并发「读快照 → 构建拓扑 → 原子发布」会丢失变更（lost update）。
+    // 本锁串行化该临界区（最终一致）；内部只读 manager 侧状态，无锁序风险
+    std::lock_guard<std::mutex> topologyGuard(topologyMutex_);
     SessionAffinityTopologyPtr topology;
     try {
         topology = BuildSessionAffinityTopology();
@@ -970,7 +1059,7 @@ void MmcMetaService::OnAsyncFlushComplete(uint32_t rank,
 
 Result MmcMetaService::GetMetadata(const std::string &key, std::string &value, int64_t timeoutMs)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     auto it = metadata_.find(key);
     if (it == metadata_.end()) {
         return ock::smem::StoreErrorCode::NOT_EXIST;
@@ -982,14 +1071,14 @@ Result MmcMetaService::GetMetadata(const std::string &key, std::string &value, i
 
 Result MmcMetaService::PutMetadata(const std::string &key, const std::string &value)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     metadata_[key] = value;
     return ock::smem::StoreErrorCode::SUCCESS;
 }
 
 Result MmcMetaService::DeleteMetadata(const std::string &key)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     auto it = metadata_.find(key);
     if (it == metadata_.end()) {
         return ock::smem::StoreErrorCode::NOT_EXIST;

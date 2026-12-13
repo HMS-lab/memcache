@@ -498,6 +498,12 @@ public:
                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, const StorageOptions &storageOptions,
                  bool enableMaxValueMode = false, const SessionRebuildHints &sessionIds = {});
 
+    // 单 loc 的 allocator 侧挂载（allocator Mount + 空批次 Start + BuildFromBlobs，不含 RebuildMeta）；
+    // 多 loc 挂载逐 loc 建立后，容器重建只在循环外做一次（desc 自带 rank/media，逐 loc 重建纯冗余）
+    Result MountAllocatorOnly(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo,
+                              std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                              bool enableMaxValueMode = false);
+
     /**
      * @brief unmount the mempool contributor at given location
      * @param loc          [in] location of the mem pool contributor to be unmounted
@@ -641,6 +647,9 @@ public:
      * @param count          [out] number of keys
      */
     Result GetKeyCount(size_t &count);
+
+    /** @brief Get the container's actual LRU shard count（UT 用以断言分片并行重建路径被覆盖） */
+    Result GetLruShardCount(uint32_t &count);
 
     /**
      * @brief check and evict meta objects
@@ -915,13 +924,49 @@ private:
     Result CopyBlob(const std::string &key, const MmcMemObjMetaPtr &objMeta, const MmcMemBlobDesc &srcBlob,
                     const MmcLocation &dstLoc);
 
-    void RollbackMountedLocations(const std::vector<MmcLocation> &locs, size_t mounted);
     bool ShouldRestoreSessions(const StorageOptions &storageOptions) const;
     bool MergeRebuiltBlob(const std::string &key, const MmcMemBlobPtr &blobPtr);
     Result RebuildBlob(const std::string &key, const MmcMemBlobDesc &desc, const SessionRebuildHints &sessionIds);
 
     Result RebuildMeta(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
                        const SessionRebuildHints &sessionIds = {});
+
+    Result RebuildMetaSerial(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                             const SessionRebuildHints &sessionIds);
+
+    // 单 shard 重建：逐 blob 委托 RebuildBlob（并行任务与串行路径共用同一 per-blob 原语）
+    Result RebuildMetaShard(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                            const std::vector<size_t> &indices, const SessionRebuildHints &sessionIds);
+
+    // 多 loc Mount 的入口校验与 separated 模式 SSD desc 过滤
+    Result ValidateAndFilterMountRequest(const std::vector<MmcLocation> &locs,
+                                         const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                         std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                         const StorageOptions &storageOptions);
+
+    // 逐 loc 挂载 allocator（不做逐 loc 重建），随后整体 RebuildMeta 一次并恢复 rank 可用性
+    Result MountLocsAndRebuildMeta(const std::vector<MmcLocation> &locs,
+                                   const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                   std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                   bool enableMaxValueMode, const SessionRebuildHints &sessionIds, bool &metaRebuilt,
+                                   uint32_t &mountedCount);
+
+    // 分离模式解析的最终裁决（ssdMutex_ 内原子 check-and-set），冲突返回 MMC_INVALID_PARAM
+    Result ResolveStorageModeOnMount(const std::vector<MmcLocation> &locs, const StorageOptions &storageOptions);
+
+    // Mount 失败回滚：显式清理已重建的 SSD 元数据并逐 loc Unmount 已挂载部分
+    void RollbackFailedMount(const std::vector<MmcLocation> &locs,
+                             const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, uint32_t mountedCount,
+                             bool metaRebuilt);
+
+    // shard 并行重建的调度执行：派发任务、等待完成并聚合首个失败结果
+    Result RunShardRebuildInParallel(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                     const std::vector<std::vector<size_t>> &shardBuckets,
+                                     const SessionRebuildHints &sessionIds);
+
+    // 收割已提交 shard 任务的结果：get() 抛异常（如 broken_promise——任务从未执行）时按 shard 序号置 MMC_ERROR
+    void HarvestShardFutures(std::vector<std::pair<size_t, std::future<Result>>> &futures,
+                             std::vector<Result> &shardResults);
 
     Result RemoveBlobs(uint32_t rank, MediaType mediaType);
     Result RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType);

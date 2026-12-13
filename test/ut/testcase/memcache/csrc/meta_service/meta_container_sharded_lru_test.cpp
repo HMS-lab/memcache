@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -285,4 +286,26 @@ TEST_F(TestMmcMetaContainerShardedLRU, EraseIfMatchSkipsReplacedObject)
 
     EXPECT_EQ(container->EraseIfMatch("key1", valueNew), MMC_OK);
     EXPECT_EQ(container->Get("key1", value), MMC_UNMATCHED_KEY);
+}
+
+TEST_F(TestMmcMetaContainerShardedLRU, ShardCountMatchesConfiguration)
+{
+    EXPECT_EQ(container->ShardCount(), MMC_DEFAULT_META_LRU_SHARD_COUNT);
+    auto getTypeFunc = [](const int &value) -> MediaType { return MEDIA_DRAM; };
+    Container singleShard(getTypeFunc, 1U);
+    EXPECT_EQ(singleShard.ShardCount(), 1U);
+}
+
+TEST_F(TestMmcMetaContainerShardedLRU, ShardIndexOfIsStableBoundedAndDistributed)
+{
+    constexpr size_t keyCount = 1000U;
+    std::set<size_t> distinctShards;
+    for (size_t i = 0; i < keyCount; i++) {
+        const std::string key = "shard_key_" + std::to_string(i);
+        const size_t shardIndex = container->ShardIndexOf(key);
+        EXPECT_LT(shardIndex, container->ShardCount());
+        EXPECT_EQ(container->ShardIndexOf(key), shardIndex);
+        distinctShards.insert(shardIndex);
+    }
+    EXPECT_GE(distinctShards.size(), container->ShardCount() - 1U);
 }

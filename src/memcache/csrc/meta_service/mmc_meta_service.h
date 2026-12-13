@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -105,15 +106,11 @@ public:
     void PrepareBatchAllocationOptions(std::vector<AllocOptions> &options, uint32_t callerRank);
 
 private:
-    Result LoadRankBackup(uint32_t rank, const StorageOptions &storageOptions,
-                          std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList);
-
     Result ApplyStartupOptions(const mmc_meta_service_config_t &options);
     Result StartMetaManager();
     Result StartBackupManager();
     Result StartConfigStore();
     void StartPeriodicEviction();
-    void ActivateRegisteredRank(uint32_t rank, const std::vector<uint16_t> &mediaTypes, size_t rebuildSize);
 
     struct SessionAffinityMediaTopology {
         std::vector<std::string> backendIds;
@@ -154,10 +151,26 @@ private:
     Result ValidateBmRegisterState(uint32_t rank, const std::vector<uint16_t> &mediaType,
                                    const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
                                    const StorageOptions &storageOptions, const std::string &nodeLabel) const;
-    // 断链清理复用：deadRank=true 时走 ForceUnmount 丢弃语义
-    Result BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType, bool deadRank = false);
+    // 逐介质卸载复用（BmUnregister 收尾与 ClearResource 的断链清理循环）；deadRank=true 时走 ForceUnmount 丢弃语义
+    // 契约：调用方必须已持有该 rank 的条带锁与共享注册闸门，本函数不重取
+    Result BmUnregisterUnderRankStripe(uint32_t rank, uint16_t mediaType, bool deadRank = false);
     // rank 已无任何介质时清掉 MetaManager 里的 rank registry（含 0G 纯 client rank）
     void EraseRankRegistryIfEmpty(uint32_t rank);
+    void BuildRegisterLocations(uint32_t rank, const std::vector<uint16_t> &mediaType, const std::vector<uint64_t> &bm,
+                                const std::vector<uint64_t> &capacity, std::vector<MmcLocation> &locs,
+                                std::vector<MmcLocalMemlInitInfo> &infos);
+    Result ValidateStorageModePrecheck(uint32_t rank, const StorageOptions &storageOptions);
+    Result ValidateBmRegisterPayload(const std::vector<MmcLocation> &locs,
+                                     const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                     uint32_t rank);
+    void RecordRankMediaTypes(uint32_t rank, const std::vector<uint16_t> &mediaType);
+
+    // 同一 rank 的注册/清理互斥的条带索引：定长条带规避 rank 复用带来的锁生命周期问题
+    static size_t RankOpStripeIndex(uint32_t rank)
+    {
+        return static_cast<size_t>(rank) % kRankOpMutexCount;
+    }
+
     // 整库重置：收集 registry ∪ 服务侧介质表的 rank 范围（覆盖重建中途的 rank）
     void CollectResetRanks(std::vector<uint32_t> &ranks);
     // 整库重置：容器 EraseAllForReset（失败即中止重置并保留 allocator）
@@ -166,11 +179,33 @@ private:
     void UnmountAllForReset(const std::vector<uint32_t> &ranks);
 
 private:
+    // ===== 锁层级（自上而下获取，禁止反向）=====
+    //  lifecycleMutex_      仅 Start/Stop 顶层入口持有，全程不释放
+    //   └─ registrationGate_（写=Stop/ClearAllResources；读=BmRegister/BmUnregister/ClearResource）
+    //        └─ rankOpMutexes_ 条带（同 rank 注册/清理串行）
+    //             ├─ stateMutex_（叶子：started_/options_ 生命周期状态）
+    //             ├─ rankBookMutex_（叶子：rankMediaTypeMap_ 登记簿；可回调 manager，无反向回调）
+    //             └─ topologyMutex_（叶子：会话拓扑发布串行化）
+    //  metadataMutex_       独立子系统（metadata_ 键值表），不与注册链路嵌套
+    // manager 侧另有 rankRegistryMutex_ 等，由 MmcMetaManager 自管理、不回调 service
     MetaNetServerPtr metaNetServer_;
     MmcMetaMgrProxyPtr metaMgrProxy_;
     MMCMetaBackUpMgrPtr metaBackUpMgrPtr_;
 
-    std::mutex mutex_;
+    // 注册生命周期闸门：注册/注销/清理持共享锁（跨 rank 并行），Stop/整库清理持独占锁（teardown 屏障）
+    std::shared_mutex registrationGate_;
+    // 条带数对齐 world_size 上限 1024（ock.mmc.local_service.world_size，默认 256）：1024 卡内各 rank 独占条带
+    // 零串行，超出按取模退化仅偶发串行（2 的幂，取模编译为掩码；数组约 40KB）
+    static constexpr size_t kRankOpMutexCount = 1024;
+    std::array<std::mutex, kRankOpMutexCount> rankOpMutexes_{};
+    std::mutex stateMutex_;
+    std::mutex metadataMutex_;
+    std::mutex rankBookMutex_;
+    // 生命周期互斥：仅 Start/Stop 顶层入口全程持有；HA 回调路径（OnBecomeStandby）不得获取
+    std::mutex lifecycleMutex_;
+    // 会话亲和拓扑「快照→构建→发布」互斥：注册闸门对写者只是共享锁，多写者并发发布会丢失变更
+    std::mutex topologyMutex_;
+
     bool started_ = false;
     bool metaNetServerPending_{false};
     std::string metaServiceAddr_;
@@ -185,6 +220,9 @@ private:
     // etcd HA 降备标志：OnBecomeStandby 置位、OnBecomeLeader 成功后清零，
     // 用于拒绝降备期间在途的 BmRegister 在本节点重建资源
     std::atomic<bool> standby_{false};
+    // 停机标志：Stop 取独占闸门前置位、Start 完整重启后复位，入口无锁预检据此即刻返回
+    // MMC_NOT_STARTED；避免注册流量在 shared_mutex 读者优先调度下饿死独占等待（与 standby_ 互补）
+    std::atomic<bool> stopping_{false};
     void StartMetricsReportTask();
     bool IsSsdAvailable(uint32_t rank) const;
     void OnAsyncFlushComplete(uint32_t rank, const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobs);

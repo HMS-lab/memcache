@@ -19,6 +19,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <unordered_map>
@@ -70,6 +71,9 @@ constexpr long double kDrainOomHeadroomRatio = 0.05L;
 
 /* drain 目标 rank 的随机源；thread_local 避免跨线程竞争 */
 thread_local std::mt19937 g_drainDstRng{std::random_device{}()};
+
+/* RebuildMeta 按 shard 并行重建的最小批量阈值：低于该值走串行，避免小批量任务调度开销大于收益 */
+constexpr size_t kRebuildMetaParallelMinEntries = 4096U;
 
 bool IsGvaReadableMedia(MediaType mediaType)
 {
@@ -2286,25 +2290,10 @@ Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo 
                              std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, bool enableMaxValueMode,
                              const SessionRebuildHints &sessionIds)
 {
-    Result ret = globalAllocator_->Mount(loc, localMemInitInfo, enableMaxValueMode);
+    Result ret = MountAllocatorOnly(loc, localMemInitInfo, blobList, enableMaxValueMode);
     if (ret != MMC_OK) {
-        MMC_LOG_ERROR("allocator mount failed, loc rank: " << loc.rank_ << " mediaType_: " << loc.mediaType_);
         return ret;
     }
-
-    if (blobList.empty()) {
-        ret = globalAllocator_->Start(loc);
-        if (ret == MMC_OK) {
-            globalAllocator_->ClearUnavailable(loc.rank_);
-        }
-        return ret;
-    }
-    ret = globalAllocator_->BuildFromBlobs(loc, blobList);
-    if (ret != MMC_OK) {
-        MMC_LOG_ERROR("build from blobs failed, loc rank: " << loc.rank_ << " mediaType_: " << loc.mediaType_);
-        return ret;
-    }
-
     if (!blobList.empty()) {
         ret = RebuildMeta(blobList, sessionIds);
         if (ret != MMC_OK) {
@@ -2312,7 +2301,31 @@ Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo 
             return ret;
         }
     }
+    // 重建成功后才恢复 rank 可用性，失败路径保持不可用，等待重新注册或 ClearResource 走 Unmount 清理
     globalAllocator_->ClearUnavailable(loc.rank_);
+    return MMC_OK;
+}
+
+Result MmcMetaManager::MountAllocatorOnly(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo,
+                                          std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                          bool enableMaxValueMode)
+{
+    Result ret = globalAllocator_->Mount(loc, localMemInitInfo, enableMaxValueMode);
+    if (ret != MMC_OK) {
+        MMC_LOG_ERROR("allocator mount failed, loc rank: " << loc.rank_ << " mediaType_: " << loc.mediaType_);
+        return ret;
+    }
+
+    if (blobList.empty()) {
+        // 空批只启动 allocator：rank 可用性由上层 Mount 在存储模式裁决成功后统一放行
+        return globalAllocator_->Start(loc);
+    }
+    ret = globalAllocator_->BuildFromBlobs(loc, blobList);
+    if (ret != MMC_OK) {
+        MMC_LOG_ERROR("build from blobs failed, loc rank: " << loc.rank_ << " mediaType_: " << loc.mediaType_);
+        return ret;
+    }
+    // RebuildMeta 由上层 Mount 统一调用，避免重建失败的 rank 处于"allocator 可用但元数据未恢复"的中间态
     return MMC_OK;
 }
 
@@ -2324,26 +2337,18 @@ bool MmcMetaManager::ShouldRestoreSessions(const StorageOptions &storageOptions)
                : !ssdMetadataSeparationResolved_.load(std::memory_order_acquire) || IsSsdMetadataSeparated();
 }
 
-void MmcMetaManager::RollbackMountedLocations(const std::vector<MmcLocation> &locs, size_t mounted)
-{
-    MMC_LOG_WARN("Unable to mount locs partially, unmounting mounted locs...");
-    for (auto i = mounted; i > 0; --i) {
-        auto unmountRet = Unmount(locs[i - 1]);
-        if (unmountRet != MMC_OK) {
-            MMC_LOG_ERROR("Unmount failed ret:" << unmountRet << " loc rank:" << locs[i - 1].rank_
-                                                << " mediaType_: " << locs[i - 1].mediaType_);
-        }
-    }
-}
-
-Result MmcMetaManager::Mount(const std::vector<MmcLocation> &locs,
-                             const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
-                             std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
-                             const StorageOptions &storageOptions, bool enableMaxValueMode,
-                             const SessionRebuildHints &sessionIds)
+Result MmcMetaManager::ValidateAndFilterMountRequest(const std::vector<MmcLocation> &locs,
+                                                     const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                                     std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                                     const StorageOptions &storageOptions)
 {
     if (locs.size() != localMemInitInfos.size()) {
         MMC_LOG_ERROR("Mount: loc size:" << locs.size() << " != localMemInitInfo size:" << localMemInitInfos.size());
+        return MMC_INVALID_PARAM;
+    }
+    if (locs.empty() && !blobList.empty()) {
+        // 畸形请求：无 allocator 介质却携带 blobList，重建只会插入无法按介质清理的孤儿元数据
+        MMC_LOG_ERROR("Mount rejected: empty locs with non-empty blobList, blobNum:" << blobList.size());
         return MMC_INVALID_PARAM;
     }
     if (storageOptions.storageEnabled && storageOptions.ssdMetadataSeparated) {
@@ -2354,30 +2359,109 @@ Result MmcMetaManager::Mount(const std::vector<MmcLocation> &locs,
                                       }),
                        blobList.end());
     }
-    const bool keepSessions = ShouldRestoreSessions(storageOptions);
-    const SessionRebuildHints emptySessions;
-    const auto &rebuildSessions = keepSessions ? sessionIds : emptySessions;
+    return MMC_OK;
+}
+
+Result MmcMetaManager::MountLocsAndRebuildMeta(const std::vector<MmcLocation> &locs,
+                                               const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                               std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                               bool enableMaxValueMode, const SessionRebuildHints &sessionIds,
+                                               bool &metaRebuilt, uint32_t &mountedCount)
+{
     Result ret = MMC_OK;
     uint32_t i = 0;
     for (; i < locs.size(); i++) {
-        ret = Mount(locs[i], localMemInitInfos[i], blobList, enableMaxValueMode, rebuildSessions);
+        ret = MountAllocatorOnly(locs[i], localMemInitInfos[i], blobList, enableMaxValueMode);
         if (ret != MMC_OK) {
             MMC_LOG_ERROR("Mount failed ret:" << ret << " loc rank:" << locs[i].rank_
                                               << " mediaType_: " << locs[i].mediaType_);
             break;
         }
     }
-    if (ret != MMC_OK) {
-        RollbackMountedLocations(locs, i);
-    } else if (storageOptions.storageEnabled && !locs.empty()) {
-        ssdMetadataSeparated_.store(storageOptions.ssdMetadataSeparated, std::memory_order_release);
-        ssdMetadataSeparationResolved_.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> guard(ssdMutex_);
-        storageRanks_.insert_or_assign(locs.front().rank_, storageOptions.slot);
-        MMC_LOG_TRACE("Storage enabled for rank=" << locs.front().rank_
-                                                  << ", separated=" << storageOptions.ssdMetadataSeparated);
+    mountedCount = i;
+    if (ret == MMC_OK && !locs.empty() && !blobList.empty()) {
+        // RebuildMeta 按 desc 自带 rank/media、与 loc 无关，整体重建一次即可（逐 loc 重建纯冗余，且会留下 stale blob）
+        metaRebuilt = true;
+        ret = RebuildMeta(blobList, sessionIds);
+        if (ret != MMC_OK) {
+            MMC_LOG_ERROR("rebuild meta failed, loc rank: " << locs.front().rank_ << ", locNum:" << locs.size());
+        }
     }
+    // rank 可用性放行不在本函数收尾：由上层 Mount() 在存储模式裁决成功后统一放行
     return ret;
+}
+
+Result MmcMetaManager::ResolveStorageModeOnMount(const std::vector<MmcLocation> &locs,
+                                                 const StorageOptions &storageOptions)
+{
+    // 分离模式"首个成功挂载的存储注册确定"必须原子 check-and-set：BmRegister 预检非绑定，冲突者在此裁决
+    std::lock_guard<std::mutex> guard(ssdMutex_);
+    if (ssdMetadataSeparationResolved_.load(std::memory_order_acquire) &&
+        ssdMetadataSeparated_.load(std::memory_order_acquire) != storageOptions.ssdMetadataSeparated) {
+        MMC_LOG_ERROR("Conflicting SSD metadata separation mode, current="
+                      << ssdMetadataSeparated_.load(std::memory_order_acquire)
+                      << ", reported=" << storageOptions.ssdMetadataSeparated << ", rank=" << locs.front().rank_);
+        return MMC_INVALID_PARAM;
+    }
+    ssdMetadataSeparated_.store(storageOptions.ssdMetadataSeparated, std::memory_order_release);
+    ssdMetadataSeparationResolved_.store(true, std::memory_order_release);
+    storageRanks_.insert_or_assign(locs.front().rank_, storageOptions.slot);
+    MMC_LOG_TRACE("Storage enabled for rank=" << locs.front().rank_
+                                              << ", separated=" << storageOptions.ssdMetadataSeparated);
+    return MMC_OK;
+}
+
+void MmcMetaManager::RollbackFailedMount(const std::vector<MmcLocation> &locs,
+                                         const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                         uint32_t mountedCount, bool metaRebuilt)
+{
+    MMC_LOG_WARN("Unable to mount locs partially, unmounting mounted locs...");
+    // 冲突拒绝/重建失败时，非分离模式的 RebuildMeta 可能已把该 rank 的 SSD blob 插入容器：
+    // SSD 不注册为 allocator segment、不在 locs 中，逐 loc Unmount 的 RemoveBlobs 覆盖不到，必须在此显式清理
+    const bool hasSsdDescs = std::any_of(blobList.begin(), blobList.end(), [](const auto &entry) {
+        return static_cast<MediaType>(entry.second.mediaType_) == MEDIA_SSD;
+    });
+    if (metaRebuilt && hasSsdDescs) {
+        (void)RemoveBlobs(locs.front().rank_, MEDIA_SSD);
+    }
+    for (uint32_t idx = mountedCount; idx > 0; idx--) {
+        auto unmountRet = Unmount(locs[idx - 1]);
+        if (unmountRet != MMC_OK) {
+            MMC_LOG_ERROR("Unmount failed ret:" << unmountRet << " loc rank:" << locs[idx - 1].rank_
+                                                << " mediaType_: " << locs[idx - 1].mediaType_);
+        }
+    }
+}
+
+Result MmcMetaManager::Mount(const std::vector<MmcLocation> &locs,
+                             const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                             std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                             const StorageOptions &storageOptions, bool enableMaxValueMode,
+                             const SessionRebuildHints &sessionIds)
+{
+    Result ret = ValidateAndFilterMountRequest(locs, localMemInitInfos, blobList, storageOptions);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    const bool keepSessions = ShouldRestoreSessions(storageOptions);
+    const SessionRebuildHints emptySessions;
+    const auto &rebuildSessions = keepSessions ? sessionIds : emptySessions;
+    bool metaRebuilt = false;
+    uint32_t mountedCount = 0;
+    ret = MountLocsAndRebuildMeta(locs, localMemInitInfos, blobList, enableMaxValueMode, rebuildSessions, metaRebuilt,
+                                  mountedCount);
+    if (ret == MMC_OK && storageOptions.storageEnabled && !locs.empty()) {
+        ret = ResolveStorageModeOnMount(locs, storageOptions);
+    }
+    if (ret != MMC_OK) {
+        RollbackFailedMount(locs, blobList, mountedCount, metaRebuilt);
+        return ret;
+    }
+    // rank 可用性在元数据重建与存储模式裁决整体成功后才恢复：放行过早会在冲突回滚窗口内暴露半挂载 rank
+    for (const MmcLocation &mountedLoc : locs) {
+        globalAllocator_->ClearUnavailable(mountedLoc.rank_);
+    }
+    return MMC_OK;
 }
 
 MmcMemObjMetaPtr MmcMetaManager::NewMemObjMeta(const std::string &key, const std::string &sessionId)
@@ -2395,15 +2479,14 @@ MmcMemObjMetaPtr MmcMetaManager::NewMemObjMeta(const std::string &key, const std
 
 bool MmcMetaManager::MergeRebuiltBlob(const std::string &key, const MmcMemBlobPtr &blobPtr)
 {
-    MmcMemObjMetaPtr objMeta;
-    if (metaContainer_->Get(key, objMeta) != MMC_OK) {
-        return false;
-    }
-    std::unique_lock<std::mutex> guard(objMeta->Mutex());
-    if (objMeta->AddBlob(blobPtr) != MMC_OK) {
-        globalAllocator_->Free(blobPtr);
-    }
-    return true;
+    // 合并必须在容器锁内原子完成：Get 返回的对象可能在加对象锁前被并发判空摘除，此后挂入的 blob
+    // 按 key 永远查不到且 allocator 空间泄漏。MutateIfPresent 在 shard→obj 锁序下保证两者不可分割
+    return metaContainer_->MutateIfPresent(key, [this, &blobPtr](MmcMemObjMetaPtr &objMeta) {
+        std::lock_guard<std::mutex> guard(objMeta->Mutex());
+        if (objMeta->AddBlob(blobPtr) != MMC_OK) {
+            globalAllocator_->Free(blobPtr);
+        }
+    }) == MMC_OK;
 }
 
 Result MmcMetaManager::RebuildBlob(const std::string &key, const MmcMemBlobDesc &desc,
@@ -2458,8 +2541,112 @@ Result MmcMetaManager::RebuildBlob(const std::string &key, const MmcMemBlobDesc 
 Result MmcMetaManager::RebuildMeta(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
                                    const SessionRebuildHints &sessionIds)
 {
-    for (const auto &[key, desc] : blobList) {
-        const auto ret = RebuildBlob(key, desc, sessionIds);
+    // 池共用的影响：分片并行重建与断链清理共用 shardLruThreadPool_，重建占满池时清理延迟排队（无死锁）
+    const uint32_t shardCount = metaContainer_ == nullptr ? 1U : metaContainer_->ShardCount();
+    if (blobList.size() < kRebuildMetaParallelMinEntries || shardCount < 2 || shardLruThreadPool_ == nullptr) {
+        return RebuildMetaSerial(blobList, sessionIds);
+    }
+    std::vector<std::vector<size_t>> shardBuckets(shardCount);
+    for (size_t index = 0; index < blobList.size(); index++) {
+        const size_t shardIndex = metaContainer_->ShardIndexOf(blobList[index].first);
+        if (shardIndex >= shardCount) {
+            return RebuildMetaSerial(blobList, sessionIds);
+        }
+        shardBuckets[shardIndex].push_back(index);
+    }
+    return RunShardRebuildInParallel(blobList, shardBuckets, sessionIds);
+}
+
+namespace {
+// RAII 兜底：分片任务按引用捕获提交者的栈变量，异常栈展开时已入队任务不得再触碰将销毁的栈帧
+class ShardTaskJoinGuard {
+public:
+    explicit ShardTaskJoinGuard(std::vector<std::pair<size_t, std::future<Result>>> &futures) : joined_(futures) {}
+
+    ~ShardTaskJoinGuard()
+    {
+        for (auto &entry : joined_) {
+            if (entry.second.valid()) {
+                entry.second.wait(); // wait 不抛出；已 get 过的 future 为 invalid，跳过
+            }
+        }
+    }
+
+private:
+    std::vector<std::pair<size_t, std::future<Result>>> &joined_;
+};
+} // namespace
+
+void MmcMetaManager::HarvestShardFutures(std::vector<std::pair<size_t, std::future<Result>>> &futures,
+                                         std::vector<Result> &shardResults)
+{
+    for (auto &entry : futures) {
+        try {
+            (void)entry.second.get();
+        } catch (const std::exception &e) {
+            MMC_LOG_WARN("RebuildMeta future get failed, shard=" << entry.first << ": " << e.what());
+            shardResults[entry.first] = MMC_ERROR;
+        } catch (...) {
+            shardResults[entry.first] = MMC_ERROR;
+        }
+    }
+}
+
+Result MmcMetaManager::RunShardRebuildInParallel(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                                 const std::vector<std::vector<size_t>> &shardBuckets,
+                                                 const SessionRebuildHints &sessionIds)
+{
+    std::vector<Result> shardResults(shardBuckets.size(), MMC_OK);
+    // shard 序号与 future 配对（异常按序号置错，见 HarvestShardFutures），RAII 守卫防栈展开 UAF
+    std::vector<std::pair<size_t, std::future<Result>>> futures;
+    futures.reserve(shardBuckets.size());
+    ShardTaskJoinGuard joinGuard(futures);
+    for (size_t shard = 0; shard < shardBuckets.size(); shard++) {
+        if (shardBuckets[shard].empty()) {
+            continue;
+        }
+        auto future = shardLruThreadPool_->Enqueue(
+            [this, &blobList, &shardBuckets, &shardResults, &sessionIds, shard]() -> Result {
+                try {
+                    shardResults[shard] = RebuildMetaShard(blobList, shardBuckets[shard], sessionIds);
+                } catch (const std::exception &e) {
+                    MMC_LOG_WARN("RebuildMeta shard task failed: " << e.what());
+                    shardResults[shard] = MMC_ERROR;
+                } catch (...) {
+                    shardResults[shard] = MMC_ERROR;
+                }
+                return shardResults[shard];
+            });
+        if (!future.valid()) {
+            // 线程池已停止（Enqueue 返回无效 future）：当前 shard 退化为调用线程串行执行
+            shardResults[shard] = RebuildMetaShard(blobList, shardBuckets[shard], sessionIds);
+            continue;
+        }
+        futures.emplace_back(shard, std::move(future));
+    }
+    HarvestShardFutures(futures, shardResults);
+    for (const Result shardResult : shardResults) {
+        if (shardResult != MMC_OK) {
+            return shardResult;
+        }
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaManager::RebuildMetaSerial(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                         const SessionRebuildHints &sessionIds)
+{
+    std::vector<size_t> indices(blobList.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    return RebuildMetaShard(blobList, indices, sessionIds);
+}
+
+Result MmcMetaManager::RebuildMetaShard(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                        const std::vector<size_t> &indices, const SessionRebuildHints &sessionIds)
+{
+    for (const size_t index : indices) {
+        const auto &[key, desc] = blobList[index];
+        const Result ret = RebuildBlob(key, desc, sessionIds);
         if (ret != MMC_OK) {
             return ret;
         }
@@ -3138,6 +3325,14 @@ Result MmcMetaManager::GetKeyCount(size_t &count)
     MMC_VALIDATE_RETURN(metaContainer_ != nullptr, "meta container not initialized! ", MMC_NOT_INITIALIZED);
 
     count = metaContainer_->GetKeyCount();
+    return MMC_OK;
+}
+
+Result MmcMetaManager::GetLruShardCount(uint32_t &count)
+{
+    MMC_VALIDATE_RETURN(metaContainer_ != nullptr, "meta container not initialized! ", MMC_NOT_INITIALIZED);
+
+    count = metaContainer_->ShardCount();
     return MMC_OK;
 }
 

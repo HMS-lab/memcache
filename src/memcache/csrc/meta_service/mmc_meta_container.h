@@ -126,6 +126,33 @@ public:
                                       std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
                                       MediaType mediaType, uint32_t yieldInterval = 0,
                                       uint32_t yieldDurationUs = 0) = 0;
+
+    // ===== 以下虚函数统一追加在类尾，保持既有派生类 vtable 前缀稳定 =====
+
+    // 容器实际分片数：分片并行重建（RebuildMeta）按 shard 分桶的依据；未分片实现恒为 1
+    virtual uint32_t ShardCount() const
+    {
+        return 1;
+    }
+
+    virtual size_t ShardIndexOf(const Key &key) const
+    {
+        (void)key;
+        return 0;
+    }
+
+    // 容器锁内对现存条目执行原位变更：存在则持锁调用 mutator 后返回 MMC_OK，不存在返回 MMC_UNMATCHED_KEY
+    //（调用方走插入路径）；mutator 按 shard→obj 锁序自持对象锁，消除「Get 返回后条目被并发摘除」的 ABA 窗口
+    // 默认实现非原子，仅供无内部锁容器的退化/测试实现使用
+    virtual Result MutateIfPresent(const Key &key, const std::function<void(Value &)> &mutator)
+    {
+        Value value;
+        if (Get(key, value) != MMC_OK) {
+            return MMC_UNMATCHED_KEY;
+        }
+        mutator(value);
+        return MMC_OK;
+    }
 };
 
 template<typename Key, typename Value>

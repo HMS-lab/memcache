@@ -232,6 +232,18 @@ public:
         return MMC_UNMATCHED_KEY;
     }
 
+    Result MutateIfPresent(const Key &key, const std::function<void(Value &)> &mutator) override
+    {
+        // 读锁与全部写路径（Erase*/Insert/清空）互斥，mutator 执行期间条目不会被摘除/替换
+        MmcReadGuard lockGuard(metaLock_);
+        auto iter = metaMap_.find(key);
+        if (iter == metaMap_.end()) {
+            return MMC_UNMATCHED_KEY;
+        }
+        mutator(iter->second.value_);
+        return MMC_OK;
+    }
+
     Result Erase(const Key &key) override
     {
         Value value;

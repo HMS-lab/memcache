@@ -60,6 +60,12 @@ public:
         return ShardOf(key).Get(key, value);
     }
 
+    Result MutateIfPresent(const Key &key, const std::function<void(Value &)> &mutator) override
+    {
+        // 原子性来自该 key 所属 shard 的内部锁（见 MmcMetaContainerLRU::MutateIfPresent）
+        return ShardOf(key).MutateIfPresent(key, mutator);
+    }
+
     Result Erase(const Key &key) override
     {
         return ShardOf(key).Erase(key);
@@ -114,6 +120,16 @@ public:
     void SetShardLruPool(MmcThreadPoolPtr pool) override
     {
         shardLruPool_ = std::move(pool);
+    }
+
+    uint32_t ShardCount() const override
+    {
+        return static_cast<uint32_t>(shards_.size());
+    }
+
+    size_t ShardIndexOf(const Key &key) const override
+    {
+        return ShardIndex(key);
     }
 
     void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) override

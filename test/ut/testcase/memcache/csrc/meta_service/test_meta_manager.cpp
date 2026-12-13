@@ -74,6 +74,15 @@ protected:
     {
         return mgr->threadPool_;
     }
+    static auto &ShardLruThreadPool(MmcRef<MmcMetaManager> &mgr)
+    {
+        return mgr->shardLruThreadPool_;
+    }
+    static Result RebuildMeta(MmcRef<MmcMetaManager> &mgr,
+                              std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList)
+    {
+        return mgr->RebuildMeta(blobList);
+    }
     // 桥接调用私有方法 ForceEvictForFragmentation（同步执行，返回释放的 key 个数）
     static size_t ForceEvictForFragmentation(MmcRef<MmcMetaManager> &mgr, MediaType media,
                                              const std::vector<uint32_t> &fragmentedRanks, uint64_t wantAllocSize)
@@ -161,6 +170,99 @@ TEST_F(TestMmcMetaManager, Init)
     std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
     metaMng->Mount(loc, locInfo, blobMap);
     ASSERT_TRUE(metaMng != nullptr);
+    metaMng->Stop();
+}
+
+TEST_F(TestMmcMetaManager, RebuildMetaParallelMatchesSerialResult)
+{
+    constexpr uint32_t shardCount = 16U;
+    constexpr size_t keyCount = 8192U;
+    constexpr uint64_t blobSize = 4096U;
+    constexpr size_t sampleStep = 1024U;
+    MmcRef<MmcMetaManager> metaMng =
+        MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U, MmcMetaExtConfig{}, 0U, 100U, shardCount, MetaLruType::SHARDED_LRU);
+    ASSERT_EQ(metaMng->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.reserve(keyCount);
+    for (size_t i = 0; i < keyCount; i++) {
+        blobList.emplace_back("parallel_rebuild_key_" + std::to_string(i),
+                              MmcMemBlobDesc{0, i * blobSize, blobSize, MEDIA_DRAM});
+    }
+    ASSERT_EQ(RebuildMeta(metaMng, blobList), MMC_OK);
+    EXPECT_EQ(MetaContainer(metaMng)->GetKeyCount(), keyCount);
+    MmcMemObjMetaPtr objMeta;
+    for (size_t i = 0; i < keyCount; i += sampleStep) {
+        EXPECT_EQ(MetaContainer(metaMng)->Get("parallel_rebuild_key_" + std::to_string(i), objMeta), MMC_OK);
+    }
+    metaMng->Stop();
+}
+
+TEST_F(TestMmcMetaManager, RebuildMetaParallelDeduplicatesSameKeyAcrossMedia)
+{
+    constexpr uint32_t shardCount = 16U;
+    constexpr size_t keyCount = 2000U;
+    constexpr size_t blobsPerKey = 3U;
+    constexpr uint64_t blobSize = 4096U;
+    MmcRef<MmcMetaManager> metaMng =
+        MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U, MmcMetaExtConfig{}, 0U, 100U, shardCount, MetaLruType::SHARDED_LRU);
+    ASSERT_EQ(metaMng->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.reserve(keyCount * blobsPerKey);
+    for (size_t i = 0; i < keyCount; i++) {
+        const std::string key = "dedup_rebuild_key_" + std::to_string(i);
+        blobList.emplace_back(key, MmcMemBlobDesc{0, i * blobSize, blobSize, MEDIA_HBM});
+        blobList.emplace_back(key, MmcMemBlobDesc{0, keyCount * blobSize + i * blobSize, blobSize, MEDIA_DRAM});
+        blobList.emplace_back(key, MmcMemBlobDesc{0, keyCount * blobSize * 2U + i * blobSize, blobSize, MEDIA_SSD});
+    }
+    ASSERT_EQ(RebuildMeta(metaMng, blobList), MMC_OK);
+    EXPECT_EQ(MetaContainer(metaMng)->GetKeyCount(), keyCount);
+
+    MmcMemObjMetaPtr objMeta;
+    ASSERT_EQ(MetaContainer(metaMng)->Get("dedup_rebuild_key_0", objMeta), MMC_OK);
+    EXPECT_EQ(objMeta->GetBlobs(nullptr).size(), blobsPerKey);
+    metaMng->Stop();
+}
+
+TEST_F(TestMmcMetaManager, RebuildMetaSmallListUsesSerialPath)
+{
+    constexpr uint32_t shardCount = 16U;
+    constexpr size_t keyCount = 100U;
+    constexpr uint64_t blobSize = 4096U;
+    MmcRef<MmcMetaManager> metaMng =
+        MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U, MmcMetaExtConfig{}, 0U, 100U, shardCount, MetaLruType::SHARDED_LRU);
+    ASSERT_EQ(metaMng->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.reserve(keyCount);
+    for (size_t i = 0; i < keyCount; i++) {
+        blobList.emplace_back("serial_rebuild_key_" + std::to_string(i),
+                              MmcMemBlobDesc{0, i * blobSize, blobSize, MEDIA_DRAM});
+    }
+    ASSERT_EQ(RebuildMeta(metaMng, blobList), MMC_OK);
+    EXPECT_EQ(MetaContainer(metaMng)->GetKeyCount(), keyCount);
+    metaMng->Stop();
+}
+
+TEST_F(TestMmcMetaManager, RebuildMetaFallsBackToCallerThreadWhenPoolStopped)
+{
+    constexpr uint32_t shardCount = 16U;
+    constexpr size_t keyCount = 8192U;
+    constexpr uint64_t blobSize = 4096U;
+    MmcRef<MmcMetaManager> metaMng =
+        MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U, MmcMetaExtConfig{}, 0U, 100U, shardCount, MetaLruType::SHARDED_LRU);
+    ASSERT_EQ(metaMng->Start(), MMC_OK);
+    ShardLruThreadPool(metaMng)->Destroy();
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.reserve(keyCount);
+    for (size_t i = 0; i < keyCount; i++) {
+        blobList.emplace_back("fallback_rebuild_key_" + std::to_string(i),
+                              MmcMemBlobDesc{0, i * blobSize, blobSize, MEDIA_DRAM});
+    }
+    ASSERT_EQ(RebuildMeta(metaMng, blobList), MMC_OK);
+    EXPECT_EQ(MetaContainer(metaMng)->GetKeyCount(), keyCount);
     metaMng->Stop();
 }
 
@@ -519,6 +621,84 @@ TEST_F(TestMmcMetaManager, StorageSeparationIsResolvedBySuccessfulStorageMount)
         EXPECT_EQ(manager->IsSsdMetadataSeparated(), separated);
         manager->Stop();
     }
+}
+
+// 场景：分离模式已被首个存储注册解析后，另一 rank 绕过 BmRegister 预检以非分离模式 Mount（两冲突模式同时通过预检）
+// 预期：Mount 整体失败 MMC_INVALID_PARAM 并完整回滚，SSD blob 元数据被清理、容器键数归零、集群模式保持分离
+TEST_F(TestMmcMetaManager, ConflictingSeparationModeRollbackCleansAllBlobs)
+{
+    constexpr uint32_t firstRank = 3;
+    constexpr uint32_t secondRank = 4;
+    constexpr uint64_t firstGva = 4096;
+    constexpr uint64_t secondGva = 8192;
+    auto manager = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    std::vector<MmcLocation> firstLocs{{firstRank, MEDIA_DRAM}};
+    std::vector<MmcLocalMemlInitInfo> firstInfos{{firstGva, SIZE_32K}};
+    ASSERT_EQ(manager->Mount(firstLocs, firstInfos, blobs, StorageOptions{true, true}), MMC_OK);
+    EXPECT_TRUE(manager->IsSsdAvailable(firstRank));
+    EXPECT_TRUE(manager->IsSsdMetadataSeparated());
+
+    MmcMemBlobDesc dramDesc;
+    dramDesc.rank_ = secondRank;
+    dramDesc.mediaType_ = MEDIA_DRAM;
+    dramDesc.gva_ = secondGva;
+    dramDesc.size_ = SIZE_32K;
+    dramDesc.allocSize_ = SIZE_32K;
+    dramDesc.state_ = READABLE;
+    blobs.emplace_back("conflicting_mode_dram_blob", dramDesc);
+    MmcMemBlobDesc ssdDesc;
+    ssdDesc.rank_ = secondRank;
+    ssdDesc.mediaType_ = MEDIA_SSD;
+    ssdDesc.gva_ = 0;
+    ssdDesc.size_ = SIZE_32K;
+    ssdDesc.allocSize_ = 0;
+    ssdDesc.state_ = READABLE;
+    blobs.emplace_back("conflicting_mode_ssd_blob", ssdDesc);
+    std::vector<MmcLocation> secondLocs{{secondRank, MEDIA_DRAM}};
+    std::vector<MmcLocalMemlInitInfo> secondInfos{{secondGva, SIZE_32K}};
+    EXPECT_EQ(manager->Mount(secondLocs, secondInfos, blobs, StorageOptions{true, false}), MMC_INVALID_PARAM);
+
+    MmcMemObjMetaPtr objMeta;
+    EXPECT_NE(MetaContainer(manager)->Get("conflicting_mode_ssd_blob", objMeta), MMC_OK);
+    EXPECT_NE(MetaContainer(manager)->Get("conflicting_mode_dram_blob", objMeta), MMC_OK);
+    size_t keyCount = 1; // 非 0 初值，验证回滚后确实归零
+    EXPECT_EQ(manager->GetKeyCount(keyCount), MMC_OK);
+    EXPECT_EQ(keyCount, 0U);
+    EXPECT_FALSE(manager->IsSsdAvailable(secondRank));
+    EXPECT_EQ(manager->ValidateSsdMetadataSeparation(false), MMC_INVALID_PARAM);
+    EXPECT_EQ(manager->ValidateSsdMetadataSeparation(true), MMC_OK);
+
+    ASSERT_EQ(manager->Unmount(firstLocs.front()), MMC_OK);
+    manager->Stop();
+}
+
+// 场景：Mount 收到 locs 为空但 blobList 非空的畸形输入；预期：返回 MMC_INVALID_PARAM，不触发重建，无任何插入与副作用
+TEST_F(TestMmcMetaManager, MountEmptyLocsWithBlobsIsRejected)
+{
+    constexpr uint32_t orphanRank = 5;
+    constexpr uint64_t gva = 4096;
+    auto manager = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(manager->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobs;
+    MmcMemBlobDesc desc;
+    desc.rank_ = orphanRank;
+    desc.mediaType_ = MEDIA_DRAM;
+    desc.gva_ = gva;
+    desc.size_ = SIZE_32K;
+    desc.allocSize_ = SIZE_32K;
+    desc.state_ = READABLE;
+    blobs.emplace_back("orphan_blob_without_allocator", desc);
+
+    EXPECT_EQ(manager->Mount({}, {}, blobs, StorageOptions{}), MMC_INVALID_PARAM);
+    size_t keyCount = 1; // 非 0 初值，验证拒绝后确实无插入
+    EXPECT_EQ(manager->GetKeyCount(keyCount), MMC_OK);
+    EXPECT_EQ(keyCount, 0U);
+    EXPECT_FALSE(manager->IsSsdAvailable(orphanRank));
+    manager->Stop();
 }
 
 TEST_F(TestMmcMetaManager, FileRouteReturnsOwnersSlot)
@@ -3462,6 +3642,57 @@ TEST_F(TestMmcMetaManager, StopWaitsForCoordinatorsAndIndependentDrainWorkers)
     stopped.get();
     EXPECT_EQ(entered.load(), METAMGR_POOL_BASE);
     EXPECT_FALSE(DrainThreadPool(mgr)->Enqueue([]() {}).valid());
+}
+
+// 验证多 loc Mount 的重建去重：HBM/DRAM/SSD 三介质 desc 经单次 RebuildMeta 重建后，每 (key, desc) 恰好 1 个 blob
+TEST_F(TestMmcMetaManager, MountLocsRebuildsEachDescExactlyOnce)
+{
+    constexpr uint32_t rank = 3U;
+    constexpr uint64_t blobSize = 4096U;
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(mgr->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.emplace_back("mount_all_key_0", MmcMemBlobDesc{rank, 0U, blobSize, MEDIA_HBM});
+    blobList.emplace_back("mount_all_key_0", MmcMemBlobDesc{rank, 32U * blobSize, blobSize, MEDIA_DRAM});
+    blobList.emplace_back("mount_all_key_0", MmcMemBlobDesc{rank, 64U * blobSize, blobSize, MEDIA_SSD});
+    blobList.emplace_back("mount_all_key_1", MmcMemBlobDesc{rank, blobSize, blobSize, MEDIA_HBM});
+    blobList.emplace_back("mount_all_key_1", MmcMemBlobDesc{rank, 33U * blobSize, blobSize, MEDIA_DRAM});
+    ASSERT_EQ(mgr->Mount({{rank, MEDIA_HBM}, {rank, MEDIA_DRAM}},
+                         {{0U, 32U * blobSize}, {32U * blobSize, 32U * blobSize}}, blobList, StorageOptions{}, false),
+              MMC_OK);
+
+    ASSERT_EQ(MetaContainer(mgr)->GetKeyCount(), 2U);
+    MmcMemObjMetaPtr objMeta;
+    ASSERT_EQ(MetaContainer(mgr)->Get("mount_all_key_0", objMeta), MMC_OK);
+    EXPECT_EQ(objMeta->NumBlobs(), 3U);
+    ASSERT_EQ(MetaContainer(mgr)->Get("mount_all_key_1", objMeta), MMC_OK);
+    EXPECT_EQ(objMeta->NumBlobs(), 2U);
+    mgr->Stop();
+}
+
+// 验证重建前剔除无效 desc：DRAM desc 的 GVA 超出 allocator 容量时由 BuildFromBlobs 在重建前 erase，不留 stale blob
+TEST_F(TestMmcMetaManager, MountLocsSkipsInvalidDescBeforeRebuild)
+{
+    constexpr uint32_t rank = 5U;
+    constexpr uint64_t blobSize = 4096U;
+    constexpr uint64_t dramCapacity = 32U * blobSize;
+    MmcRef<MmcMetaManager> mgr = MmcMakeRef<MmcMetaManager>(2000U, 70U, 60U);
+    ASSERT_EQ(mgr->Start(), MMC_OK);
+
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobList;
+    blobList.emplace_back("mount_invalid_key_0", MmcMemBlobDesc{rank, 0U, blobSize, MEDIA_HBM});
+    // 非法 DRAM desc：gva 超出 DRAM allocator 容量，BuildFromBlobs 校验失败后从 blobList 剔除
+    blobList.emplace_back("mount_invalid_key_0", MmcMemBlobDesc{rank, 64U * dramCapacity, blobSize, MEDIA_DRAM});
+    ASSERT_EQ(mgr->Mount({{rank, MEDIA_HBM}, {rank, MEDIA_DRAM}}, {{0U, dramCapacity}, {32U * blobSize, dramCapacity}},
+                         blobList, StorageOptions{}, false),
+              MMC_OK);
+
+    MmcMemObjMetaPtr objMeta;
+    ASSERT_EQ(MetaContainer(mgr)->Get("mount_invalid_key_0", objMeta), MMC_OK);
+    // 仅剩有效 HBM blob：无效 DRAM desc 已在重建前剔除，不进 meta
+    EXPECT_EQ(objMeta->NumBlobs(), 1U);
+    mgr->Stop();
 }
 
 } // namespace mmc
