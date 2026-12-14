@@ -307,7 +307,61 @@ void RunTraceBatchBoundaryTest()
     }
 }
 
-// The next request can run during a pending K write. A failed V allocation still requires releasing K.
+// A drained client keeps its totals but leaves the active count. Each worker contributes once to the snapshot.
+void RunClientSnapshotTest()
+{
+    constexpr int clients = 2;
+    constexpr int workers = 2;
+    constexpr uint64_t objectBytes = 4096;
+    constexpr double fastUs = 10;
+    constexpr double slowUs = 30;
+    BenchConfig cfg;
+    cfg.processCount = clients;
+    cfg.threadCount = workers;
+    SharedResults shared{};
+    bench::QueueDepthMonitor monitor(clients, workers);
+    Check(monitor.Valid());
+    auto &first = monitor.Slot(0, 0).metrics;
+    auto &second = monitor.Slot(0, 1).metrics;
+    auto stats = std::make_unique<ThreadStats>();
+    stats->metrics = &first;
+    stats->RecordResponse(kOpGet, fastUs);
+    Check(!stats->CheckUpdates({MMC_OK, MMC_ERROR}, objectBytes));
+    second.Commit(objectBytes);
+    bench::LatencyHistogram slow;
+    slow.Record(slowUs);
+    second.timing[kOpGet].Publish(slow);
+    for (size_t i = 0; i <= bench::kRecentRequests; ++i) {
+        first.Submit(bench::RequestKind::GET, objectBytes);
+    }
+    second.Submit(bench::RequestKind::PUT, objectBytes);
+    {
+        bench::ActiveClient running(shared.activeClients, 0);
+        {
+            bench::ActiveClient other(shared.activeClients, 1);
+            Check(BuildClientMetrics(cfg, shared, monitor).find("memcache_bench_active_clients 2\n") == 0);
+        }
+        const auto text = BuildClientMetrics(cfg, shared, monitor);
+        const auto has = [&](const std::string &line) { return text.find(line + "\n") != std::string::npos; };
+        Check(has("memcache_bench_active_clients 1"));
+        Check(has("memcache_bench_client_active{client=\"1\"} 0"));
+        Check(has("memcache_bench_written_bytes_total{client=\"0\"} " + std::to_string(workers * objectBytes)));
+        Check(has("memcache_bench_requests_total{client=\"0\"} " + std::to_string(bench::kRecentRequests + workers)));
+        Check(has("memcache_bench_rpc_count{client=\"0\",operation=\"get\"} 2"));
+        Check(has("memcache_bench_rpc_duration_nanoseconds_sum{client=\"0\",operation=\"get\"} 40000"));
+        Check(has("memcache_bench_rpc_duration_nanoseconds_max{client=\"0\",operation=\"get\"} 30000"));
+        Check(text.find("memcache_bench_conversation") == std::string::npos);
+        size_t rows = 0;
+        std::istringstream input(text);
+        for (std::string line; std::getline(input, line);) {
+            rows += line.find("field=\"time_us\"") != std::string::npos;
+        }
+        Check(rows == bench::kRecentRequests);
+    }
+    Check(BuildClientMetrics(cfg, shared, monitor).find("memcache_bench_active_clients 0\n") == 0);
+}
+
+// Credit the committed K despite a failed V allocation. An aborted K and queued suffix must add no bytes.
 void RunTracePartialAllocTest()
 {
     BenchConfig config;
@@ -343,6 +397,8 @@ void RunTracePartialAllocTest()
         bench::AsyncTransportTest::Reply(transport, seq, reply.String());
         return MMC_OK;
     });
+    bench::WorkerMetrics metrics;
+    stats->metrics = &metrics;
     TraceWriteQueue writes;
     writes.Enqueue({"trace:0:", {1}, pageBytes}, 0);
     writes.Advance(client, 0);
@@ -350,7 +406,8 @@ void RunTracePartialAllocTest()
     writes.Advance(client, 0);
     Check(writes.NextEvent() == TraceClock::time_point::max());
     const bench::TraceRequest request{{1}, pageBytes, 0, 0, 0};
-    TraceSession session(0, {request, request});
+    ReplayProgress progress;
+    TraceSession session(0, {request, request}, &progress);
     const auto advance = [&] { return session.Advance(client, writes, config.trace, *stats); };
     Check(advance().has_value());  // First request probes L3.
     Check(advance().has_value());  // Miss starts prefill.
@@ -359,6 +416,7 @@ void RunTracePartialAllocTest()
     const auto deadline = writes.NextEvent();
     Check(writes.HoldsLeases());
     Check(advance().has_value());  // Finish decode.
+    Check(progress.slots.front().completed.load() == 1 && progress.completed.load() == 0);
     Check(advance().has_value());  // Second request probes L3.
     Check(advance().has_value());
     Check(advance().has_value());  // Its suffix joins the same queue.
@@ -369,6 +427,13 @@ void RunTracePartialAllocTest()
     writes.Abort(client);
     Check(actions == std::vector<BlobActionResult>{MMC_WRITE_OK, MMC_WRITE_FAIL});
     Check(stats->failureCount[kOpPut] == actions.size());
+    Check(progress.slots.front().number.load() == 0 && progress.completed.load() == 1);
+    Check(metrics.submitted.load() == requestCount && metrics.submittedBytes.load() == requestCount * pageBytes);
+    Check(metrics.writtenBytes.load() == pageBytes / bench::kTraceKeysPerPage);
+    std::vector<bench::Submission> items;
+    metrics.recent[1].Collect(items);
+    Check(items.size() == 1 && items.front().timeUs > 0 && items.front().bytes == pageBytes);
+    Check(items.front().conversation == 1 && items.front().request == requestCount);
 }
 
 // Losing V during GET stops reuse before its page. Release every lease and write only the missing components.
@@ -466,7 +531,7 @@ void RunTracePrefixRaceTest()
     Check(opcodes == expected && stats->successCount[kOpPut] == 1);
 }
 
-// Both conversations finish decode independently. Drain their two-batch backups in FIFO order, one lease batch at once.
+// Both conversations appear at admission and finish decode independently. Their FIFO writes add exactly four pages.
 void RunConcurrentTraceReplayTest()
 {
     const int fd = memfd_create("trace-replay-test", MFD_CLOEXEC);
@@ -488,6 +553,8 @@ void RunConcurrentTraceReplayTest()
     config.trace.modelPageBytes.emplace("test", pageBytes);
     bench::IndexTraces(config.trace, pageBytes);
 
+    ReplayProgress progress;
+    bench::WorkerMetrics metrics;
     std::vector<std::string> started;
     std::vector<std::string> writeProbes;
     std::vector<std::string> leased;
@@ -499,6 +566,13 @@ void RunConcurrentTraceReplayTest()
             BatchIsExistRequest request;
             Check(leased.empty());
             Check(DecodeResponse(bytes, request) && request.keys_.size() == bench::kTraceKeysPerPage);
+            if (started.empty()) {
+                std::ostringstream snapshot;
+                AppendReplayMetrics(snapshot, "client=\"0\"", progress, traceCount);
+                const auto text = snapshot.str();
+                Check(text.find("memcache_bench_conversations_active{client=\"0\"} 2\n") != std::string::npos);
+                Check(text.find("field=\"requests\"} 1\n") != std::string::npos);
+            }
             auto &probes = started.size() < traceCount ? started : writeProbes;
             probes.push_back(request.keys_.front());
             BatchIsExistResponse({MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY}).Serialize(reply);
@@ -525,7 +599,10 @@ void RunConcurrentTraceReplayTest()
         bench::AsyncTransportTest::Reply(transport, seq, reply.String());
         return MMC_OK;
     });
-    Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr));
+    stats->metrics = &metrics;
+    Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr, &progress));
+    Check(progress.completed.load() == traceCount && metrics.submitted.load() == traceCount);
+    Check(metrics.writtenBytes.load() == traceCount * pagesPerTrace * pageBytes);
     close(fd);
     Check(started.size() == traceCount && stats->replayedRequests == traceCount);
     Check(leased.empty() && writeProbes.size() == traceCount * pagesPerTrace);
@@ -549,6 +626,7 @@ int main()
     RunTraceReaderTest();
     RunTraceOrderTest();
     RunTraceBatchBoundaryTest();
+    RunClientSnapshotTest();
     RunTracePartialAllocTest();
     RunTracePrefixRaceTest();
     RunConcurrentTraceReplayTest();
@@ -692,7 +770,12 @@ int main()
     batches.putPercent = allPut;
     batches.minBatch = batches.maxBatch = testBatchSize;
     auto batchStats = std::make_unique<ThreadStats>();
+    bench::WorkerMetrics batchMetrics;
+    batchStats->metrics = &batchMetrics;
     Worker(partial, batches, *batchStats, 0, 0);
+    Check(batchMetrics.submitted.load() == testOperations);
+    Check(batchMetrics.submittedBytes.load() == testBatchSize * testOperations * batches.blobSize);
+    Check(batchMetrics.writtenBytes.load() == testOperations * batches.blobSize);
     Check(batchUpdates == testOperations && batchStats->failureCount[kOpPut] == testOperations);
     Check(batchStats->failureCount[kOpAlloc] == testOperations && batchStats->successCount[kOpUpdate] == testOperations);
 

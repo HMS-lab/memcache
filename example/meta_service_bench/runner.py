@@ -665,6 +665,8 @@ def parse_async_report(output):
             keys = ("success", "fail", "transport_failures", "timeouts")
             for key, value in zip(keys, match.groups()[1:]):
                 results[f"{op}_{key}"] = int(value)
+        elif match := re.match(r"Written bytes: (\d+)$", line):
+            results["written_bytes"] = int(match.group(1))
         elif match := re.match(r"Logical Put: success=(\d+) fail=(\d+)", line):
             results["logical_put_success"] = int(match.group(1))
             results["logical_put_fail"] = int(match.group(2))

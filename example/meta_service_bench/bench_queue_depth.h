@@ -27,6 +27,8 @@
 #include <sys/mman.h>
 #include <thread>
 
+#include "bench_client_metrics.h"
+
 namespace bench {
 constexpr size_t kQueueDepthCacheLineBytes = 64;
 constexpr int kQueueDepthColumnWidth = 12;
@@ -36,6 +38,7 @@ constexpr int kQueueDepthHeaderLines = 2;
 // Independent cache lines keep workers from contending when publishing their own depth.
 struct alignas(kQueueDepthCacheLineBytes) QueueDepthSlot {
     std::atomic<uint32_t> depth{0};
+    WorkerMetrics metrics;
 };
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "Shared depth counters must be lock-free");
 
@@ -67,9 +70,14 @@ public:
         return slots_ != nullptr;
     }
 
+    QueueDepthSlot &Slot(int process, int worker)
+    {
+        return slots_[static_cast<size_t>(process) * workers_ + worker];
+    }
+
     std::atomic<uint32_t> *Counter(int process, int worker)
     {
-        return &slots_[static_cast<size_t>(process) * workers_ + worker].depth;
+        return &Slot(process, worker).depth;
     }
 
     void Start()

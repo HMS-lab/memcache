@@ -53,6 +53,46 @@ Runner tests use PyYAML to validate workload examples and fake processes to chec
 python3 -B example/meta_service_bench/runner_test.py
 ```
 
+## Grafana dashboard for benchmark clients
+
+Import [bench_clients_dashboard.json](bench_clients_dashboard.json) in Grafana. Select the Prometheus
+data source, job and instance that scrape the **benchmark** at `http://<benchmark-host>:16180/metrics`.
+If that target already supplies the MetaService panels, the same scrape supplies the client panels
+after rebuilding the benchmark. No runner options or extra exporters are needed. The endpoint
+is available while the benchmark's MetaService is running. To check it locally during a run, use
+
+```bash
+curl -fsS http://127.0.0.1:16180/metrics | grep '^memcache_bench_'
+```
+
+Start with a 1–5 second Prometheus scrape interval for replay. The dashboard refreshes every 5 seconds.
+`--metrics-interval-ms` controls the coordinator's own polling only. Short runs can finish between
+scrapes. To inspect an earlier run, set the dashboard end time to a successful scrape within that run.
+
+The overview covers the whole instance. **Active clients** counts processes inside their measured
+workload at scrape time, including replay waits and the final write drain. Warmup and the teardown
+barrier are excluded. The **Client details** selector defaults to all ranks in the run (up to 32).
+Each rank gets a separate row and retains its totals after it drains. Reload after changing the
+process count to refresh the list.
+
+| Panel | Meaning |
+|---|---|
+| Submission timeline and latest submissions | One accepted synthetic Put/Get batch or one replay model request. The client records wall-clock time and logical size. Synthetic size is keys × blob size. Replay size is full prompt pages × model page bytes, including hits. |
+| Written | Simulated bytes acknowledged by successful write updates. Each successful object counts even in a partially failed batch. Reads, warmup, skipped objects and aborted transfers contribute zero. The benchmark copies no payload. |
+| Current conversations | For `reply-traces`, each active conversation shows its one-based JSONL record number and completed decodes / total requests. Idle gaps keep the conversation active. |
+| Conversations done / total | A conversation finishes at the last decode. Queued writes can still be draining. Each client visits the entire file, so the overview counts one visit per client per record. |
+| RPC round-trip latency | Cumulative mean and maximum by stage across the client's workers. Workers publish the existing sample count, sum and maximum with three atomic stores per timed reply. The dashboard computes a weighted mean. Exact percentiles remain in the final pooled report. |
+
+Each scrape captures up to **16 recent submissions per client**. The timeline plots observed sizes at
+their submission times. Zoom in to query more frequent snapshots. Bursts can overwrite entries between
+scrapes, and identical points can overlap. Request and byte counters cover the whole measured run.
+Use the final report's `Written bytes` or the runner's `written_bytes` for the ending total.
+
+The live buffer uses fixed slots. Timestamps, sizes and conversation numbers are sample values,
+so Prometheus series counts stay bounded as the run grows. Timeline recording adds one wall-clock
+read and shared-memory stores per logical request. Scraping adds aggregation and formatting work
+to the benchmark's HTTP server. Measure the effect on the target host before comparing close results.
+
 ## Replay SemiAnalysis JSONL traces
 
 From the benchmark directory, set the binary and trace paths in [config.trace.example.yml](config.trace.example.yml)

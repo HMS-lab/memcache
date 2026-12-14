@@ -48,6 +48,7 @@
 #include <array>
 #include <atomic>
 #include <arpa/inet.h>
+#include <bitset>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -63,6 +64,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <map>
 #include <memory>
@@ -87,6 +89,7 @@
 #include <vector>
 
 #include "bench_async_transport.h"
+#include "bench_client_metrics.h"
 #include "bench_latency.h"
 #include "bench_net_worker_stats.h"
 #include "bench_process_barrier.h"
@@ -224,7 +227,15 @@ inline const char *NumaMemPolicyName(NumaMemPolicy policy)
     }
 }
 
-enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpReadFinish, kOpExists, kOpTypeCount };
+using bench::OpType;
+using bench::kOpPut;
+using bench::kOpGet;
+using bench::kOpAlloc;
+using bench::kOpUpdate;
+using bench::kOpReadFinish;
+using bench::kOpExists;
+using bench::kOpTypeCount;
+using bench::kTimedOperations;
 
 inline const char *OpTypeName(OpType t)
 {
@@ -583,7 +594,6 @@ void SetProcessName(const std::string &name, char *processTitle, size_t processT
 
 using bench::LatencyHistogram;
 
-constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish, kOpExists};
 using SampleFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
 
 struct ReadKeyCounts {
@@ -600,6 +610,25 @@ struct ReadKeyCounts {
 };
 
 struct ThreadStats {
+    bench::WorkerMetrics *metrics = nullptr;
+
+    void RecordResponse(OpType type, double us)
+    {
+        histogram[type].Record(us);
+        if (metrics != nullptr) {
+            metrics->timing[type].Publish(histogram[type]);
+        }
+    }
+
+    bool CheckUpdates(const std::vector<Result> &results, uint64_t objectBytes)
+    {
+        const auto successful = static_cast<size_t>(std::count(results.begin(), results.end(), MMC_OK));
+        if (metrics != nullptr && objectBytes != 0) {
+            metrics->Commit(successful * objectBytes);
+        }
+        return successful == results.size();
+    }
+
     ReadKeyCounts readKeys;
     uint64_t replayedRequests = 0;
     ThreadStats()
@@ -629,6 +658,7 @@ struct ProcessResult {
     int valid;
     ReadKeyCounts readKeys;
     uint64_t replayedRequests;
+    uint64_t writtenBytes;
     PerOpResult ops[kOpTypeCount];
     double durationSec;
     int padding[8];
@@ -641,7 +671,23 @@ struct MetaServiceReport {
     uint16_t tcpWorkerCount;
 };
 
+struct ReplayProgress {
+    std::atomic<uint64_t> completed{0};
+    std::array<bench::ConversationSlot, bench::kMaxActiveTraces> slots;
+
+    bench::ConversationSlot &Admit(size_t index, size_t requests)
+    {
+        // The replay scheduler admits a session only when a slot is free.
+        auto slot = std::find_if(slots.begin(), slots.end(), [](const auto &item) { return item.number.load() == 0; });
+        slot->Admit(index, requests);
+        return *slot;
+    }
+};
+
 struct SharedResults {
+    static_assert(kMaxProcessCount <= std::numeric_limits<uint32_t>::digits);
+    std::atomic<uint32_t> activeClients{0};
+    ReplayProgress replay[kMaxProcessCount];
     MetaServiceReport metaService;
     ProcessResult clients[kMaxProcessCount];
 };
@@ -847,7 +893,9 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     double duration = 0;
     ReadKeyCounts readKeys;
     uint64_t replayedRequests = 0;
+    uint64_t writtenBytes = 0;
     for (const auto &process : results) {
+        writtenBytes += process.writtenBytes;
         readKeys.Add(process.readKeys);
         replayedRequests += process.replayedRequests;
         duration = std::max(duration, process.durationSec);
@@ -865,15 +913,6 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     constexpr int valueColumnWidth = 12;
     constexpr int metricColumnCount = 8;
     constexpr int latencyPrecision = 2;
-    auto operationName = [](OpType type) {
-        switch (type) {
-            case kOpAlloc: return "put-alloc";
-            case kOpUpdate: return "put-update";
-            case kOpReadFinish: return "get-finish";
-            case kOpExists: return "exists";
-            default: return "get";
-        }
-    };
     auto printTable = [&](LatencyHistogram (&samples)[kOpTypeCount], const char *title) {
         const auto savedFlags = std::cout.flags();
         const auto savedPrecision = std::cout.precision();
@@ -888,7 +927,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
         for (auto type : kTimedOperations) {
             if (type == kOpExists && cfg.trace.path.empty()) continue;
             const auto histogram = samples[type].Summarize();
-            std::cout << std::left << std::setw(operationColumnWidth) << operationName(type)
+            std::cout << std::left << std::setw(operationColumnWidth) << bench::kOperationNames[type]
                       << std::right << std::setw(valueColumnWidth) << histogram.count
                       << std::setw(valueColumnWidth) << histogram.avgUs
                       << std::setw(valueColumnWidth) << histogram.p50Us
@@ -904,10 +943,10 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     printTable(latencies.histogram, "Client-observed RPC round-trip latency (us = microseconds)");
     printTable(latencies.submission, "Submission duration (us = microseconds; overlaps RPC latency)");
     std::cout << "\nLogical Put: success=" << total[kOpPut].successCount << " fail=" << total[kOpPut].failureCount
-              << "\nRPC outcomes:\n";
+              << "\nWritten bytes: " << writtenBytes << "\nRPC outcomes:\n";
     for (auto type : kTimedOperations) {
         if (type == kOpExists && cfg.trace.path.empty()) continue;
-        std::cout << "  " << operationName(type) << ": success=" << total[type].successCount
+        std::cout << "  " << bench::kOperationNames[type] << ": success=" << total[type].successCount
                   << " fail=" << total[type].failureCount << " transport failures=" << total[type].transportFailures
                   << " timeouts=" << total[type].timeouts << "\n";
     }
@@ -1246,6 +1285,10 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
         double end = 0;
         int result = transport.Send(sequence, request.msgId, bytes, entry.start, end);
         stats.submission[entry.stage].Record(end - entry.start);
+        if (result == MMC_OK && stats.metrics != nullptr && (entry.stage == kOpAlloc || entry.stage == kOpGet)) {
+            stats.metrics->Submit(entry.put ? bench::RequestKind::PUT : bench::RequestKind::GET,
+                                  entry.keys.size() * cfg.blobSize);
+        }
         if (result != MMC_OK) {
             transport.Cancel(sequence);
             queue.Push({sequence, end, result, {}});
@@ -1303,15 +1346,21 @@ void RunWorkload(bench::AsyncTransport &transport, const BenchConfig &cfg, const
             bool ok = completion.result == MMC_OK && !completion.bytes.empty();
             BatchUpdateRequest update;
             if (ok) {
-                stats.histogram[operation.stage].Record(completion.arrival - operation.start);
+                stats.RecordResponse(operation.stage, completion.arrival - operation.start);
                 if (operation.stage == kOpUpdate || operation.stage == kOpReadFinish) {
                     if (operation.batch || operation.stage == kOpReadFinish) {
                         BatchUpdateResponse response;
-                        ok = DecodeResponse(completion.bytes, response) && response.results_.size() == operation.updateCount &&
-                            std::all_of(response.results_.begin(), response.results_.end(), [](Result r) { return r == MMC_OK; });
+                        ok = DecodeResponse(completion.bytes, response) &&
+                             response.results_.size() == operation.updateCount;
+                        if (ok) {
+                            ok = stats.CheckUpdates(response.results_, operation.stage == kOpUpdate ? cfg.blobSize : 0);
+                        }
                     } else {
                         Response response;
                         ok = DecodeResponse(completion.bytes, response) && response.ret_ == MMC_OK;
+                        if (ok && stats.metrics != nullptr) {
+                            stats.metrics->Commit(cfg.blobSize);
+                        }
                     }
                 } else {
                     BatchAllocResponse response;
@@ -1391,6 +1440,7 @@ struct TracePages {
 
 struct TraceBatch {
     BatchUpdateRequest update;
+    uint64_t objectBytes = 0;
     size_t pages = 0;
     bool stop = false;
     bool ok = true;
@@ -1475,9 +1525,9 @@ public:
         // The default batch-put flags leave existing objects untouched on a concurrent allocation.
         constexpr uint32_t putFlags = 0;
         constexpr uint32_t copies = 1;
-        const auto objectBytes = pages.pageBytes / bench::kTraceKeysPerPage;
+        write.objectBytes = pages.pageBytes / bench::kTraceKeysPerPage;
         const std::vector<AllocOptions> options(batch.size(),
-            AllocOptions(objectBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
+            AllocOptions(write.objectBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
         BatchAllocResponse alloc;
         write.ok = Call(kOpAlloc, BatchAllocRequest(batch, options, putFlags, operateId, rank_),
             alloc, [&](const auto &reply) { return HasBatchShape(reply, batch.size()); });
@@ -1498,7 +1548,7 @@ public:
         if (!transferred) {
             std::fill(write.update.actionResults_.begin(), write.update.actionResults_.end(), MMC_WRITE_FAIL);
         }
-        const bool ok = Update(kOpUpdate, write.update) && write.ok && transferred;
+        const bool ok = Update(kOpUpdate, write.update, transferred ? write.objectBytes : 0) && write.ok && transferred;
         (ok ? stats_.successCount[kOpPut] : stats_.failureCount[kOpPut])++;
     }
 
@@ -1538,7 +1588,7 @@ private:
                 }
                 received = true;
                 if (completion->result == MMC_OK && !completion->bytes.empty()) {
-                    stats_.histogram[type].Record(completion->arrival - start);
+                    stats_.RecordResponse(type, completion->arrival - start);
                     ok = DecodeResponse(completion->bytes, reply) && validate(reply);
                 } else {
                     ++stats_.transportFailures[type];
@@ -1598,16 +1648,17 @@ private:
         }
     }
 
-    bool Update(OpType type, const BatchUpdateRequest &request)
+    bool Update(OpType type, const BatchUpdateRequest &request, uint64_t objectBytes = 0)
     {
         if (request.keys_.empty()) {
             return true;
         }
         BatchUpdateResponse reply;
         return Call(type, request, reply, [&](const auto &response) {
-            return response.results_.size() == request.keys_.size() &&
-                   std::all_of(response.results_.begin(), response.results_.end(),
-                       [](Result result) { return result == MMC_OK; });
+            if (response.results_.size() != request.keys_.size()) {
+                return false;
+            }
+            return stats_.CheckUpdates(response.results_, objectBytes);
         });
     }
 
@@ -1688,9 +1739,14 @@ private:
 
 class TraceSession {
 public:
-    TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests)
-        : keyPrefix_("trace:" + std::to_string(traceIndex) + ":"), requests_(std::move(requests))
-    {}
+    TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests, ReplayProgress *progress = nullptr)
+        : keyPrefix_("trace:" + std::to_string(traceIndex) + ":"), requests_(std::move(requests)),
+          traceIndex_(traceIndex), progress_(progress)
+    {
+        if (progress_ != nullptr) {
+            slot_ = &progress_->Admit(traceIndex_, requests_.size());
+        }
+    }
 
     bool HoldsLeases() const
     {
@@ -1710,6 +1766,10 @@ public:
         auto &request = requests_[requestIndex_];
         switch (stage_) {
             case Stage::START:
+                if (stats.metrics != nullptr) {
+                    stats.metrics->Submit(bench::RequestKind::MODEL, request.promptPages.size() * request.pageBytes,
+                                          traceIndex_ + 1, requestIndex_ + 1);
+                }
                 pages_ = {keyPrefix_, std::move(request.promptPages), request.pageBytes};
                 stats.readKeys.requested += pages_.ids.size();
                 cursor_ = 0;
@@ -1737,8 +1797,16 @@ public:
                 return TraceClock::now() + TraceDuration(request.decodeSec);
             case Stage::REQUEST_FINISH: {
                 ++stats.replayedRequests;
-                if (++requestIndex_ == requests_.size()) {
+                ++requestIndex_;
+                if (requestIndex_ == requests_.size()) {
+                    if (slot_ != nullptr) {
+                        slot_->number.store(0);
+                        ++progress_->completed;
+                    }
                     return std::nullopt;
+                }
+                if (slot_ != nullptr) {
+                    slot_->completed.store(requestIndex_, std::memory_order_release);
                 }
                 auto gap = TraceDuration(requests_[requestIndex_].idleBeforeSec);
                 if (cfg.maxIdleGapMs) {
@@ -1769,6 +1837,9 @@ private:
 
     std::string keyPrefix_;
     std::vector<bench::TraceRequest> requests_;
+    size_t traceIndex_;
+    ReplayProgress *progress_;
+    bench::ConversationSlot *slot_ = nullptr;
     TracePages pages_{};
     TraceBatch batch_;
     size_t requestIndex_ = 0;
@@ -1777,7 +1848,7 @@ private:
 };
 
 bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats, uint32_t rank,
-                    std::atomic<uint32_t> *depth)
+                    std::atomic<uint32_t> *depth, ReplayProgress *progress = nullptr)
 {
     std::ifstream file(cfg.trace.path, std::ios::binary);
     if (!file) {
@@ -1797,7 +1868,7 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
             while (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces && gStopSignal == 0) {
                 const auto index = order[nextTrace++];
                 auto requests = bench::ReadTrace(file, cfg.trace, index);
-                active.emplace(TraceClock::now(), TraceSession(index, std::move(requests)));
+                active.emplace(TraceClock::now(), TraceSession(index, std::move(requests), progress));
             }
         }
         const auto nextSession = active.empty() ? TraceClock::time_point::max() : active.begin()->first;
@@ -1965,7 +2036,110 @@ void StopPerf(pid_t perfPid)
     ReapChildren({perfPid}, SIGINT, kPerfStopTimeoutSec);
 }
 
-ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service)
+void AppendReplayMetrics(std::ostream &out, const std::string &labels, const ReplayProgress &progress, size_t total)
+{
+    size_t active = 0;
+    for (size_t i = 0; i < progress.slots.size(); ++i) {
+        const auto &slot = progress.slots[i];
+        const auto number = slot.number.load();
+        if (number == 0) {
+            continue;
+        }
+        const auto done = slot.completed.load(std::memory_order_acquire);
+        const auto requests = slot.total.load(std::memory_order_acquire);
+        if (slot.number.load() != number) {
+            continue;
+        }
+        ++active;
+        const auto prefix = "memcache_bench_conversation{" + labels + ",slot=\"" + std::to_string(i) + "\",field=\"";
+        out << prefix << "conversation\"} " << number << '\n'
+            << prefix << "completed\"} " << done << '\n'
+            << prefix << "requests\"} " << requests << '\n';
+    }
+    out << "memcache_bench_conversations_active{" << labels << "} " << active << '\n'
+        << "memcache_bench_conversations_completed_total{" << labels << "} " << progress.completed.load() << '\n'
+        << "memcache_bench_conversations_planned{" << labels << "} " << total << '\n';
+}
+
+void AppendRecentRequests(std::ostream &out, const std::string &labels, std::vector<bench::Submission> &items)
+{
+    const auto count = std::min(items.size(), bench::kRecentRequests);
+    std::partial_sort(items.begin(), items.begin() + count, items.end(),
+                      [](const auto &a, const auto &b) { return a.timeUs > b.timeUs; });
+    for (size_t i = 0; i < count; ++i) {
+        const auto &item = items[i];
+        const auto prefix = "memcache_bench_submission{" + labels + ",slot=\"" + std::to_string(i) + "\",field=\"";
+        out << prefix << "time_us\"} " << item.timeUs << '\n'
+            << prefix << "bytes\"} " << item.bytes << '\n'
+            << prefix << "kind\"} " << static_cast<uint64_t>(item.kind) << '\n';
+        if (item.kind == bench::RequestKind::MODEL) {
+            out << prefix << "conversation\"} " << item.conversation << '\n'
+                << prefix << "request\"} " << item.request << '\n';
+        }
+    }
+}
+
+// Read only the shared counters. The sample vectors used by the final report stay private to their worker.
+std::string BuildClientMetrics(const BenchConfig &cfg, const SharedResults &shared, bench::QueueDepthMonitor &monitor)
+{
+    std::ostringstream out;
+    const std::bitset<kMaxProcessCount> active(shared.activeClients.load());
+    out << "memcache_bench_active_clients " << active.count() << '\n';
+    for (int client = 0; client < cfg.processCount; ++client) {
+        const auto labels = "client=\"" + std::to_string(client) + "\"";
+        uint64_t submitted = 0;
+        uint64_t submittedBytes = 0;
+        uint64_t writtenBytes = 0;
+        uint64_t pending = 0;
+        struct Timing {
+            uint64_t count = 0;
+            uint64_t totalNs = 0;
+            uint64_t maxNs = 0;
+        };
+        std::array<Timing, kOpTypeCount> timing{};
+        std::vector<bench::Submission> items;
+        for (int worker = 0; worker < cfg.threadCount; ++worker) {
+            const auto &slot = monitor.Slot(client, worker);
+            pending += slot.depth.load(std::memory_order_relaxed);
+            const auto &metrics = slot.metrics;
+            submitted += metrics.submitted.load(std::memory_order_acquire);
+            submittedBytes += metrics.submittedBytes.load(std::memory_order_relaxed);
+            writtenBytes += metrics.writtenBytes.load(std::memory_order_relaxed);
+            for (const auto &item : metrics.recent) {
+                item.Collect(items);
+            }
+            for (auto type : kTimedOperations) {
+                const auto &rpc = metrics.timing[type];
+                timing[type].count += rpc.count.load(std::memory_order_acquire);
+                timing[type].totalNs += rpc.totalNs.load(std::memory_order_relaxed);
+                timing[type].maxNs = std::max(timing[type].maxNs, rpc.maxNs.load(std::memory_order_relaxed));
+            }
+        }
+        out << "memcache_bench_client_active{" << labels << "} " << active[client] << '\n'
+            << "memcache_bench_pending_rpcs{" << labels << "} " << pending << '\n'
+            << "memcache_bench_requests_total{" << labels << "} " << submitted << '\n'
+            << "memcache_bench_requested_bytes_total{" << labels << "} " << submittedBytes << '\n'
+            << "memcache_bench_written_bytes_total{" << labels << "} " << writtenBytes << '\n';
+        for (auto type : kTimedOperations) {
+            const auto &rpc = timing[type];
+            if (rpc.count == 0) {
+                continue;
+            }
+            const auto op = "{" + labels + ",operation=\"" + bench::kOperationNames[type] + "\"} ";
+            out << "memcache_bench_rpc_count" << op << rpc.count << '\n'
+                << "memcache_bench_rpc_duration_nanoseconds_sum" << op << rpc.totalNs << '\n'
+                << "memcache_bench_rpc_duration_nanoseconds_max" << op << rpc.maxNs << '\n';
+        }
+        AppendRecentRequests(out, labels, items);
+        if (!cfg.trace.path.empty()) {
+            AppendReplayMetrics(out, labels, shared.replay[client], cfg.trace.offsets.size());
+        }
+    }
+    return out.str();
+}
+
+ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service, const BenchConfig &cfg,
+                                                 const SharedResults &shared, bench::QueueDepthMonitor &monitor)
 {
     using namespace ock::mmc_acc;
     auto facade = MmcMakeRef<MmcRestApiFacade>(&service, service.GetMetaMgrProxy());
@@ -1980,14 +2154,16 @@ ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service)
     }
 
     server->RegisterLinkBrokenHandler([](const AccTcpLinkComplexPtr &) { return ock::mmc_acc::ACC_OK; });
-    server->RegisterHttpHandler(AccHttpMethod::GET, "/metrics", [facade](AccHttpRequestContext &request) {
+    auto scrape = [facade, &cfg, &shared, &monitor](AccHttpRequestContext &request) {
         constexpr auto unavailable = static_cast<AccHttpStatusCode>(503);
         std::string metrics;
         if (facade->BuildPrometheusMetrics(true, metrics) != MMC_OK) {
             return request.Reply(unavailable, "text/plain", "Metrics unavailable\n");
         }
+        metrics += BuildClientMetrics(cfg, shared, monitor);
         return request.Reply(AccHttpStatusCode::OK, "text/plain; version=0.0.4", metrics);
-    });
+    };
+    server->RegisterHttpHandler(AccHttpMethod::GET, "/metrics", scrape);
 
     AccHttpServerOptions options;
     options.listenIp = kMetricsListenIp;
@@ -2000,8 +2176,8 @@ ock::mmc_acc::AccHttpServerPtr StartMetricsServer(MmcMetaService &service)
     return server;
 }
 
-int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const std::string &logFile,
-                   uint64_t capacityMB, MetaServiceReport &report, int readyFd)
+int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const BenchConfig &config,
+                   SharedResults &shared, bench::QueueDepthMonitor &monitor, int readyFd)
 {
     // Block before Start() creates threads so every service thread inherits the mask.
     sigset_t mask;
@@ -2009,7 +2185,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
     pthread_sigmask(SIG_BLOCK, &mask, nullptr);
-    RedirectLogsToFile(logFile);
+    RedirectLogsToFile(config.logFile);
 
     mmc_meta_service_config_t cfg{};
     CopyStr(metaUrl, cfg.discoveryURL, sizeof(cfg.discoveryURL));
@@ -2040,7 +2216,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
         ptracer_uninit();
         return 1;
     }
-    auto metricsServer = StartMetricsServer(*svc.Get());
+    auto metricsServer = StartMetricsServer(*svc.Get(), config, shared, monitor);
     if (metricsServer == nullptr) {
         TermLog("[meta_service] Failed to listen for metrics at %s:%d\n", kMetricsListenIp, kMetricsPort);
         svc->Stop();
@@ -2049,7 +2225,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     }
     TermLog("[meta_service] Metrics listening at http://%s:%d/metrics\n", kMetricsListenIp, kMetricsPort);
     const auto &options = svc->Options();
-    report = {options.lruType, options.lruShardCount, options.netPoolBase, svc->GetTcpWorkerCount()};
+    shared.metaService = {options.lruType, options.lruShardCount, options.netPoolBase, svc->GetTcpWorkerCount()};
     TermLog("[meta_service] Started at %s\n", metaUrl.c_str());
     const bool ready = bench::SendBarrierMessage(readyFd, bench::BarrierMessage::READY);
     close(readyFd);
@@ -2080,7 +2256,7 @@ int RunMetaService(const std::string &metaUrl, const std::string &bmUrl, const s
     return 0;
 }
 
-int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot, const std::string &metaUrl,
+int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, const std::string &metaUrl,
               const std::string &logFile, int barrierFd, bench::QueueDepthMonitor &queueDepthMonitor,
               std::FILE *sampleFile)
 {
@@ -2127,6 +2303,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     }
 
     std::vector<ThreadStats> threadStats(static_cast<size_t>(cfg.threadCount));
+    for (int t = 0; t < cfg.threadCount; ++t) {
+        threadStats[t].metrics = &queueDepthMonitor.Slot(clientIndex, t).metrics;
+    }
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(cfg.threadCount));
 
@@ -2144,29 +2323,34 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
         TermLog("[client %d] Startup barrier aborted\n", clientIndex);
         return 1;
     }
-    const auto workloadStart = std::chrono::steady_clock::now();
-    double startUs = NowUs();
-    if (replay) {
-        try {
-            if (!RunTraceReplay(transport, cfg, threadStats.front(), rank, queueDepthMonitor.Counter(clientIndex, 0))) {
+    double durationSec;
+    {
+        bench::ActiveClient active(shared.activeClients, rank);
+        const auto workloadStart = std::chrono::steady_clock::now();
+        double startUs = NowUs();
+        if (replay) {
+            try {
+                auto *depth = queueDepthMonitor.Counter(clientIndex, 0);
+                if (!RunTraceReplay(transport, cfg, threadStats.front(), rank, depth, &shared.replay[clientIndex])) {
+                    return 1;
+                }
+            } catch (const std::exception &error) {
+                TermLog("[client %d] Trace replay failed: %s\n", clientIndex, error.what());
                 return 1;
             }
-        } catch (const std::exception &error) {
-            TermLog("[client %d] Trace replay failed: %s\n", clientIndex, error.what());
-            return 1;
+        } else {
+            for (int t = 0; t < cfg.threadCount; ++t) {
+                workers.emplace_back(RunWorkload, std::ref(transport), std::ref(cfg), std::cref(*generator),
+                                     std::ref(threadStats[static_cast<size_t>(t)]), t, rank, workloadStart,
+                                     queueDepthMonitor.Counter(clientIndex, t));
+            }
+            for (auto &w : workers) {
+                w.join();
+            }
         }
-    } else {
-        for (int t = 0; t < cfg.threadCount; ++t) {
-            workers.emplace_back(RunWorkload, std::ref(transport), std::ref(cfg), std::cref(*generator),
-                                 std::ref(threadStats[static_cast<size_t>(t)]), t, rank, workloadStart,
-                                 queueDepthMonitor.Counter(clientIndex, t));
-        }
-        for (auto &w : workers) {
-            w.join();
-        }
+        double endUs = NowUs();
+        durationSec = (endUs - startUs) / static_cast<double>(kMicroSecPerSec);
     }
-    double endUs = NowUs();
-    double durationSec = (endUs - startUs) / static_cast<double>(kMicroSecPerSec);
 
     // The duration above excludes this wait. Keep rank resources and callbacks alive for slower clients.
     if (transport.Failed() ||
@@ -2176,7 +2360,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     }
     auto mergedStats = std::make_unique<ThreadStats>();
     auto &merged = *mergedStats;
+    auto &result = shared.clients[clientIndex];
     for (auto &ts : threadStats) {
+        result.writtenBytes += ts.metrics->writtenBytes.load();
         merged.readKeys.Add(ts.readKeys);
         merged.replayedRequests += ts.replayedRequests;
         for (int i = 0; i < kOpTypeCount; ++i) {
@@ -2197,7 +2383,8 @@ int RunClient(const BenchConfig &cfg, int clientIndex, ProcessResult *resultSlot
     TermLog("[client %d] Done: %llu succ, %llu fail, %.2fs\n", clientIndex, static_cast<unsigned long long>(totalSucc),
             static_cast<unsigned long long>(totalFail), durationSec);
 
-    if (!WriteResult(*resultSlot, merged, durationSec, sampleFile)) {
+    TermLog("[client %d] Written bytes: %llu\n", clientIndex, static_cast<unsigned long long>(result.writtenBytes));
+    if (!WriteResult(result, merged, durationSec, sampleFile)) {
         TermLog("[client %d] Failed to write latency samples\n", clientIndex);
         return 1;
     }
@@ -2571,7 +2758,7 @@ int main(int argc, char *argv[])
         if (!ApplyNumaBinding(metaNuma, cfg.numaMemPolicy, kMetaServiceProcName)) {
             _exit(1);
         }
-        return RunMetaService(metaUrl, bmUrl, cfg.logFile, cfg.capacityMB, sharedResults->metaService,
+        return RunMetaService(metaUrl, bmUrl, cfg, *sharedResults, queueDepthMonitor,
                               metaControl[bench::kBarrierClientEnd]);
     }
     close(metaControl[bench::kBarrierClientEnd]);
@@ -2698,7 +2885,7 @@ int main(int argc, char *argv[])
                 close(barrierFd);
             }
             sampleFiles.clear();
-            int ret = RunClient(cfg, i, &sharedResults->clients[i], metaUrl, cfg.logFile,
+            int ret = RunClient(cfg, i, *sharedResults, metaUrl, cfg.logFile,
                                 controlSocket[bench::kBarrierClientEnd], queueDepthMonitor, sampleFile.get());
             close(controlSocket[bench::kBarrierClientEnd]);
             _exit(ret);
@@ -2797,6 +2984,7 @@ int main(int argc, char *argv[])
         clientsFailed = true;
     }
 
+    sharedResults->activeClients.store(0);
     metricsSampler.Stop();
 
     if (!ReapChildren({metaPid}, SIGTERM)) {

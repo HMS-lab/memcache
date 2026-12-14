@@ -183,7 +183,7 @@ class TraceReplayConfigTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, "max_idle_gap_ms": cap}}})
 
-    # Persist logical page counts and sizes alongside the replay request totals and EXISTS statistics.
+    # Preserve committed bytes independently of replay page counts, model requests and EXISTS statistics.
     def test_trace_report_metrics(self):
         report = (
             "Benchmark report:\n"
@@ -191,6 +191,7 @@ class TraceReplayConfigTest(unittest.TestCase):
             "exists 2 3.2 1 4 5 6 1 6\n"
             "exists: success=1 fail=1 transport failures=1 timeouts=0\n"
             "Get pages: hits=4 misses=3 errors=1\n"
+            "Written bytes: 12288\n"
             "Replayed model requests: 2\n"
             "Trace page size: 64 tokens, 2 MMC keys per page\n"
             'Trace page bytes by model: {"small":8192,"large":16777216}\n'
@@ -199,6 +200,7 @@ class TraceReplayConfigTest(unittest.TestCase):
         result = RUNNER.parse_report(report)
         self.assertEqual(result["exists_transport_failures"], 1)
         self.assertEqual(result["rpc_exists_avg_us"], 3.2)
+        self.assertEqual(result["written_bytes"], 12288)
         self.assertEqual(result["replayed_requests"], 2)
         self.assertEqual(result["read_pages"], {"hits": 4, "misses": 3, "errors": 1})
         self.assertEqual(result["page_size_tokens"], 64)
