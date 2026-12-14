@@ -47,7 +47,7 @@ bash script/build_and_pack_run.sh --build_mode RELEASE --build_test OFF
 ```
 
 - `build_and_pack_run.sh` accepts `--build_mode`, `--build_test`, `--incremental`, `--build_ubsio`, `--build_cpp_example`, `--build_python_whl_type`, `--build_date`, and `--python`. See `--help` for details.
-- `build_mode`: Build type. Options are `RELEASE`, `DEBUG`, or `ASAN`; the default is `RELEASE`.
+- `build_mode` accepts `RELEASE` (default), `DEBUG`, `ASAN`, and `PROFILING`. Use `--build_mode PROFILING --build_cpp_example ON` for an optimized MetaService benchmark with debug symbols, frame pointers, and unwind tables. The profiling build retains release hardening and enables inlining.
 - `build_test`: Whether to package test tools. Options are `ON` or `OFF`; the default is `OFF`.
 - `build_date` sets the `.devYYYYMMDD` suffix for daily wheels. It accepts a valid `YYYYMMDD` date and defaults to the current date. The build uses the same source revision and run package version.
 

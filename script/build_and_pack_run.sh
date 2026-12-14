@@ -25,7 +25,7 @@ BUILD_DATE=""
 show_help() {
     echo "Usage: $0 [options]"
     echo "Options:"
-    echo "  --build_mode <mode>     Set build mode (RELEASE/DEBUG/ASAN), default: RELEASE"
+    echo "  --build_mode <mode>     Set build mode (RELEASE/DEBUG/ASAN/PROFILING), default: RELEASE"
     echo "  --build_test <ON/OFF>   Enable/disable package test utilities, default: OFF"
     echo "  --python <executable>   Python interpreter; defaults to active venv, PYTHON_HOME, or detected Python"
     echo "  --incremental           Enable incremental build (skip clean), default: OFF"
@@ -38,6 +38,7 @@ show_help() {
     echo ""
     echo "Example:"
     echo "  $0 --build_mode DEBUG --incremental"
+    echo "  $0 --build_mode PROFILING --build_cpp_example ON"
     echo ""
 }
 

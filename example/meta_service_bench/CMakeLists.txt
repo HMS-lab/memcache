@@ -8,6 +8,9 @@ if (("${BUILD_CPP_EXAMPLE}" STREQUAL "") OR ("${BUILD_CPP_EXAMPLE}" STREQUAL "OF
     if (NOT CMAKE_BUILD_TYPE)
         set(CMAKE_BUILD_TYPE DEBUG CACHE STRING "Benchmark build type" FORCE)
     endif ()
+    if (CMAKE_BUILD_TYPE STREQUAL "PROFILING")
+        include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/config_optimized_build.cmake")
+    endif ()
 
     set(MF_PATH $ENV{MEMFABRIC_HYBRID_HOME_PATH})
     if ("${MF_PATH}" STREQUAL "")
@@ -109,25 +112,9 @@ else ()
             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 endif ()
 
-# Retain symbols and reliable native unwind information even in optimized profiling builds.
-# In-tree MemCache code is linked statically into the benchmark, so instrument its objects too.
-if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(BENCH_PROFILE_COMPILE_OPTIONS
-            -g3 -fno-omit-frame-pointer -fno-optimize-sibling-calls -fasynchronous-unwind-tables)
-    target_compile_options(bench_meta_service PRIVATE ${BENCH_PROFILE_COMPILE_OPTIONS})
-    if (TARGET mmc_objects)
-        target_compile_options(mmc_objects PRIVATE ${BENCH_PROFILE_COMPILE_OPTIONS})
-    endif ()
-
-    # The repository's RELEASE configuration otherwise strips the final executable.
-    get_target_property(BENCH_LINK_OPTIONS bench_meta_service LINK_OPTIONS)
-    if (BENCH_LINK_OPTIONS)
-        list(REMOVE_ITEM BENCH_LINK_OPTIONS -s -Wl,-s -Wl,--strip-all -Wl,--strip-debug)
-        set_property(TARGET bench_meta_service PROPERTY LINK_OPTIONS "${BENCH_LINK_OPTIONS}")
-    endif ()
+# Export the benchmark's statically linked MemCache symbols for sampling profilers.
+if (CMAKE_BUILD_TYPE STREQUAL "PROFILING")
     set_target_properties(bench_meta_service PROPERTIES ENABLE_EXPORTS ON)
-    target_link_options(bench_meta_service PRIVATE -Wl,--build-id=sha1)
-
 endif ()
 
 # Built alongside the example; not installed in the runtime package.

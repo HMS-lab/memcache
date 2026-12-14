@@ -3,7 +3,12 @@ set(PYTHON_PACKAGE_NAME "_pymmc")
 
 find_package(pybind11 REQUIRED)
 
-pybind11_add_module(_pymmc ${SOURCES} pymmc.cpp)
+if (CMAKE_BUILD_TYPE STREQUAL "PROFILING")
+    # Otherwise pybind11 strips the extension after linking custom build types.
+    pybind11_add_module(_pymmc NO_EXTRAS ${SOURCES} pymmc.cpp)
+else ()
+    pybind11_add_module(_pymmc ${SOURCES} pymmc.cpp)
+endif ()
 
 target_link_libraries(_pymmc PUBLIC mmc_shared)
 

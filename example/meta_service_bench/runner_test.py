@@ -456,6 +456,7 @@ Benchmark finished.
         for build_mode, lru_type, shards, expected_count in (
             ("DEBUG", "lru", "N/A", None),
             ("RELEASE", "sharded_lru", "32", 32),
+            ("PROFILING", "sharded_lru", "32", 32),
         ):
             with self.subTest(build_mode=build_mode, lru_type=lru_type):
                 output = f"""Configuration:

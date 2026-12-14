@@ -69,15 +69,8 @@ add_compile_options(-Wunused-variable -Wunused-value -Wcast-align)
 add_compile_options(-fpermissive -Wno-error)
 add_compile_options(-Wcast-qual -Winvalid-pch -Wwrite-strings -Wsign-compare -Wfloat-equal -Wextra -Wno-deprecated-declarations)
 
-if (${CMAKE_BUILD_TYPE} MATCHES "RELEASE")
-    #add_compile_options(-fvisibility=hidden -fvisibility-inlines-hidden)
-    add_compile_options(-fstack-protector-strong -Wstack-usage=16384)
-    add_compile_options(-Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now -fPIE -fPIC -ftrapv -s)
-    add_compile_options(-D_FORTIFY_SOURCE=2 -O2)
-    add_link_options(-Wl,-z,noexecstack,-z,relro,-z,now)
-    add_link_options(-s)
-    set(CMAKE_SKIP_BUILD_RPATH TRUE)
-    message(STATUS "build type set to RELEASE")
+if (CMAKE_BUILD_TYPE MATCHES "RELEASE" OR CMAKE_BUILD_TYPE STREQUAL "PROFILING")
+    include(cmake/config_optimized_build.cmake)
 else ()
     add_compile_options(-g -ggdb3 -O0 -fno-omit-frame-pointer -rdynamic -fPIC)
 endif ()
@@ -209,7 +202,7 @@ add_subdirectory(3rdparty)
 # Enable -Werror for project's own source/test directories only (after 3rdparty).
 # Third-party submodules (e.g. prometheus-cpp-lite) may have code that triggers
 # warnings like -Wfloat-equal; compiling them with -Werror would break the build.
-if (${CMAKE_BUILD_TYPE} MATCHES "RELEASE")
+if (CMAKE_BUILD_TYPE MATCHES "RELEASE" OR CMAKE_BUILD_TYPE STREQUAL "PROFILING")
     add_compile_options(-Werror)
 endif ()
 

@@ -153,11 +153,20 @@ startup; set it longer than the expected workload plus startup time.
 The collector uses `-p` to select the same process IDs as `perf.target`, including all their named worker
 threads. `offcpu.comm_filter`, if set, further filters the folded output by thread name.
 
-For GCC/Clang builds, the benchmark and its in-tree MemCache objects explicitly use `-g3`,
-`-fno-omit-frame-pointer`, `-fno-optimize-sibling-calls`, and `-fasynchronous-unwind-tables`.
-The executable retains its symbols even in a RELEASE build, exports dynamic symbols, and has a GNU build ID.
-Standalone builds default to DEBUG. The DEBUG command above also disables optimization in in-tree MemCache code;
-optimization can inline functions even when full debug info is present. Compare measurements using the same build flags.
+For optimized sampling profiles, build from the MemCache repository root on a supported host.
+
+```bash
+bash script/build_and_pack_run.sh --build_mode PROFILING --build_cpp_example ON
+```
+
+`PROFILING` uses `-O2`, `NDEBUG`, and release hardening. The benchmark and in-tree MemCache objects
+use `-g3`, `-fno-omit-frame-pointer`, `-fno-optimize-sibling-calls`, and `-fasynchronous-unwind-tables`.
+The executable exports dynamic symbols and includes a GNU build ID. The compiler can still inline
+functions. The benchmark prints `Build mode: PROFILING` and the runner records it as `build_mode`.
+Select profiling tools separately through the runner or `--perf`.
+
+The in-tree `RELEASE` build strips the benchmark and uses the standard release compiler flags.
+`DEBUG` uses `-O0` and remains the standalone default. Use the same mode for both sides of a comparison.
 
 These settings do not rebuild externally loaded libraries. In standalone mode this includes MemCache itself;
 in both modes it includes MemFabric, libc, libstdc++, and libpython. Each needs its own symbols for complete stacks.
