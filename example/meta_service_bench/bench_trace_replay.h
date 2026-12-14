@@ -32,6 +32,8 @@
 namespace bench {
 constexpr char kTraceReplayMode[] = "reply-traces";
 constexpr uint64_t kTracePageTokens = 64;
+constexpr size_t kTraceKeysPerPage = 2;  // GQA stores K and V separately.
+constexpr size_t kDefaultTraceBatchPages = 128;
 constexpr int kDefaultTraceTransferMs = 500;
 constexpr int kDefaultTraceIdleCapMs = 5000;
 constexpr size_t kDefaultActiveTraces = 8;
@@ -41,7 +43,7 @@ struct TraceReplayConfig {
     std::string path;
     std::map<std::string, uint64_t> modelPageBytes;
     std::vector<std::streamoff> offsets;
-    size_t batchSize = 0;
+    size_t batchPages = kDefaultTraceBatchPages;
     int readDelayMs = kDefaultTraceTransferMs;
     int writeDelayMs = kDefaultTraceTransferMs;
     std::optional<int> maxIdleGapMs = kDefaultTraceIdleCapMs;
@@ -89,7 +91,7 @@ inline double TraceSeconds(const nlohmann::json &request, const char *field)
     return seconds;
 }
 
-inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &options, size_t maxBatch)
+inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &options, size_t maxBatchKeys)
 {
     const auto values = nlohmann::json::parse(options);
     if (!values.is_object()) {
@@ -102,10 +104,14 @@ inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &opt
             throw std::runtime_error("unknown trace option " + key);
         }
     }
-    cfg.batchSize = values.contains("batch_size") ? TraceUnsigned(values.at("batch_size"), "batch_size") : maxBatch;
-    if (cfg.batchSize == 0 || cfg.batchSize > maxBatch) {
-        throw std::runtime_error("batch_size must be between 1 and " + std::to_string(maxBatch));
+    const auto maxPages = maxBatchKeys / kTraceKeysPerPage;
+    const auto pages = values.contains("batch_size") ? TraceUnsigned(values.at("batch_size"), "batch_size") :
+                                                       kDefaultTraceBatchPages;
+    if (pages == 0 || pages > maxPages) {
+        throw std::runtime_error("batch_size must be between 1 and " + std::to_string(maxPages) +
+                                 " pages (two MMC keys per GQA page)");
     }
+    cfg.batchPages = pages;
     const auto delay = [&](const char *name) {
         const auto ms = TraceUnsigned(values.at(name), name);
         if (ms > std::numeric_limits<int>::max()) {
@@ -192,8 +198,8 @@ inline void IndexTraces(TraceReplayConfig &cfg, uint64_t storageBytes)
                     throw std::runtime_error("missing workload.models[" + name +
                                              "].kv_bytes_per_token for trace model");
                 }
-                if (found->second > storageBytes) {
-                    throw std::runtime_error("a KV page for " + name + " is larger than capacity_mb per storage rank");
+                if (found->second / kTraceKeysPerPage > storageBytes) {
+                    throw std::runtime_error("a K or V object for " + name + " exceeds capacity_mb per storage rank");
                 }
             }
         } catch (const std::exception &error) {

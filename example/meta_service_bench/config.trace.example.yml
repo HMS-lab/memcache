@@ -19,7 +19,7 @@ iterations:
     workload:
       mode: reply-traces
       traces_file: /home/chen_baihua/ai_traces/semianalysis-infrencex-052726-256k.jsonl
-      batch_size: 16384 # MMC MAX_BATCH_OP_COUNT
+      batch_size: 128 # Logical pages of 64 tokens each, up to 256 MMC keys (K and V)
       read_delay_ms: 500
       write_delay_ms: 500
       max_active_traces: 8

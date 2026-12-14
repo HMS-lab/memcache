@@ -48,6 +48,8 @@ MAX_INT = (1 << 31) - 1
 MAX_TRANSPORT_DEPTH = (1 << 16) - 1
 # MAX_BATCH_OP_COUNT in mmc_def.h. The native CLI checks against the linked source's limit.
 MAX_MMC_BATCH_SIZE = 16384
+TRACE_KEYS_PER_PAGE = 2
+MAX_TRACE_BATCH_PAGES = MAX_MMC_BATCH_SIZE // TRACE_KEYS_PER_PAGE
 MAX_KV_TOKEN_BYTES = ((1 << 64) - 1) // 64
 MAX_ACTIVE_TRACES = 64
 MAX_PROCESSES = 32
@@ -183,7 +185,7 @@ def validate_trace_workload(workload, location):
     )
     validate_string(workload["traces_file"], f"{location}.traces_file")
     if "batch_size" in workload:
-        validate_int(workload["batch_size"], 1, MAX_MMC_BATCH_SIZE, f"{location}.batch_size")
+        validate_int(workload["batch_size"], 1, MAX_TRACE_BATCH_PAGES, f"{location}.batch_size (logical pages)")
     for field in ("read_delay_ms", "write_delay_ms"):
         if field in workload:
             validate_int(workload[field], 0, MAX_INT, f"{location}.{field}")
@@ -604,6 +606,14 @@ def parse_report(output):
             results[field] = None if value == "N/A" else int(value)
     if match := re.search(r"^Get keys: hits=(\d+) misses=(\d+) errors=(\d+)$", output, re.MULTILINE):
         results["read_keys"] = dict(zip(("hits", "misses", "errors"), map(int, match.groups())))
+    if match := re.search(r"^Get pages: hits=(\d+) misses=(\d+) errors=(\d+)$", output, re.MULTILINE):
+        results["read_pages"] = dict(zip(("hits", "misses", "errors"), map(int, match.groups())))
+    if match := re.search(r"^Trace page size: (\d+) tokens, (\d+) MMC keys per page$", output, re.MULTILINE):
+        results["page_size_tokens"], results["mmc_keys_per_page"] = map(int, match.groups())
+    if match := re.search(r"^Trace page bytes by model: (\{.*\})$", output, re.MULTILINE):
+        results["page_bytes_by_model"] = json.loads(match.group(1))
+    if match := re.search(r"^Trace batch limit: (\d+) pages, (\d+) MMC keys$", output, re.MULTILINE):
+        results["batch_size_pages"], results["max_mmc_keys_per_batch"] = map(int, match.groups())
     if match := re.search(r"^Replayed model requests: (\d+)$", output, re.MULTILINE):
         results["replayed_requests"] = int(match.group(1))
     if worker_stats := parse_net_worker_stats(output):

@@ -142,7 +142,7 @@ class TraceReplayConfigTest(unittest.TestCase):
         self.assertEqual(command[command.index("--traces-file") + 1], self.values["workload"]["traces_file"])
         self.assertFalse({"-t", "-n", "-k", "-w", "-s", "-r", "-b", "--queue-depth"} & set(command))
         options = json.loads(command[command.index("--trace-options") + 1])
-        self.assertEqual(options["batch_size"], RUNNER.MAX_MMC_BATCH_SIZE)
+        self.assertEqual(options["batch_size"], 128)
         self.assertEqual(options["models"]["claude-opus-4-7"]["kv_bytes_per_token"], 262144)
         self.assertEqual(options["max_active_traces"], 8)
         self.assertEqual(options["max_idle_gap_ms"], 5000)
@@ -158,7 +158,8 @@ class TraceReplayConfigTest(unittest.TestCase):
         for override, field in (
             ({"models": {"model": {"model_type": "GQA"}}}, "kv_bytes_per_token"),
             ({"models": {"model": {"model_type": "MLA", "kv_bytes_per_token": 1}}}, "model_type"),
-            ({"batch_size": RUNNER.MAX_MMC_BATCH_SIZE + 1}, "batch_size"),
+            ({"batch_size": 0}, "batch_size"),
+            ({"batch_size": 8193}, "batch_size"),
             ({"max_active_traces": 0}, "max_active_traces"),
             ({"max_idle_gap_ms": -1}, "max_idle_gap_ms"),
             ({"shuffle_seed": 1 << 32}, "shuffle_seed"),
@@ -167,6 +168,14 @@ class TraceReplayConfigTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, **override}}})
 
+    # A full batch can use the entire MMC key limit when each GQA page consumes two keys.
+    def test_trace_batch_page_limits(self):
+        for pages in (1, 127, 128, 129, 8192):
+            with self.subTest(pages=pages):
+                workload = {**self.values["workload"], "batch_size": pages}
+                iteration = RUNNER.parse_iterations({"trace": {**self.values, "workload": workload}})["trace"]
+                self.assertEqual(iteration["workload"]["batch_size"], pages)
+
     # Accept both an uncapped idle gap and a cap that removes all idle gaps.
     def test_trace_gap_cap_can_be_disabled_or_zero(self):
         workload = self.values["workload"]
@@ -174,19 +183,29 @@ class TraceReplayConfigTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, "max_idle_gap_ms": cap}}})
 
-    # Persist the replay-only request totals and EXISTS stats through the ordinary report parser.
+    # Persist logical page counts and sizes alongside the replay request totals and EXISTS statistics.
     def test_trace_report_metrics(self):
         report = (
             "Benchmark report:\n"
             "Client-observed RPC round-trip latency\n"
             "exists 2 3.2 1 4 5 6 1 6\n"
             "exists: success=1 fail=1 transport failures=1 timeouts=0\n"
+            "Get pages: hits=4 misses=3 errors=1\n"
             "Replayed model requests: 2\n"
+            "Trace page size: 64 tokens, 2 MMC keys per page\n"
+            'Trace page bytes by model: {"small":8192,"large":16777216}\n'
+            "Trace batch limit: 128 pages, 256 MMC keys\n"
         )
         result = RUNNER.parse_report(report)
         self.assertEqual(result["exists_transport_failures"], 1)
         self.assertEqual(result["rpc_exists_avg_us"], 3.2)
         self.assertEqual(result["replayed_requests"], 2)
+        self.assertEqual(result["read_pages"], {"hits": 4, "misses": 3, "errors": 1})
+        self.assertEqual(result["page_size_tokens"], 64)
+        self.assertEqual(result["mmc_keys_per_page"], 2)
+        self.assertEqual(result["page_bytes_by_model"], {"small": 8192, "large": 16777216})
+        self.assertEqual(result["batch_size_pages"], 128)
+        self.assertEqual(result["max_mmc_keys_per_batch"], 256)
 
 
 BENCHMARK = """

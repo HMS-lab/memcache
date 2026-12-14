@@ -70,13 +70,17 @@ before launch. Each client seeks to a record and parses it when admitting that s
   Keys encode the complete prefix within a trace and model, and are shared across replay processes.
   [SemiAnalysis dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-with-subagents-052726-256k)
 - Under `workload.models`, specify `model_type: GQA` and `kv_bytes_per_token` for every model name in
-  the file. The allocation size is 64 times the configured token size. The example uses Qwen3-32B's
-  whole-model BF16 size as a proxy for the four Claude labels: K and V × 64 layers × 8 KV heads ×
-  128 elements per head × 2 bytes = 262,144 bytes per token, or 16 MiB per page. For a sharded
-  footprint, configure the number of bytes each replay object should represent.
+  the file. The token size includes both K and V. Each logical page produces two equal-sized MMC
+  objects with suffixes `_k` and `_v`. The example uses Qwen3-32B's whole-model BF16 size as a proxy
+  for the four Claude labels. K and V × 64 layers × 8 KV heads × 128 elements per head × 2 bytes
+  gives 262,144 bytes per token, 16 MiB per page and 8 MiB per object. For a sharded footprint,
+  configure the combined K and V bytes per token for one shard.
   [Qwen3-32B model configuration](https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json)
-- `workload.batch_size` defaults to MMC's maximum of 16,384 keys per call. Reads and writes use the
-  batch RPCs for chunks up to this limit, including a final chunk containing one key.
+- `workload.batch_size` counts logical pages. The default of 128 pages covers 8,192 tokens and
+  up to 256 MMC keys per RPC. Both components go into the same batch, in page order
+  (`A_k, A_v, B_k, B_v, ...`). The valid range is 1 through 8,192 pages, given MMC's limit of
+  16,384 keys. For older replay configs with `batch_size: 16384`, remove the field to use the
+  new default or set it to 8192 for the largest batch.
   `workload.read_delay_ms` and `workload.write_delay_ms` each default to 500 ms per nonempty
   simulated transfer batch. Set either to zero for a run without that transfer delay.
 - `workload.max_active_traces` defaults to 8 per client and accepts 1 through 64.
@@ -89,13 +93,15 @@ before launch. Each client seeks to a record and parses it when admitting that s
   `put_percent`, and `distribution`. Set `capacity_mb` to the mock L3 capacity **per rank**.
 
 Each request checks for the longest contiguous prefix in L3 using batched EXISTS, then acquires read
-leases with GET. After each simulated load it releases the leases with `MMC_READ_FINISH`. A miss ends
-prefix reuse. When eviction races with GET, replay also releases any leases returned beyond the first
-gap. Prefill takes the recorded `ttft` seconds when present. For non-streaming requests without
+leases with GET. A page contributes to the prefix only if both K and V are present and retrieved.
+After each simulated load, `MMC_READ_FINISH` releases every acquired lease, including those for an
+incomplete pair or pages after a gap caused by concurrent eviction.
+Prefill takes the recorded `ttft` seconds when present. For non-streaming requests without
 TTFT, replay divides `api_time` between prefill and decode in proportion to input and output token
-counts. If both counts are zero, replay assigns the full duration to prefill. Replay allocates the
-remaining full prompt pages, waits for the simulated write, and commits
-them with `MMC_WRITE_OK`, which also releases the write lease.
+counts. If both counts are zero, replay assigns the full duration to prefill. For each batch of
+remaining full prompt pages, replay checks EXISTS again and sends only missing objects to ALLOC.
+If `A_k` exists and `A_v` is missing, it writes only `A_v`. After the simulated write, a batch
+UPDATE with `MMC_WRITE_OK` commits the allocated objects and releases their leases.
 
 Decode uses the remainder of `api_time` after prefill and can overlap the simulated prompt write.
 The trace gives output lengths for timing. Decoding contributes to request pacing, and only full prompt
@@ -108,8 +114,11 @@ Concurrent sessions overlap this work. Additional client processes increase offe
 each replays the whole file. For a short run, use a JSONL subset with complete session records.
 The existing RPC histograms measure submission and
 round-trip time for EXISTS, GET, read-finish, ALLOC, and write-completion. Transfer and compute
-delays contribute to elapsed workload time. `Get keys` counts usable contiguous prompt pages as
-hits and model requests are counted separately from logical cache operations.
+delays contribute to elapsed workload time. The final report gives the page size in tokens, bytes
+per page for each configured model, keys per page, and the batch limit in pages and keys. The
+runner saves these as `page_size_tokens`, `page_bytes_by_model`, `mmc_keys_per_page`,
+`batch_size_pages` and `max_mmc_keys_per_batch`. `Get pages` (`read_pages`) counts usable contiguous
+prompt pages as hits. Model request totals are separate from logical cache operations.
 
 Production HiCache uses local prefix matching, an asynchronous backup worker, prefetch policies,
 and per-rank cache layout. This replay exercises the L3 metadata path with mock storage ranks,

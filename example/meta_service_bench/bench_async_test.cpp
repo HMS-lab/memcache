@@ -255,19 +255,117 @@ void RunTraceOrderTest()
     }
 }
 
-// Eviction between EXISTS and GET shortens the usable prefix but every returned lease must be finished.
+// The default splits 129 pages into 128 and one. A concurrent fill before backup skips ALLOC for both batches.
+void RunTraceBatchBoundaryTest()
+{
+    BenchConfig config;
+    bench::ConfigureTraceOptions(config.trace,
+        R"({"models":{"test":{"model_type":"GQA","kv_bytes_per_token":262144}}})", MAX_BATCH_OP_COUNT);
+    constexpr size_t batchPages = 128;
+    constexpr uint64_t pageBytes = 16 * 1024 * 1024;
+    Check(config.trace.batchPages == batchPages && config.trace.modelPageBytes.at("test") == pageBytes);
+    bench::AsyncTransport transport;
+    auto stats = std::make_unique<ThreadStats>();
+    constexpr uint32_t clientRank = 0;
+    TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
+    std::vector<std::string> probes;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        BatchIsExistRequest request;
+        Check(opcode == ML_BATCH_IS_EXIST_REQ && DecodeResponse(bytes, request));
+        Check(!request.keys_.empty() && request.keys_.size() <= batchPages * bench::kTraceKeysPerPage);
+        std::vector<Result> results(request.keys_.size(), MMC_OK);
+        if (probes.empty()) {
+            results[1] = MMC_UNMATCHED_KEY;  // A lone K must never trigger GET.
+        }
+        probes.insert(probes.end(), request.keys_.begin(), request.keys_.end());
+        NetMsgPacker reply;
+        BatchIsExistResponse(results).Serialize(reply);
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    for (const auto count : {batchPages - 1, batchPages, batchPages + 1}) {
+        std::vector<std::string> pages;
+        std::vector<std::string> expected;
+        for (size_t i = 0; i < count; ++i) {
+            pages.push_back(std::to_string(i));
+            expected.push_back(pages.back() + "_k");
+            expected.push_back(pages.back() + "_v");
+        }
+        probes.clear();
+        const auto read = client.BeginRead(pages, 0);
+        Check(read.stop && read.pages == 0 && client.FinishRead(read));
+        Check(probes.size() == std::min(count, batchPages) * bench::kTraceKeysPerPage);
+        const auto readKeys = probes.size();
+        size_t offset = 0;
+        while (offset < count) {
+            auto write = client.BeginWrite(pages, offset, pageBytes);
+            Check(write.ok && write.update.keys_.empty() && write.pages == std::min(count - offset, batchPages));
+            client.FinishWrite(write, true);
+            offset += write.pages;
+        }
+        Check(std::equal(probes.begin() + readKeys, probes.end(), expected.begin(), expected.end()));
+    }
+}
+
+// A failed V allocation still requires completing the acquired K lease, including on cancellation.
+void RunTracePartialAllocTest()
+{
+    BenchConfig config;
+    bench::AsyncTransport transport;
+    auto stats = std::make_unique<ThreadStats>();
+    constexpr uint32_t clientRank = 0;
+    constexpr uint64_t pageBytes = 8192;
+    TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
+    std::vector<BlobActionResult> actions;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        NetMsgPacker reply;
+        if (opcode == ML_BATCH_IS_EXIST_REQ) {
+            BatchIsExistResponse({MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY}).Serialize(reply);
+        } else if (opcode == ML_BATCH_ALLOC_REQ) {
+            BatchAllocRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_ == std::vector<std::string>{"A_k", "A_v"});
+            BatchAllocResponse response;
+            response.results_ = {MMC_OK, MMC_ERROR};
+            response.numBlobs_ = {1, 0};
+            response.blobs_.resize(bench::kTraceKeysPerPage);
+            response.blobs_.front().emplace_back();
+            response.Serialize(reply);
+        } else {
+            BatchUpdateRequest update;
+            Check(opcode == ML_BATCH_UPDATE_REQ && DecodeResponse(bytes, update));
+            Check(update.keys_ == std::vector<std::string>{"A_k"} && update.actionResults_.size() == 1);
+            actions.push_back(update.actionResults_.front());
+            BatchUpdateResponse response;
+            response.results_ = {MMC_OK};
+            response.Serialize(reply);
+        }
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    for (bool transferred : {true, false}) {
+        auto write = client.BeginWrite({"A"}, 0, pageBytes);
+        Check(!write.ok && write.pages == 1);
+        client.FinishWrite(write, transferred);
+    }
+    Check(actions == std::vector<BlobActionResult>{MMC_WRITE_OK, MMC_WRITE_FAIL});
+    Check(stats->failureCount[kOpPut] == actions.size());
+}
+
+// Losing V during GET stops reuse before its page. Release every lease and write only the missing components.
 void RunTracePrefixRaceTest()
 {
     BenchConfig config;
     config.trace.readDelayMs = 0;
     config.trace.writeDelayMs = 0;
-    const std::vector<std::string> keys{"first", "gap", "suffix"};
-    config.trace.batchSize = keys.size();
+    const std::vector<std::string> pages{"first", "gap", "suffix"};
+    const std::vector<std::string> keys{"first_k", "first_v", "gap_k", "gap_v", "suffix_k", "suffix_v"};
+    config.trace.batchPages = pages.size();
     constexpr uint32_t clientRank = 0;
     constexpr uint32_t storageRank = 7;
     constexpr uint64_t pageBytes = 8192;
-    const std::vector<std::string> finishedKeys{keys.front(), keys.back()};
-    const std::vector<std::string> writeKeys(keys.begin() + 1, keys.end());
+    const std::vector<std::string> finishedKeys{"first_k", "first_v", "gap_k", "suffix_k", "suffix_v"};
+    const std::vector<std::string> writeCandidates{"gap_k", "gap_v", "suffix_k", "suffix_v"};
+    const std::vector<std::string> writeKeys{"gap_v", "suffix_k"};
     bench::AsyncTransport transport;
     auto stats = std::make_unique<ThreadStats>();
     std::vector<int16_t> opcodes;
@@ -278,8 +376,14 @@ void RunTracePrefixRaceTest()
         NetMsgPacker reply;
         if (opcode == ML_BATCH_IS_EXIST_REQ) {
             BatchIsExistRequest request;
-            Check(DecodeResponse(bytes, request) && request.keys_ == keys);
-            BatchIsExistResponse(std::vector<Result>(keys.size(), MMC_OK)).Serialize(reply);
+            Check(DecodeResponse(bytes, request));
+            if (opcodes.size() == 1) {
+                Check(request.keys_ == keys);
+                BatchIsExistResponse(std::vector<Result>(keys.size(), MMC_OK)).Serialize(reply);
+            } else {
+                Check(request.keys_ == writeCandidates);
+                BatchIsExistResponse({MMC_OK, MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY, MMC_OK}).Serialize(reply);
+            }
         } else if (opcode == ML_BATCH_GET_REQ || opcode == ML_BATCH_ALLOC_REQ) {
             const bool read = opcode == ML_BATCH_GET_REQ;
             const auto &batch = read ? keys : writeKeys;
@@ -290,8 +394,10 @@ void RunTracePrefixRaceTest()
             } else {
                 BatchAllocRequest request;
                 Check(DecodeResponse(bytes, request) && request.keys_ == batch);
+                constexpr uint64_t objectBytes = pageBytes / bench::kTraceKeysPerPage;
+                Check(request.options_.size() == batch.size());
                 Check(std::all_of(request.options_.begin(), request.options_.end(),
-                                  [](const auto &option) { return option.blobSize_ == pageBytes; }));
+                                  [](const auto &option) { return option.blobSize_ == objectBytes; }));
                 writeOperateId = request.operateId_;
             }
             BatchAllocResponse response;
@@ -304,7 +410,7 @@ void RunTracePrefixRaceTest()
                 blob.mediaType_ = MEDIA_DRAM;
             }
             if (read) {
-                constexpr size_t gap = 1;
+                constexpr size_t gap = 3;  // gap_v
                 response.results_[gap] = MMC_UNMATCHED_KEY;
                 response.numBlobs_[gap] = 0;
                 response.blobs_[gap].clear();
@@ -326,12 +432,14 @@ void RunTracePrefixRaceTest()
         return MMC_OK;
     });
     TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
-    const auto read = client.BeginRead(keys, 0);
+    const auto read = client.BeginRead(pages, 0);
     Check(read.pages == 1 && read.stop && client.FinishRead(read));
-    auto write = client.BeginWrite(keys, read.pages, pageBytes);
+    auto write = client.BeginWrite(pages, read.pages, pageBytes);
+    Check(write.pages == pages.size() - read.pages);
     client.FinishWrite(write, true);
     const std::vector<int16_t> expected{
-        ML_BATCH_IS_EXIST_REQ, ML_BATCH_GET_REQ, ML_BATCH_UPDATE_REQ, ML_BATCH_ALLOC_REQ, ML_BATCH_UPDATE_REQ};
+        ML_BATCH_IS_EXIST_REQ, ML_BATCH_GET_REQ, ML_BATCH_UPDATE_REQ,
+        ML_BATCH_IS_EXIST_REQ, ML_BATCH_ALLOC_REQ, ML_BATCH_UPDATE_REQ};
     Check(opcodes == expected && stats->successCount[kOpPut] == 1);
 }
 
@@ -350,35 +458,38 @@ void RunConcurrentTraceReplayTest()
     constexpr uint32_t clientRank = 0;
     constexpr uint64_t pageBytes = 8192;
     config.trace.path = "/proc/self/fd/" + std::to_string(fd);
-    config.trace.batchSize = 1;
+    config.trace.batchPages = 1;
     config.trace.maxActiveTraces = traceCount;
     config.trace.writeDelayMs = 0;
     config.trace.modelPageBytes.emplace("test", pageBytes);
     bench::IndexTraces(config.trace, pageBytes);
 
     std::vector<std::string> started;
+    std::vector<std::string> writeProbes;
     bench::AsyncTransport transport;
     bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
         NetMsgPacker reply;
         if (opcode == ML_BATCH_IS_EXIST_REQ) {
             BatchIsExistRequest request;
-            Check(DecodeResponse(bytes, request) && request.keys_.size() == 1);
-            started.push_back(request.keys_.front());
-            BatchIsExistResponse({MMC_UNMATCHED_KEY}).Serialize(reply);
+            Check(DecodeResponse(bytes, request) && request.keys_.size() == bench::kTraceKeysPerPage);
+            auto &probes = started.size() < traceCount ? started : writeProbes;
+            probes.push_back(request.keys_.front());
+            BatchIsExistResponse({MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY}).Serialize(reply);
         } else if (opcode == ML_BATCH_ALLOC_REQ) {
-            Check(started.size() == traceCount);
+            BatchAllocRequest request;
+            Check(DecodeResponse(bytes, request) && request.keys_.size() == bench::kTraceKeysPerPage);
+            Check(!writeProbes.empty() && writeProbes.back() == request.keys_.front());
             BatchAllocResponse response;
-            response.results_ = {MMC_OK};
-            response.numBlobs_ = {1};
-            response.blobs_.resize(1);
-            response.blobs_.front().emplace_back();
+            response.results_ = {MMC_OK, MMC_OK};
+            response.numBlobs_ = {1, 1};
+            response.blobs_.assign(bench::kTraceKeysPerPage, std::vector<MmcMemBlobDesc>(1));
             response.Serialize(reply);
         } else {
             Check(opcode == ML_BATCH_UPDATE_REQ);
             BatchUpdateRequest update;
-            Check(DecodeResponse(bytes, update) && update.actionResults_ == std::vector{MMC_WRITE_OK});
+            Check(DecodeResponse(bytes, update) && update.actionResults_ == std::vector{MMC_WRITE_OK, MMC_WRITE_OK});
             BatchUpdateResponse response;
-            response.results_ = {MMC_OK};
+            response.results_ = {MMC_OK, MMC_OK};
             response.Serialize(reply);
         }
         bench::AsyncTransportTest::Reply(transport, seq, reply.String());
@@ -388,10 +499,11 @@ void RunConcurrentTraceReplayTest()
     Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr));
     close(fd);
     Check(started.size() == traceCount && stats->replayedRequests == traceCount);
+    Check(writeProbes == started);
     Check(stats->readKeys.misses == traceCount && stats->successCount[kOpPut] == traceCount);
     const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
     for (size_t i = 0; i < order.size(); ++i) {
-        Check(started[i] == "trace:" + std::to_string(order[i]) + ":1");
+        Check(started[i] == "trace:" + std::to_string(order[i]) + ":1_k");
     }
 }
 
@@ -403,6 +515,8 @@ int main()
     RunRandomWorkloadTest();
     RunTraceReaderTest();
     RunTraceOrderTest();
+    RunTraceBatchBoundaryTest();
+    RunTracePartialAllocTest();
     RunTracePrefixRaceTest();
     RunConcurrentTraceReplayTest();
     constexpr int testOperations = 8;

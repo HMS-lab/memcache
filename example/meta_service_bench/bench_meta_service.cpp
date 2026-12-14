@@ -911,11 +911,17 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
                   << " timeouts=" << total[type].timeouts << "\n";
     }
     if (cfg.workloadGenerator != kLegacyWorkloadGenerator) {
-        std::cout << "Get keys: hits=" << readKeys.hits << " misses=" << readKeys.misses
+        std::cout << (cfg.trace.path.empty() ? "Get keys" : "Get pages")
+                  << ": hits=" << readKeys.hits << " misses=" << readKeys.misses
                   << " errors=" << readKeys.requested - readKeys.hits - readKeys.misses << "\n";
     }
     if (!cfg.trace.path.empty()) {
-        std::cout << "Replayed model requests: " << replayedRequests << "\n";
+        std::cout << "Replayed model requests: " << replayedRequests << "\n"
+                  << "Trace page size: " << bench::kTracePageTokens << " tokens, " << bench::kTraceKeysPerPage
+                  << " MMC keys per page\n"
+                  << "Trace page bytes by model: " << nlohmann::json(cfg.trace.modelPageBytes).dump() << "\n"
+                  << "Trace batch limit: " << cfg.trace.batchPages << " pages, "
+                  << cfg.trace.batchPages * bench::kTraceKeysPerPage << " MMC keys\n";
     }
     const uint64_t count = total[kOpPut].successCount + total[kOpPut].failureCount +
         total[kOpGet].successCount + total[kOpGet].failureCount;
@@ -1390,23 +1396,20 @@ public:
         : transport_(transport), cfg_(cfg), stats_(stats), rank_(rank), depth_(depth)
     {}
 
-    TraceBatch BeginRead(const std::vector<std::string> &keys, size_t offset)
+    TraceBatch BeginRead(const std::vector<std::string> &pages, size_t offset)
     {
-        auto batch = MakeBatch(keys, offset);
-        BatchIsExistResponse exist;
-        if (!Call(kOpExists, BatchIsExistRequest(batch), exist, [&](const auto &reply) {
-                return reply.results_.size() == batch.size() &&
-                       std::all_of(reply.results_.begin(), reply.results_.end(),
-                           [](Result result) { return result == MMC_OK || result == MMC_UNMATCHED_KEY; });
-            })) {
-            TraceBatch failed;
-            failed.ok = false;
-            return failed;
-        }
+        auto batch = MakeBatch(pages, offset);
         TraceBatch read;
+        BatchIsExistResponse exist;
+        if (!CheckExists(batch, exist)) {
+            read.ok = false;
+            return read;
+        }
         const auto firstMiss = std::find(exist.results_.begin(), exist.results_.end(), MMC_UNMATCHED_KEY);
         read.stop = firstMiss != exist.results_.end();
-        batch.resize(static_cast<size_t>(firstMiss - exist.results_.begin()));
+        // A missing V also disqualifies the preceding K from the prefix.
+        const auto prefixPages = static_cast<size_t>(firstMiss - exist.results_.begin()) / bench::kTraceKeysPerPage;
+        batch.resize(prefixPages * bench::kTraceKeysPerPage);
         if (batch.empty()) {
             return read;
         }
@@ -1418,10 +1421,11 @@ public:
             read.ok = false;
             return read;
         }
+        size_t prefixKeys = 0;
         for (size_t i = 0; i < batch.size(); ++i) {
             if (get.results_[i] == MMC_OK && !get.blobs_[i].empty()) {
-                if (read.pages == i) {
-                    ++read.pages;
+                if (prefixKeys == i) {
+                    ++prefixKeys;
                 }
                 // A race may leave leases beyond the first gap. Finish those as well.
                 AppendUpdates(read.update, batch[i], get.blobs_[i], operateId, MMC_READ_FINISH);
@@ -1429,7 +1433,8 @@ public:
                 read.ok = false;
             }
         }
-        read.stop = read.stop || read.pages < batch.size();
+        read.pages = prefixKeys / bench::kTraceKeysPerPage;
+        read.stop = read.stop || read.pages < prefixPages;
         return read;
     }
 
@@ -1438,17 +1443,34 @@ public:
         return Update(kOpReadFinish, read.update) && read.ok;
     }
 
-    TraceBatch BeginWrite(const std::vector<std::string> &keys, size_t offset, uint64_t pageBytes)
+    TraceBatch BeginWrite(const std::vector<std::string> &pages, size_t offset, uint64_t pageBytes)
     {
-        const auto batch = MakeBatch(keys, offset);
+        const auto candidates = MakeBatch(pages, offset);
+        TraceBatch write;
+        // Advance over all candidate pages, including pages with one or both objects already cached.
+        write.pages = candidates.size() / bench::kTraceKeysPerPage;
+        BatchIsExistResponse exist;
+        if (!CheckExists(candidates, exist)) {
+            write.ok = false;
+            return write;
+        }
+        std::vector<std::string> batch;
+        batch.reserve(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (exist.results_[i] == MMC_UNMATCHED_KEY) {
+                batch.push_back(candidates[i]);
+            }
+        }
+        if (batch.empty()) {
+            return write;
+        }
         const auto operateId = GenerateOperateId(rank_);
         // The default batch-put flags leave existing objects untouched on a concurrent allocation.
         constexpr uint32_t putFlags = 0;
         constexpr uint32_t copies = 1;
+        const auto objectBytes = pageBytes / bench::kTraceKeysPerPage;
         const std::vector<AllocOptions> options(batch.size(),
-            AllocOptions(pageBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
-        TraceBatch write;
-        write.pages = batch.size();
+            AllocOptions(objectBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
         BatchAllocResponse alloc;
         write.ok = Call(kOpAlloc, BatchAllocRequest(batch, options, putFlags, operateId, rank_),
             alloc, [&](const auto &reply) { return HasBatchShape(reply, batch.size()); });
@@ -1530,10 +1552,25 @@ private:
         return ok;
     }
 
-    std::vector<std::string> MakeBatch(const std::vector<std::string> &keys, size_t offset) const
+    std::vector<std::string> MakeBatch(const std::vector<std::string> &pages, size_t offset) const
     {
-        const auto count = std::min(cfg_.trace.batchSize, keys.size() - offset);
-        return {keys.begin() + offset, keys.begin() + offset + count};
+        const auto count = std::min(cfg_.trace.batchPages, pages.size() - offset);
+        std::vector<std::string> keys;
+        keys.reserve(count * bench::kTraceKeysPerPage);
+        for (size_t i = offset; i < offset + count; ++i) {
+            keys.push_back(pages[i] + "_k");
+            keys.push_back(pages[i] + "_v");
+        }
+        return keys;
+    }
+
+    bool CheckExists(const std::vector<std::string> &keys, BatchIsExistResponse &exist)
+    {
+        return Call(kOpExists, BatchIsExistRequest(keys), exist, [&](const auto &reply) {
+            return reply.results_.size() == keys.size() &&
+                   std::all_of(reply.results_.begin(), reply.results_.end(),
+                       [](Result result) { return result == MMC_OK || result == MMC_UNMATCHED_KEY; });
+        });
     }
 
     static bool HasBatchShape(const BatchAllocResponse &reply, size_t count)
@@ -1610,14 +1647,14 @@ public:
         const auto &request = requests_[requestIndex_];
         switch (stage_) {
             case Stage::START:
-                keys_.clear();
-                keys_.reserve(request.promptPages.size());
+                pages_.clear();
+                pages_.reserve(request.promptPages.size());
                 for (const auto page : request.promptPages) {
-                    keys_.push_back(keyPrefix_ + std::to_string(page));
+                    pages_.push_back(keyPrefix_ + std::to_string(page));
                 }
-                stats.readKeys.requested += keys_.size();
+                stats.readKeys.requested += pages_.size();
                 cursor_ = 0;
-                if (keys_.empty()) {
+                if (pages_.empty()) {
                     return BeginPrefill(request);
                 }
                 return BeginRead(cache, cfg);
@@ -1626,12 +1663,12 @@ public:
                 cursor_ += batch_.pages;
                 const bool stop = batch_.stop;
                 batch_ = {};
-                if (finished && !stop && cursor_ < keys_.size()) {
+                if (finished && !stop && cursor_ < pages_.size()) {
                     return BeginRead(cache, cfg);
                 }
                 stats.readKeys.hits += cursor_;
                 if (finished) {
-                    stats.readKeys.misses += keys_.size() - cursor_;
+                    stats.readKeys.misses += pages_.size() - cursor_;
                 }
                 return BeginPrefill(request);
             }
@@ -1664,9 +1701,9 @@ private:
 
     TraceClock::time_point BeginRead(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
     {
-        batch_ = cache.BeginRead(keys_, cursor_);
+        batch_ = cache.BeginRead(pages_, cursor_);
         stage_ = Stage::READ_FINISH;
-        return TraceClock::now() + std::chrono::milliseconds(batch_.pages == 0 ? 0 : cfg.readDelayMs);
+        return TraceClock::now() + std::chrono::milliseconds(HoldsLeases() ? cfg.readDelayMs : 0);
     }
 
     TraceClock::time_point BeginPrefill(const bench::TraceRequest &request)
@@ -1677,18 +1714,18 @@ private:
 
     TraceClock::time_point BeginWrite(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
     {
-        if (cursor_ == keys_.size()) {
+        if (cursor_ == pages_.size()) {
             stage_ = Stage::REQUEST_FINISH;
             return std::max(TraceClock::now(), decodeEnd_);
         }
-        batch_ = cache.BeginWrite(keys_, cursor_, requests_[requestIndex_].pageBytes);
+        batch_ = cache.BeginWrite(pages_, cursor_, requests_[requestIndex_].pageBytes);
         stage_ = Stage::WRITE_FINISH;
         return TraceClock::now() + std::chrono::milliseconds(HoldsLeases() ? cfg.writeDelayMs : 0);
     }
 
     std::string keyPrefix_;
     std::vector<bench::TraceRequest> requests_;
-    std::vector<std::string> keys_;
+    std::vector<std::string> pages_;
     TraceBatch batch_;
     TraceClock::time_point decodeEnd_{};
     size_t requestIndex_ = 0;
@@ -2525,7 +2562,8 @@ int main(int argc, char *argv[])
                   << "  Gap cap:      " << (cfg.trace.maxIdleGapMs ?
                       std::to_string(*cfg.trace.maxIdleGapMs) + " ms" : "uncapped") << "\n"
                   << "  Shuffle seed:  " << cfg.trace.shuffleSeed << "\n"
-                  << "  Batch limit:  " << cfg.trace.batchSize << "\n"
+                  << "  Page size:    " << bench::kTracePageTokens << " tokens\n"
+                  << "  Batch limit:  " << cfg.trace.batchPages << " pages\n"
                   << "  L3/proc:      " << cfg.capacityMB << " MB (mock DRAM)\n"
                   << "  Read delay:   " << cfg.trace.readDelayMs << " ms\n"
                   << "  Write delay:  " << cfg.trace.writeDelayMs << " ms\n";
