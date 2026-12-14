@@ -92,7 +92,29 @@ public:
     virtual Result Promote(const Key &key) = 0;
     // 批量提升冷热：一次持锁处理一批 key，替代逐 key Promote 的 O(N) 次锁申请/释放。
     // exist/查询等批量场景（如 batch_is_exist）先收集命中 key，再统一调用本接口。
-    virtual Result BatchPromote(const std::vector<Key> &keys) = 0;
+    // PromoteEntry 携带输出槽：value 回填命中的对象、result 回填逐 key 状态（命中 = MMC_OK、
+    // 缺失 = MMC_UNMATCHED_KEY），调用方按需置 null 跳过；一次 PromoteEntries 同时完成「查 + 提升」，
+    // 把逐 key Get 的 O(N) 次读锁也降为 O(1)，并省掉二次 map 查找。key 为视图类型（std::string_view）时
+    // 指向 Value 内部稳定存储，仅在本调用期间使用。
+    struct PromoteEntry {
+        Key key;
+        Value *value = nullptr;
+        Result *result = nullptr;
+    };
+
+    virtual void PromoteEntries(const std::vector<PromoteEntry> &entries) = 0;
+
+    // 便捷重载：不关心逐 key 结果时使用，等价于给每个 key 建一个无输出槽的 PromoteEntry。
+    Result BatchPromote(const std::vector<Key> &keys)
+    {
+        std::vector<PromoteEntry> entries;
+        entries.reserve(keys.size());
+        for (const auto &key : keys) {
+            entries.push_back({key});
+        }
+        PromoteEntries(entries);
+        return MMC_OK;
+    }
     virtual Result Demote(const Key &key) = 0;
     // 身份校验版本：调用方持有 Get 得到的 Value 时使用。仅当容器内 key 仍映射到 expected 时才更新 LRU，
     // 避免 Get 之后 key 被并发删除并同名重建时，把旧对象的懒删除/停泊状态误加到新对象上（ABA）

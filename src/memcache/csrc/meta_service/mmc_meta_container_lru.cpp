@@ -18,6 +18,7 @@
 #include <chrono>
 #include <list>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 
@@ -36,6 +37,7 @@ template<typename Key, typename Value>
 class MmcMetaContainerLRU : public MmcMetaContainer<Key, Value> {
 public:
     using typename MmcMetaContainer<Key, Value>::OwnedKey;
+    using typename MmcMetaContainer<Key, Value>::PromoteEntry;
 
     explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc) : getTypeFunc_(getTypeFunc)
     {
@@ -443,22 +445,32 @@ public:
         return MMC_OK;
     }
 
-    Result BatchPromote(const std::vector<Key> &keys) override
+    void PromoteEntries(const std::vector<PromoteEntry> &entries) override
     {
-        if (keys.empty()) {
-            return MMC_OK;
+        if (entries.empty()) {
+            return;
         }
         // 一次持锁处理整批，把逐 key Promote 的 O(N) 次锁申请/释放降为 O(1)；锁序与 Promote 一致（先 metaLock_ 再 lruLock_）。
         MmcReadGuard metaGuard(metaLock_);
-        MmcWriteGuard lruGuard(lruLock_);
-        for (const Key &key : keys) {
-            auto iter = metaMap_.find(key);
-            if (iter == metaMap_.end()) {
-                continue;
+        // 懒取 lruLock_：全部未命中时只付 meta 读锁，完全不碰写锁（仅命中才需要调整 LRU 链），
+        // 避免低命中批量查询与淘汰竞争写锁（写锁 guard 不可移动，用 optional + emplace 延迟构造）。
+        std::optional<MmcWriteGuard> lruGuard;
+        for (const auto &entry : entries) {
+            auto iter = metaMap_.find(entry.key);
+            const bool hit = iter != metaMap_.end();
+            if (entry.result != nullptr) {
+                *entry.result = hit ? MMC_OK : MMC_UNMATCHED_KEY;
             }
-            UpdateLRULocked(key, iter->second);
+            if (entry.value != nullptr) {
+                *entry.value = hit ? iter->second.value_ : Value{};
+            }
+            if (hit) {
+                if (!lruGuard) {
+                    lruGuard.emplace(lruLock_);
+                }
+                UpdateLRULocked(iter->first, iter->second);
+            }
         }
-        return MMC_OK;
     }
 
     Result Demote(const Key &key) override

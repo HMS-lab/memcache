@@ -935,6 +935,34 @@ TEST_F(MmcMetaServiceHttpTest, ProxyBatchOpsTrackCounters)
     EXPECT_EQ(afterSnapshot.batchRemoveFailureCount, beforeSnapshot.batchRemoveFailureCount);
 }
 
+TEST_F(MmcMetaServiceHttpTest, ProxyBatchPromoteResultsAlignedWithKeys)
+{
+    const std::string missingBatchPromoteKey = "http-contract-missing-batch-promote-key";
+
+    // 命中 + 缺失混合：results_ 与请求 keys 一一对应，命中 = MMC_OK、缺失 = MMC_UNMATCHED_KEY，
+    // 锁住客户端 SyncPromote 依赖的契约（size 对齐 + 逐 key 结果取值）。
+    BatchPromoteResponse batchPromoteResponse;
+    EXPECT_EQ(
+        metaMgrProxy_->BatchPromote(
+            BatchPromoteRequest(std::vector<std::string>{kHttpAllocKey, missingBatchPromoteKey}), batchPromoteResponse),
+        MMC_OK);
+    ASSERT_EQ(batchPromoteResponse.results_.size(), kHttpExpectedSegmentCount);
+    EXPECT_EQ(batchPromoteResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
+    EXPECT_EQ(batchPromoteResponse.results_.at(kHttpSecondItemIndex), MMC_UNMATCHED_KEY);
+
+    // 全命中：results_ 长度对齐且逐 key 均为 MMC_OK
+    BatchPromoteResponse allHitResponse;
+    EXPECT_EQ(metaMgrProxy_->BatchPromote(BatchPromoteRequest(std::vector<std::string>{kHttpAllocKey}), allHitResponse),
+              MMC_OK);
+    ASSERT_EQ(allHitResponse.results_.size(), 1U);
+    EXPECT_EQ(allHitResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
+
+    // 空批量：results_ 为空，仍返回 MMC_OK
+    BatchPromoteResponse emptyResponse;
+    EXPECT_EQ(metaMgrProxy_->BatchPromote(BatchPromoteRequest(std::vector<std::string>{}), emptyResponse), MMC_OK);
+    EXPECT_TRUE(emptyResponse.results_.empty());
+}
+
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithoutLocations_RemovesKey)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);

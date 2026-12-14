@@ -1326,6 +1326,47 @@ TEST_F(TestMmcMetaManager, BatchExist)
     metaMng->Stop();
 }
 
+TEST_F(TestMmcMetaManager, BatchPromote)
+{
+    MmcLocation loc{0, MEDIA_DRAM};
+    MmcLocalMemlInitInfo locInfo{0, 1000000};
+    uint64_t defaultTtl = 2000;
+    MmcRef<MmcMetaManager> metaMng = MmcMakeRef<MmcMetaManager>(defaultTtl, 70U, 60U);
+    metaMng->Start();
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    metaMng->Mount(loc, locInfo, blobMap);
+
+    AllocOptions allocReq{SIZE_32K, 1, MEDIA_DRAM, {0}, 0};
+    for (uint16_t i = 0U; i < 5U; ++i) {
+        string key = "batchPromoteKey_" + std::to_string(i);
+        MmcMemMetaDesc objMeta;
+        ASSERT_EQ(metaMng->Alloc(key, allocReq, 1, 0, objMeta), MMC_OK);
+        metaMng->UpdateState(key, loc, MMC_WRITE_OK, 1);
+    }
+
+    // 尾部 = 最早插入的 key0
+    auto tailBefore = MetaContainer(metaMng)->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailBefore.size(), 1U);
+    EXPECT_EQ(tailBefore[0], "batchPromoteKey_0");
+
+    // 批量提升 key0/key2 后，尾部变为 key1；逐 key 结果：命中 = MMC_OK
+    std::vector<Result> promoteResults;
+    EXPECT_EQ(metaMng->BatchPromote({"batchPromoteKey_0", "batchPromoteKey_2"}, promoteResults), MMC_OK);
+    ASSERT_EQ(promoteResults.size(), 2U);
+    EXPECT_EQ(promoteResults[0], MMC_OK);
+    EXPECT_EQ(promoteResults[1], MMC_OK);
+    auto tailAfter = MetaContainer(metaMng)->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailAfter.size(), 1U);
+    EXPECT_EQ(tailAfter[0], "batchPromoteKey_1");
+
+    // 缺失 key 静默跳过，返回 MMC_OK；逐 key 结果：缺失 = MMC_UNMATCHED_KEY
+    EXPECT_EQ(metaMng->BatchPromote({"missingKey_0"}, promoteResults), MMC_OK);
+    ASSERT_EQ(promoteResults.size(), 1U);
+    EXPECT_EQ(promoteResults[0], MMC_UNMATCHED_KEY);
+
+    metaMng->Stop();
+}
+
 TEST_F(TestMmcMetaManager, Remove)
 {
     MmcLocation loc{0, MEDIA_DRAM};
@@ -1353,6 +1394,50 @@ TEST_F(TestMmcMetaManager, Remove)
     ASSERT_TRUE(ret == MMC_OK);
     ret = metaMng->Remove("testKey2");
     ASSERT_TRUE(ret == MMC_OK);
+    metaMng->Stop();
+}
+
+// 批量读路径命中后仍需提升冷热：GetByRank 命中 key0 后 key0 提到队头，最冷变为 key1。
+// 若 ClassifyAndGroupMetaKeys 逐 key Promote 改为批量后漏掉提升，本用例会失败。
+TEST_F(TestMmcMetaManager, GetByRankPromotesHitKeys)
+{
+    MmcLocation loc{0, MEDIA_DRAM};
+    MmcLocalMemlInitInfo locInfo{0, 1000000};
+    uint64_t defaultTtl = 2000;
+    MmcRef<MmcMetaManager> metaMng = MmcMakeRef<MmcMetaManager>(defaultTtl, 70U, 60U);
+    metaMng->Start();
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    metaMng->Mount(loc, locInfo, blobMap);
+
+    AllocOptions allocReq{SIZE_32K, 1, MEDIA_DRAM, {0}, 0};
+    for (uint16_t i = 0U; i < 3U; ++i) {
+        string key = "getByRankKey_" + std::to_string(i);
+        MmcMemMetaDesc objMeta;
+        ASSERT_EQ(metaMng->Alloc(key, allocReq, 1, 0, objMeta), MMC_OK);
+        metaMng->UpdateState(key, loc, MMC_WRITE_OK, 1);
+    }
+
+    // 尾部 = 最早插入的 key0
+    auto tailBefore = MetaContainer(metaMng)->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailBefore.size(), 1U);
+    EXPECT_EQ(tailBefore[0], "getByRankKey_0");
+
+    // 仅命中 key0：key0 被提升到队头，最冷变为 key1；跨 512 分段边界（前后各命中 key0、中间 miss），
+    // 覆盖 ClassifyAndGroupMetaKeys 的分段批量 PromoteEntries 路径
+    constexpr size_t batchSize = 512;
+    std::vector<std::string> keys(batchSize + 1, "missing");
+    keys.front() = keys.back() = "getByRankKey_0";
+    std::vector<MmcMemMetaDesc> objMetas;
+    ASSERT_EQ(metaMng->GetByRank(keys, 1U, objMetas, {}, false), MMC_OK);
+    ASSERT_EQ(objMetas.size(), keys.size());
+    EXPECT_EQ(objMetas.front().numBlobs_, 1U);
+    EXPECT_EQ(objMetas[batchSize - 1].numBlobs_, 0U);
+    EXPECT_EQ(objMetas.back().numBlobs_, 1U);
+
+    auto tailAfter = MetaContainer(metaMng)->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailAfter.size(), 1U);
+    EXPECT_EQ(tailAfter[0], "getByRankKey_1");
+
     metaMng->Stop();
 }
 

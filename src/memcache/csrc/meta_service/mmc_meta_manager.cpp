@@ -431,6 +431,10 @@ bool MmcMetaManager::ClassifyExistingRewarm(size_t index, GetByRankContext &cont
     if (metaContainer_->Get(context.keys[index], existingMeta) != MMC_OK || existingMeta == nullptr) {
         return false;
     }
+    // ClassifyAndGroupMetaKey 不再逐 key Promote / 回填 objs，回温命中路径（含 Insert 失败回退）
+    // 统一在此显式保留冷热调整语义并回填对象。
+    metaContainer_->Promote(context.keys[index]);
+    context.objs[index] = existingMeta;
     ClassifyAndGroupMetaKey(index, existingMeta, context);
     return true;
 }
@@ -581,15 +585,30 @@ bool MmcMetaManager::CanDirectRead(uint32_t readerRank, uint32_t owner, uint8_t 
 void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context)
 {
     const std::string &key = context.keys[index];
-    context.objs[index] = memObj;
-    metaContainer_->Promote(key);
+    // 不在此处回填 objs / 逐 key Promote：批量读的「查 + 提升」统一由 ClassifyAndGroupMetaKeys
+    // 一次 PromoteEntries 完成（回填 objs 出参 + 提升命中 key），此处仅做只读分类。
+    // 批量取引用把「命中到分类」窗口扩大到整批：空 blob 时按 key 复查一次（映射可能已被并发同名重建）。
+    MmcMemObjMetaPtr current = memObj;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (ClassifyMetaBlobs(index, key, current, context)) {
+            return;
+        }
+        if (attempt == 0 && RecheckEmptyBlob(index, key, current, context)) {
+            continue;
+        }
+        MMC_LOG_WARN("key " << key << " exists but has no blob, respond as unmatched");
+        return;
+    }
+}
 
+bool MmcMetaManager::ClassifyMetaBlobs(size_t index, const std::string &key, const MmcMemObjMetaPtr &memObj,
+                                       GetByRankContext &context)
+{
     std::unique_lock<std::mutex> guard(memObj->Mutex());
     MmcBlobFilterPtr filterPtr = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_NONE, NONE);
     auto blobs = memObj->GetBlobs(filterPtr);
     if (blobs.empty()) {
-        MMC_LOG_WARN("key " << key << " exists but has no blob, respond as unmatched");
-        return;
+        return false;
     }
 
     auto classified =
@@ -601,13 +620,13 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
     if (selectedBlob != nullptr) {
         context.objMetas[index].FillFrom(memObj, selectedBlob);
         context.deferredLockList.push_back(index);
-        return;
+        return true;
     } else if (pendingBlob != nullptr) {
         // rewarm already in progress by another thread, wait concurrently
         context.pendingWaitList.push_back(index);
-        return;
+        return true;
     } else if (lowerBlob == nullptr) {
-        return;
+        return true;
     }
 
     MediaType srcMedia = static_cast<MediaType>(lowerBlob->Type());
@@ -615,34 +634,58 @@ void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPt
     if (dstMedia == MEDIA_HBM || dstMedia == MEDIA_NONE) {
         context.objMetas[index].FillFrom(memObj, lowerBlob);
         context.deferredLockList.push_back(index);
-        return;
+        return true;
     }
 
     if (srcMedia == MEDIA_SSD && static_cast<MediaType>(context.targetMediaType) == MEDIA_HBM &&
         CanDirectRead(context.opRankId, lowerBlob->GetDesc().rank_, context.slot, context.objMetas[index].fileSlot)) {
         context.objMetas[index].FillFrom(memObj, lowerBlob);
         context.deferredLockList.push_back(index);
-        return;
+        return true;
     }
 
     PrepareRewarmTask(key, index, memObj, lowerBlob, context);
+    return true;
+}
+
+bool MmcMetaManager::RecheckEmptyBlob(size_t index, const std::string &key, MmcMemObjMetaPtr &current,
+                                      GetByRankContext &context)
+{
+    MmcMemObjMetaPtr freshMeta;
+    if (metaContainer_->Get(key, freshMeta) != MMC_OK || freshMeta == nullptr || freshMeta == current) {
+        return false;
+    }
+    context.objs[index] = freshMeta;
+    current = freshMeta;
+    return true;
 }
 
 void MmcMetaManager::ClassifyAndGroupMetaKeys(GetByRankContext &context)
 {
-    for (size_t index = 0; index < context.keys.size(); ++index) {
-        MmcMemObjMetaPtr memObj;
-        auto ret = metaContainer_->Get(context.keys[index], memObj);
-        if (ret != MMC_OK) {
-            if (IsSsdMetadataSeparated()) {
-                // 分离模式下 SSD-only key 不在 Meta 中，记录后统一查询 UBSIO。
-                context.missingIndexes.push_back(index);
-            } else {
-                MMC_LOG_DEBUG("key: " << context.keys[index] << " not found in container, ret: " << ret);
-            }
-            continue;
+    // 分段批量「查 + 提升」：一次 PromoteEntries 同时回填 context.objs[i]（替代逐 key Get）并提升命中 key
+    // （替代逐 key Promote），把逐 key Get 的 O(N) 次读锁 + 逐 key Promote 的 O(N) 次写锁都降为 O(1)/段；
+    // 按 512 key 一段分批，缩短单段临界区、降低「命中到分类」期间刚命中 key 被并发淘汰的概率。
+    constexpr size_t kPromoteBatchSize = 512;
+    using PromoteEntry = MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>::PromoteEntry;
+    std::vector<PromoteEntry> entries;
+    entries.reserve(std::min(kPromoteBatchSize, context.keys.size()));
+    for (size_t start = 0; start < context.keys.size(); start += kPromoteBatchSize) {
+        const size_t end = std::min(start + kPromoteBatchSize, context.keys.size());
+        entries.clear();
+        for (size_t i = start; i < end; ++i) {
+            // key 为 string_view 视图，指向 context.keys 内字符串（0 字符串拷贝）；value 出参回填命中的对象。
+            entries.push_back({context.keys[i], &context.objs[i]});
         }
-        ClassifyAndGroupMetaKey(index, memObj, context);
+        metaContainer_->PromoteEntries(entries);
+        // 分类可能获取对象锁或申请回温空间，必须在分片锁释放后执行。
+        for (size_t i = start; i < end; ++i) {
+            if (context.objs[i] != nullptr) {
+                ClassifyAndGroupMetaKey(i, context.objs[i], context);
+            } else if (IsSsdMetadataSeparated()) {
+                // 分离模式下 SSD-only key 不在 Meta 中，记录后统一查询 UBSIO。
+                context.missingIndexes.push_back(i);
+            }
+        }
     }
 }
 
@@ -1114,7 +1157,8 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
 {
     results.assign(keys.size(), MMC_UNMATCHED_KEY);
     std::vector<std::string> prefetchCandidates;
-    std::vector<std::string> existKeys;
+    using PromoteEntry = MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>::PromoteEntry;
+    std::vector<PromoteEntry> hits;
     for (size_t i = 0; i < keys.size(); ++i) {
         MmcMemObjMetaPtr memObj;
         MmcMemBlobPtr upperBlob;
@@ -1122,7 +1166,8 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
         Result ret = ExistKeyCore(keys[i], memObj, upperBlob, lowerBlob);
         results[i] = ret;
         if (ret == MMC_OK) {
-            existKeys.push_back(keys[i]);
+            // 直接收集入参 keys[i] 的 string_view 视图（同步调用期间有效），省去 existKeys 字符串副本 + existKeyViews 中间数组。
+            hits.push_back({keys[i]});
             if (extConfig_.prefetchEnabled && upperBlob == nullptr && lowerBlob != nullptr) {
                 prefetchCandidates.push_back(keys[i]);
             }
@@ -1130,14 +1175,8 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
     }
 
     // 批量提升冷热：一次持锁处理所有命中 key，替代逐 key Promote 的 O(N) 次锁申请/释放
-    if (!existKeys.empty()) {
-        // 容器 key 为非拥有视图：此处 view 指向 existKeys 内的字符串，仅在本调用期间使用
-        std::vector<std::string_view> existKeyViews;
-        existKeyViews.reserve(existKeys.size());
-        for (const auto &existKey : existKeys) {
-            existKeyViews.emplace_back(existKey);
-        }
-        metaContainer_->BatchPromote(existKeyViews);
+    if (!hits.empty()) {
+        metaContainer_->PromoteEntries(hits);
     }
 
     // 聚合预取：命中的低层介质 key 由同一后台任务按 rank 批量回温。
@@ -1154,6 +1193,26 @@ Result MmcMetaManager::BatchExist(const std::vector<std::string> &keys, std::vec
 Result MmcMetaManager::PromoteKey(const std::string &key)
 {
     return metaContainer_->Promote(key);
+}
+
+Result MmcMetaManager::BatchPromote(const std::vector<std::string> &keys, std::vector<Result> &results)
+{
+    // 分段批量提升：单次持 lruLock_ 写锁处理超大批量会劣化尾延迟（#813 已实测），
+    // 此处与 GetByRank 热路径一致，按 512 key 一段分批提交，缩短单段临界区。
+    constexpr size_t kPromoteBatchSize = 512;
+    using PromoteEntry = MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>::PromoteEntry;
+    results.resize(keys.size());
+    std::vector<PromoteEntry> entries;
+    entries.reserve(std::min(kPromoteBatchSize, keys.size()));
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // key 为 string_view 视图，指向 keys 内字符串（0 字符串拷贝）；result 出参直接写回逐 key 状态。
+        entries.push_back({keys[i], nullptr, &results[i]});
+        if (entries.size() == kPromoteBatchSize || i + 1 == keys.size()) {
+            metaContainer_->PromoteEntries(entries);
+            entries.clear();
+        }
+    }
+    return MMC_OK;
 }
 
 void MmcMetaManager::CheckAndEvict(MediaType media, uint64_t wantAllocSize)

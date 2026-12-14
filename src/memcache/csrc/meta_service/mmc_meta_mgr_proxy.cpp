@@ -508,10 +508,21 @@ Result MmcMetaMgrProxy::BatchExistKey(const BatchIsExistRequest &req, BatchIsExi
 
 Result MmcMetaMgrProxy::BatchPromote(const BatchPromoteRequest &req, BatchPromoteResponse &resp)
 {
-    resp.results_.reserve(req.keys_.size());
-    for (size_t i = 0; i < req.keys_.size(); ++i) {
-        auto ret = metaMangerPtr_->PromoteKey(req.keys_[i]);
-        resp.results_.emplace_back(ret);
+    // 批量提升冷热：一次持锁处理整批，替代逐 key PromoteKey 的 O(N) 次锁申请/释放。
+    // 客户端已把 promote 合并成一条 RPC，服务端也应在容器内一次批量处理，避免 metaLock_/lruLock_ 逐 key 加锁。
+    // results_ 与请求 keys 一一对应：命中 = MMC_OK、缺失 = MMC_UNMATCHED_KEY，与改造前逐 key PromoteKey 语义一致。
+    std::vector<Result> results;
+    metaMangerPtr_->BatchPromote(req.keys_, results); // 向量入参恒返回 MMC_OK，逐 key 状态在 results_ 里表达
+    resp.results_ = std::move(results);
+    // 统计缺失 key 保留可观测性（替代改造前逐 key Promote 对缺失 key 的 ERROR 日志；批量下缺失属正常竞争，降级 DEBUG）。
+    size_t skipped = 0;
+    for (Result r : resp.results_) {
+        if (r == MMC_UNMATCHED_KEY) {
+            ++skipped;
+        }
+    }
+    if (skipped > 0) {
+        MMC_LOG_DEBUG("batch promote skipped " << skipped << " missing keys out of " << req.keys_.size());
     }
     return MMC_OK;
 }

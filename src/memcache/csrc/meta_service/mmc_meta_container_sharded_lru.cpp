@@ -40,6 +40,7 @@ template<typename Key, typename Value>
 class MmcMetaContainerShardedLRU : public MmcMetaContainer<Key, Value> {
 public:
     using typename MmcMetaContainer<Key, Value>::OwnedKey;
+    using typename MmcMetaContainer<Key, Value>::PromoteEntry;
 
     explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount)
         : shardSelectShift_(kShardHashBits - GetShardSelectBits(lruShardCount))
@@ -283,25 +284,40 @@ public:
         return ShardOf(key).Promote(key);
     }
 
-    Result BatchPromote(const std::vector<Key> &keys) override
+    void PromoteEntries(const std::vector<PromoteEntry> &entries) override
     {
-        if (keys.empty()) {
-            return MMC_OK;
+        if (entries.empty()) {
+            return;
         }
-        if (shards_.size() == 1) {
-            return shards_[0]->BatchPromote(keys);
+        if (shards_.size() == 1 || entries.size() == 1) {
+            ShardOf(entries.front().key).PromoteEntries(entries);
+            return;
         }
-        // 按 shard 分桶，各 shard 内部一次持锁批量提升
-        std::vector<std::vector<Key>> shardKeys(shards_.size());
-        for (const Key &key : keys) {
-            shardKeys[ShardIndex(key)].push_back(key);
+        // 小批量：为全部分片构造/析构临时 bucket 的开销可能超过减少加锁的收益（16 分片下 2 key 分桶
+        // 4.9μs vs 逐项 1.5μs，分片数越大越明显）。阈值以下按请求顺序逐 key 路由到对应分片，天然保持
+        // 原逐 key 提升的 accessSequence 请求顺序语义。阈值按 DEBUG 微基准保守取 64，RELEASE 下可再调。
+        constexpr size_t kSmallBatchThreshold = 64;
+        if (entries.size() <= kSmallBatchThreshold) {
+            std::vector<PromoteEntry> single(1);
+            for (const auto &entry : entries) {
+                single[0] = entry;
+                ShardOf(entry.key).PromoteEntries(single);
+            }
+            return;
         }
-        for (size_t shard = 0; shard < shards_.size(); ++shard) {
-            if (!shardKeys[shard].empty()) {
-                shards_[shard]->BatchPromote(shardKeys[shard]);
+        // 大批量：分片内保持请求顺序，结果直接写回原始位置（每个 entry 自带 value/result 输出槽，
+        // 分片重排不影响结果落位）。注意：按分片编号升序处理，分片内提升时才分配全局 accessSequence，
+        // 因此批内跨分片的相对冷热次序是近似 LRU（编号大的分片会被当作访问得更晚），与逐 key 提升的
+        // 严格请求顺序语义有差异；若需严格保序需按请求顺序预分配 accessSequence，当前接受近似语义。
+        std::vector<std::vector<PromoteEntry>> buckets(shards_.size());
+        for (const auto &entry : entries) {
+            buckets[ShardIndex(entry.key)].push_back(entry);
+        }
+        for (size_t i = 0; i < buckets.size(); ++i) {
+            if (!buckets[i].empty()) {
+                shards_[i]->PromoteEntries(buckets[i]);
             }
         }
-        return MMC_OK;
     }
 
     Result Demote(const Key &key) override

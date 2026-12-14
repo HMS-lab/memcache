@@ -785,3 +785,60 @@ TEST_F(TestMmcMetaContainerLRU, GetEvictCandidateKeysForSsdReturnsEmpty)
     EXPECT_EQ(ssdContainer->GetKeyCount(MEDIA_SSD), 0U);
     EXPECT_TRUE(ssdContainer->GetEvictCandidateKeys(MEDIA_SSD, 5U).empty());
 }
+
+// 批量提升把一批 key 提到队头，LRU 尾部顺序随之更新
+TEST_F(TestMmcMetaContainerLRU, BatchPromoteUpdatesLruOrder)
+{
+    constexpr int testValue = 100;
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(container->Insert("key" + std::to_string(i), testValue), MMC_OK);
+    }
+    // 插入后 LRU 链（front=MRU）：[key4, key3, key2, key1, key0]，尾部即最冷 key0
+    auto tailBefore = container->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailBefore.size(), 1U);
+    EXPECT_EQ(tailBefore[0], "key0");
+
+    // 批量提升 key0、key2：两者依次提到队头，最冷变为 key1
+    EXPECT_EQ(container->BatchPromote({"key0", "key2"}), MMC_OK);
+    auto tailAfter = container->GetEvictCandidateKeys(MEDIA_DRAM, 1U);
+    ASSERT_EQ(tailAfter.size(), 1U);
+    EXPECT_EQ(tailAfter[0], "key1");
+}
+
+// 批量提升跳过不存在的 key，不报错、不影响已存在的 key
+TEST_F(TestMmcMetaContainerLRU, BatchPromoteSkipsMissingKeys)
+{
+    constexpr int testValue = 100;
+    EXPECT_EQ(container->Insert("key1", testValue), MMC_OK);
+    EXPECT_EQ(container->BatchPromote({"key1", "missing"}), MMC_OK);
+    int value = 0;
+    EXPECT_EQ(container->Get("key1", value), MMC_OK);
+    EXPECT_EQ(value, testValue);
+}
+
+// 空批量提升为空操作，返回 MMC_OK
+TEST_F(TestMmcMetaContainerLRU, BatchPromoteEmpty)
+{
+    EXPECT_EQ(container->BatchPromote({}), MMC_OK);
+}
+
+// 批量提升同样复活懒删除 key（清懒标志并提到队头），与单 key Promote 语义一致
+TEST_F(TestMmcMetaContainerLRU, BatchPromoteRevivesLazyKey)
+{
+    const size_t numKeys = 3;
+    for (size_t i = 0; i < numKeys; ++i) {
+        container->Insert("key" + std::to_string(i), static_cast<int>(i));
+    }
+    EXPECT_EQ(container->Demote("key0"), MMC_OK);
+    EXPECT_EQ(container->BatchPromote({"key0", "key1"}), MMC_OK);
+    // key0 复活、key1 提到队头；懒后缀清空，淘汰按普通 LRU 顺序：key2 最冷最先
+    std::vector<std::string> evicted;
+    auto moveFunc = [&evicted](const std::string &key, const int &, MediaType) -> EvictResult {
+        evicted.push_back(key);
+        return EvictResult::REMOVE;
+    };
+    for (size_t i = 0; i < numKeys; ++i) {
+        ASSERT_TRUE(container->EvictOneLeastRecentlyUsed(moveFunc, MEDIA_DRAM));
+    }
+    EXPECT_EQ(evicted, (std::vector<std::string>{"key2", "key0", "key1"}));
+}

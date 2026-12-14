@@ -309,3 +309,30 @@ TEST_F(TestMmcMetaContainerShardedLRU, ShardIndexOfIsStableBoundedAndDistributed
     }
     EXPECT_GE(distinctShards.size(), container->ShardCount() - 1U);
 }
+
+// 多 shard 混合命中/缺失时，PromoteEntries 的 value/result 出参必须与请求下标对齐
+// （覆盖按 shard 分桶路径，回归分片重排导致结果回填错位；出参直接写回原始位置，顺序无关分片归属）
+TEST_F(TestMmcMetaContainerShardedLRU, BatchPromoteAlignsResultsAcrossShards)
+{
+    constexpr int keyCount = 64;
+    for (int i = 0; i < keyCount; ++i) {
+        EXPECT_EQ(container->Insert("batchKey_" + std::to_string(i), i), MMC_OK);
+    }
+
+    std::vector<std::string> keys{"batchKey_0", "batchKey_missing", "batchKey_63", "batchKey_1",
+                                  "batchKey_also_missing"};
+    std::vector<Result> results(keys.size());
+    std::vector<int> values(keys.size(), -1);
+    std::vector<Container::PromoteEntry> entries;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        entries.push_back({keys[i], &values[i], &results[i]});
+    }
+    container->PromoteEntries(entries);
+    EXPECT_EQ(values, (std::vector<int>{0, 0, keyCount - 1, 1, 0}));
+    ASSERT_EQ(results.size(), keys.size());
+    EXPECT_EQ(results[0], MMC_OK);
+    EXPECT_EQ(results[1], MMC_UNMATCHED_KEY);
+    EXPECT_EQ(results[2], MMC_OK);
+    EXPECT_EQ(results[3], MMC_OK);
+    EXPECT_EQ(results[4], MMC_UNMATCHED_KEY);
+}

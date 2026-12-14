@@ -600,6 +600,15 @@ public:
     Result PromoteKey(const std::string &key);
 
     /**
+     * @brief Batch promote a set of keys in a single lock pass, replacing per-key Promote
+     *        (which acquires/releases the container lock O(N) times).
+     * @param keys          [in] keys to promote; missing keys are silently skipped (best-effort)
+     * @param results       [out] per-key result, one-to-one with keys: hit = MMC_OK,
+     *                       missing = MMC_UNMATCHED_KEY (matches per-key PromoteKey semantics)
+     */
+    Result BatchPromote(const std::vector<std::string> &keys, std::vector<Result> &results);
+
+    /**
      * @brief Rewarm blob from SSD to DRAM (P5: SSD→DRAM回温)
      * @param key           [in] key of the meta object
      * @param objMeta       [in] meta object (already looked up, lock held)
@@ -1289,6 +1298,21 @@ private:
      * @param context          [in/out] 批量查询结果和回温分组
      */
     void ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context);
+
+    /**
+     * @brief 对单个 Meta 对象做只读分类（非空 blob 路径）。空 blob 时返回 false，
+     *        由调用方按 key 复查（批量取引用窗口内可能被并发删除+同名重建）。
+     * @return true 已分类完成（含无可用 blob 的未命中），false 空 blob 需复查
+     */
+    bool ClassifyMetaBlobs(size_t index, const std::string &key, const MmcMemObjMetaPtr &memObj,
+                           GetByRankContext &context);
+
+    /**
+     * @brief 空 blob 时按 key 复查一次：映射已更换则更新 current 并返回 true 供重试
+     * @param current          [in/out] 当前（可能已过期的）对象，命中新对象时更新
+     * @return true 已切换到新对象，可重试分类；false 未命中，按未命中处理
+     */
+    bool RecheckEmptyBlob(size_t index, const std::string &key, MmcMemObjMetaPtr &current, GetByRankContext &context);
 
     /**
      * @brief 批量查询并分类 Meta key，记录需要继续查询存储的缺失项

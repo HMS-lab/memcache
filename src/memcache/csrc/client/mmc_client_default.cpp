@@ -1414,12 +1414,16 @@ void MmcClientDefault::SyncPromote(BatchPromoteRequest &request, const std::stri
     }
 }
 
-void MmcClientDefault::AsyncPromote(BatchPromoteRequest &request, const std::string &opName)
+void MmcClientDefault::AsyncPromote(std::vector<std::string> keys, const std::string &opName)
 {
-    auto future =
-        threadPool_->Enqueue([this, opName](BatchPromoteRequest requestL) { SyncPromote(requestL, opName); }, request);
-    if (!future.valid()) {
-        SyncPromote(request, opName);
+    // 按值接收 keys（调用方 std::move 进来，省掉 promoteKeys→request 的整段拷贝）；
+    // 用 shared_ptr 承载 request 供 lambda 捕获，避免再把整段 keys 拷进 lambda；
+    // 入队失败时同步兜底，避免线程池停止/满时热 key 静默不提升。
+    auto request = std::make_shared<BatchPromoteRequest>();
+    request->keys_ = std::move(keys);
+    auto promote = [this, request, opName]() { SyncPromote(*request, opName); };
+    if (!threadPool_->Enqueue(promote).valid()) {
+        promote();
     }
 }
 
@@ -1766,8 +1770,7 @@ Result MmcClientDefault::BatchCopyWritePath(std::vector<void *> &gvas, std::vect
     }
     if (!promoteKeys.empty()) {
         gvaBlobTracker_.MarkPromoted(promoteKeys);
-        BatchPromoteRequest promoteReq{promoteKeys};
-        AsyncPromote(promoteReq, "batch copy write promote");
+        AsyncPromote(std::move(promoteKeys), "batch copy write promote");
     }
     if (toGvas.empty()) {
         return MMC_OK;
@@ -1805,8 +1808,7 @@ Result MmcClientDefault::BatchCopyReadPath(std::vector<void *> &gvas, std::vecto
 
     if (!promoteKeys.empty()) {
         gvaBlobTracker_.MarkPromoted(promoteKeys);
-        BatchPromoteRequest promoteReq{promoteKeys};
-        AsyncPromote(promoteReq, "batch copy read promote");
+        AsyncPromote(std::move(promoteKeys), "batch copy read promote");
     }
 
     Result readResult = BatchDataOperation(gvas, buffers, sizes, direct);
