@@ -58,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
@@ -1382,6 +1383,12 @@ bool WaitTraceDelay(std::chrono::steady_clock::duration delay)
     return false;
 }
 
+struct TracePages {
+    std::string prefix;
+    std::vector<uint64_t> ids;
+    uint64_t pageBytes;
+};
+
 struct TraceBatch {
     BatchUpdateRequest update;
     size_t pages = 0;
@@ -1396,7 +1403,7 @@ public:
         : transport_(transport), cfg_(cfg), stats_(stats), rank_(rank), depth_(depth)
     {}
 
-    TraceBatch BeginRead(const std::vector<std::string> &pages, size_t offset)
+    TraceBatch BeginRead(const TracePages &pages, size_t offset)
     {
         auto batch = MakeBatch(pages, offset);
         TraceBatch read;
@@ -1443,7 +1450,7 @@ public:
         return Update(kOpReadFinish, read.update) && read.ok;
     }
 
-    TraceBatch BeginWrite(const std::vector<std::string> &pages, size_t offset, uint64_t pageBytes)
+    TraceBatch BeginWrite(const TracePages &pages, size_t offset)
     {
         const auto candidates = MakeBatch(pages, offset);
         TraceBatch write;
@@ -1468,7 +1475,7 @@ public:
         // The default batch-put flags leave existing objects untouched on a concurrent allocation.
         constexpr uint32_t putFlags = 0;
         constexpr uint32_t copies = 1;
-        const auto objectBytes = pageBytes / bench::kTraceKeysPerPage;
+        const auto objectBytes = pages.pageBytes / bench::kTraceKeysPerPage;
         const std::vector<AllocOptions> options(batch.size(),
             AllocOptions(objectBytes, copies, MEDIA_DRAM, {rank_}, putFlags));
         BatchAllocResponse alloc;
@@ -1552,14 +1559,15 @@ private:
         return ok;
     }
 
-    std::vector<std::string> MakeBatch(const std::vector<std::string> &pages, size_t offset) const
+    std::vector<std::string> MakeBatch(const TracePages &pages, size_t offset) const
     {
-        const auto count = std::min(cfg_.trace.batchPages, pages.size() - offset);
+        const auto count = std::min(cfg_.trace.batchPages, pages.ids.size() - offset);
         std::vector<std::string> keys;
         keys.reserve(count * bench::kTraceKeysPerPage);
         for (size_t i = offset; i < offset + count; ++i) {
-            keys.push_back(pages[i] + "_k");
-            keys.push_back(pages[i] + "_v");
+            const auto key = pages.prefix + std::to_string(pages.ids[i]);
+            keys.push_back(key + "_k");
+            keys.push_back(key + "_v");
         }
         return keys;
     }
@@ -1618,6 +1626,66 @@ TraceClock::duration TraceDuration(double seconds)
     return std::chrono::duration_cast<TraceClock::duration>(std::chrono::duration<double>(seconds));
 }
 
+// One FIFO per client. Keep each suffix as page IDs and expand only the head batch into MMC keys.
+class TraceWriteQueue {
+public:
+    void Enqueue(TracePages pages, size_t firstMissing)
+    {
+        if (firstMissing == pages.ids.size()) {
+            return;
+        }
+        if (firstMissing != 0) {
+            pages.ids = std::vector<uint64_t>(pages.ids.begin() + firstMissing, pages.ids.end());
+        }
+        if (pending_.empty()) {
+            readyAt_ = TraceClock::now();
+        }
+        pending_.push_back(std::move(pages));
+    }
+
+    TraceClock::time_point NextEvent() const
+    {
+        return readyAt_;
+    }
+
+    bool HoldsLeases() const
+    {
+        return !batch_.update.keys_.empty();
+    }
+
+    void Advance(TraceCacheClient &cache, int writeDelayMs)
+    {
+        if (!HoldsLeases()) {
+            batch_ = cache.BeginWrite(pending_.front(), offset_);
+            if (HoldsLeases()) {
+                readyAt_ = TraceClock::now() + std::chrono::milliseconds(writeDelayMs);
+                return;
+            }
+        }
+        cache.FinishWrite(batch_, true);
+        offset_ += batch_.pages;
+        batch_ = {};
+        if (offset_ == pending_.front().ids.size()) {
+            pending_.pop_front();
+            offset_ = 0;
+        }
+        readyAt_ = pending_.empty() ? TraceClock::time_point::max() : TraceClock::now();
+    }
+
+    void Abort(TraceCacheClient &cache)
+    {
+        if (HoldsLeases()) {
+            cache.FinishWrite(batch_, false);
+        }
+    }
+
+private:
+    std::deque<TracePages> pending_;
+    size_t offset_ = 0;
+    TraceBatch batch_;
+    TraceClock::time_point readyAt_ = TraceClock::time_point::max();
+};
+
 class TraceSession {
 public:
     TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests)
@@ -1631,30 +1699,21 @@ public:
 
     void Abort(TraceCacheClient &cache)
     {
-        if (!HoldsLeases()) {
-            return;
-        }
-        if (stage_ == Stage::READ_FINISH) {
+        if (HoldsLeases()) {
             cache.FinishRead(batch_);
-        } else {
-            cache.FinishWrite(batch_, false);
         }
     }
 
-    std::optional<TraceClock::time_point> Advance(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg,
-                                                 ThreadStats &stats)
+    std::optional<TraceClock::time_point> Advance(TraceCacheClient &cache, TraceWriteQueue &writes,
+                                                 const bench::TraceReplayConfig &cfg, ThreadStats &stats)
     {
-        const auto &request = requests_[requestIndex_];
+        auto &request = requests_[requestIndex_];
         switch (stage_) {
             case Stage::START:
-                pages_.clear();
-                pages_.reserve(request.promptPages.size());
-                for (const auto page : request.promptPages) {
-                    pages_.push_back(keyPrefix_ + std::to_string(page));
-                }
-                stats.readKeys.requested += pages_.size();
+                pages_ = {keyPrefix_, std::move(request.promptPages), request.pageBytes};
+                stats.readKeys.requested += pages_.ids.size();
                 cursor_ = 0;
-                if (pages_.empty()) {
+                if (pages_.ids.empty()) {
                     return BeginPrefill(request);
                 }
                 return BeginRead(cache, cfg);
@@ -1663,23 +1722,19 @@ public:
                 cursor_ += batch_.pages;
                 const bool stop = batch_.stop;
                 batch_ = {};
-                if (finished && !stop && cursor_ < pages_.size()) {
+                if (finished && !stop && cursor_ < pages_.ids.size()) {
                     return BeginRead(cache, cfg);
                 }
                 stats.readKeys.hits += cursor_;
                 if (finished) {
-                    stats.readKeys.misses += pages_.size() - cursor_;
+                    stats.readKeys.misses += pages_.ids.size() - cursor_;
                 }
                 return BeginPrefill(request);
             }
             case Stage::PREFILL_FINISH:
-                decodeEnd_ = TraceClock::now() + TraceDuration(request.decodeSec);
-                return BeginWrite(cache, cfg);
-            case Stage::WRITE_FINISH:
-                cache.FinishWrite(batch_, true);
-                cursor_ += batch_.pages;
-                batch_ = {};
-                return BeginWrite(cache, cfg);
+                writes.Enqueue(std::move(pages_), cursor_);
+                stage_ = Stage::REQUEST_FINISH;
+                return TraceClock::now() + TraceDuration(request.decodeSec);
             case Stage::REQUEST_FINISH: {
                 ++stats.replayedRequests;
                 if (++requestIndex_ == requests_.size()) {
@@ -1697,7 +1752,7 @@ public:
     }
 
 private:
-    enum class Stage { START, READ_FINISH, PREFILL_FINISH, WRITE_FINISH, REQUEST_FINISH };
+    enum class Stage { START, READ_FINISH, PREFILL_FINISH, REQUEST_FINISH };
 
     TraceClock::time_point BeginRead(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
     {
@@ -1712,22 +1767,10 @@ private:
         return TraceClock::now() + TraceDuration(request.prefillSec);
     }
 
-    TraceClock::time_point BeginWrite(TraceCacheClient &cache, const bench::TraceReplayConfig &cfg)
-    {
-        if (cursor_ == pages_.size()) {
-            stage_ = Stage::REQUEST_FINISH;
-            return std::max(TraceClock::now(), decodeEnd_);
-        }
-        batch_ = cache.BeginWrite(pages_, cursor_, requests_[requestIndex_].pageBytes);
-        stage_ = Stage::WRITE_FINISH;
-        return TraceClock::now() + std::chrono::milliseconds(HoldsLeases() ? cfg.writeDelayMs : 0);
-    }
-
     std::string keyPrefix_;
     std::vector<bench::TraceRequest> requests_;
-    std::vector<std::string> pages_;
+    TracePages pages_{};
     TraceBatch batch_;
-    TraceClock::time_point decodeEnd_{};
     size_t requestIndex_ = 0;
     size_t cursor_ = 0;
     Stage stage_ = Stage::START;
@@ -1744,11 +1787,12 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
     const auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
 
     TraceCacheClient cache(transport, cfg, stats, rank, depth);
+    TraceWriteQueue writes;
     std::multimap<TraceClock::time_point, TraceSession> active;
     size_t nextTrace = 0;
     while (gStopSignal == 0 && !transport.Failed()) {
         // A long JSONL record can take longer to parse than a transfer. Admit sessions between leases.
-        if (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces &&
+        if (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces && !writes.HoldsLeases() &&
             std::none_of(active.begin(), active.end(), [](const auto &entry) { return entry.second.HoldsLeases(); })) {
             while (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces && gStopSignal == 0) {
                 const auto index = order[nextTrace++];
@@ -1756,19 +1800,27 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
                 active.emplace(TraceClock::now(), TraceSession(index, std::move(requests)));
             }
         }
-        if (active.empty()) {
+        const auto nextSession = active.empty() ? TraceClock::time_point::max() : active.begin()->first;
+        const auto nextEvent = std::min(nextSession, writes.NextEvent());
+        if (nextEvent == TraceClock::time_point::max()) {
             return gStopSignal == 0 && !transport.Failed() && nextTrace == order.size();
         }
-        if (!WaitTraceDelay(active.begin()->first - TraceClock::now())) {
+        if (!WaitTraceDelay(nextEvent - TraceClock::now())) {
             break;
         }
+        // Prioritize an overdue lease release even when an earlier session event is also ready.
+        if (writes.NextEvent() <= nextSession || (writes.HoldsLeases() && writes.NextEvent() <= TraceClock::now())) {
+            writes.Advance(cache, cfg.trace.writeDelayMs);
+            continue;
+        }
         auto event = active.extract(active.begin());
-        if (const auto next = event.mapped().Advance(cache, cfg.trace, stats); next) {
+        if (const auto next = event.mapped().Advance(cache, writes, cfg.trace, stats); next) {
             event.key() = *next;
             active.insert(std::move(event));
         }
     }
     if (!transport.Failed()) {
+        writes.Abort(cache);
         for (auto &entry : active) {
             entry.second.Abort(cache);
         }

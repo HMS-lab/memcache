@@ -85,8 +85,8 @@ before launch. Each client seeks to a record and parses it when admitting that s
   simulated transfer batch. Set either to zero for a run without that transfer delay.
 - `workload.max_active_traces` defaults to 8 per client and accepts 1 through 64.
   `workload.max_idle_gap_ms` caps the recorded idle time before each subsequent request. It defaults
-  to 5000. Use zero to remove idle gaps or `null` to preserve them. The gap starts after the previous
-  request finishes its simulated work. `workload.shuffle_seed` defaults to zero. A fixed seed and
+  to 5000. Use zero to remove idle gaps or `null` to preserve them. The gap starts when the previous
+  request finishes decode, even if its L3 writes are pending. `workload.shuffle_seed` defaults to zero. A fixed seed and
   client rank reproduce the session admission order for the same file and shuffle implementation.
   RPC arrival order at MetaService depends on runtime scheduling.
 - Replay forbids `threads`, `ops`, `blobsize`, `batch`, `queue_depth`, `keyspace`, `warmup`,
@@ -98,14 +98,25 @@ After each simulated load, `MMC_READ_FINISH` releases every acquired lease, incl
 incomplete pair or pages after a gap caused by concurrent eviction.
 Prefill takes the recorded `ttft` seconds when present. For non-streaming requests without
 TTFT, replay divides `api_time` between prefill and decode in proportion to input and output token
-counts. If both counts are zero, replay assigns the full duration to prefill. For each batch of
-remaining full prompt pages, replay checks EXISTS again and sends only missing objects to ALLOC.
+counts. If both counts are zero, replay assigns the full duration to prefill.
+
+After prefill, the session queues the remaining full prompt pages and starts decode. A single FIFO
+write queue serves all sessions in each client process. The workload thread processes one write
+batch at a time, in order, finishing a request's entire suffix before starting the next queued suffix.
+When a batch reaches the front, replay checks EXISTS again and sends only missing objects to ALLOC.
 If `A_k` exists and `A_v` is missing, it writes only `A_v`. After the simulated write, a batch
 UPDATE with `MMC_WRITE_OK` commits the allocated objects and releases their leases.
 
-Decode uses the remainder of `api_time` after prefill and can overlap the simulated prompt write.
-The trace gives output lengths for timing. Decoding contributes to request pacing, and only full prompt
-pages have identities used for L3 writes.
+Decode uses the remainder of `api_time` after prefill. While a write transfer timer runs, the event
+loop can advance reads, prefill, decode and subsequent requests. A later request can miss a page
+whose write is pending. An in-progress metadata call can delay a due UPDATE. Replay gives overdue
+write completions priority when control returns to the loop and parses new sessions between leases.
+Output lengths affect timing only.
+
+The queue stores page IDs and can grow if prefill produces pages faster than the client writes them.
+At 500 ms per nonempty write batch, one client can transfer at most two such batches per second
+before RPC overhead. The measured workload includes draining queued writes after the last decode.
+On interruption the client attempts to release active leases and discards queued work.
 
 The full corpus contains 77,858 model requests in 470 sessions. Its recorded request durations
 sum to about 5.6 days and its recorded idle gaps sum to about 99.1 days. With one active session
