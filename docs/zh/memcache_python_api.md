@@ -62,7 +62,7 @@ MetaConfig是元数据服务的启动配置类，用于设置MetaService的监�
 | ha_enable | bool | false | 是否启用高可用部署 |
 | log_level | str | "info" | 日志级别：debug, info, warn, error |
 | log_path | str | "/var/log/memcache_hybrid" | 日志目录 |
-| log_rotation_file_size | int | 20 | 日志滚动文件大小，单位MB |
+| log_rotation_file_size | int | 20 | 日志滚动文件大小，范围为 1–500 MB，超出范围的整数会引发 `ValueError` |
 | log_rotation_file_count | int | 50 | 日志滚动文件数量 |
 | log_output_target | str | "file" | 日志输出目标：screen（仅stdout），file（仅滚动文件），both（stdout + 滚动文件） |
 | evict_threshold_high | int | 90 | 驱逐高水位百分比 |

@@ -13,6 +13,7 @@
 #include <pybind11/numpy.h>
 
 #include "mmc.h"
+#include "mmc_config_const.h"
 #include "mmc_def.h"
 #include "mmc_ptracer.h"
 #include "mmc_meta_service_process.h"
@@ -575,6 +576,20 @@ void BindMetaEndpoints(py::class_<mmc_meta_service_config_t> &metaConfigClass)
                 )pbdoc");
 }
 
+void SetLogRotationFileSize(mmc_meta_service_config_t &config, py::handle value)
+{
+    int overflow = 0;
+    const long sizeMb = PyLong_AsLongAndOverflow(value.ptr(), &overflow);
+    if (PyErr_Occurred()) {
+        throw py::error_already_set();
+    }
+    if (overflow != 0 || sizeMb < MIN_LOG_ROTATION_FILE_SIZE || sizeMb > MAX_LOG_ROTATION_FILE_SIZE) {
+        throw py::value_error("log_rotation_file_size must be between " + std::to_string(MIN_LOG_ROTATION_FILE_SIZE) +
+                              " and " + std::to_string(MAX_LOG_ROTATION_FILE_SIZE) + " MB");
+    }
+    config.logRotationFileSize = static_cast<int32_t>(sizeMb) * MB_NUM;
+}
+
 void BindMetaLogging(py::class_<mmc_meta_service_config_t> &metaConfigClass)
 {
     metaConfigClass
@@ -596,12 +611,10 @@ void BindMetaLogging(py::class_<mmc_meta_service_config_t> &metaConfigClass)
                 )pbdoc")
         .def_property(
             "log_rotation_file_size",
-            [](const mmc_meta_service_config_t &config) { return config.logRotationFileSize / (1024 * 1024); },
-            [](mmc_meta_service_config_t &config, int32_t value) {
-                config.logRotationFileSize = value * (1024 * 1024);
-            },
+            [](const mmc_meta_service_config_t &config) { return config.logRotationFileSize / MB_NUM; },
+            &SetLogRotationFileSize,
             R"pbdoc(
-                    Log rotation file size in MB.
+                    Log rotation file size in MB, from 1 to 500 inclusive.
                 )pbdoc")
         .def_readwrite("log_rotation_file_count", &mmc_meta_service_config_t::logRotationFileCount,
                        R"pbdoc(

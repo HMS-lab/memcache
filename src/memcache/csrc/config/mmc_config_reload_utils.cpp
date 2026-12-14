@@ -33,6 +33,10 @@ FieldStatus GetValidatedInt(const std::string &key, KVParser &kvParser, const Va
         MMC_LOG_ERROR("Invalid value for <" << key << ">: " << value);
         return FieldStatus::INVALID;
     }
+    if (validator == nullptr) {
+        MMC_LOG_ERROR("Failed to validate <" << key << ">: integer validator is unavailable");
+        return FieldStatus::INVALID;
+    }
     out = static_cast<int32_t>(parsedValue);
     if (!validator->Validate(out)) {
         MMC_LOG_ERROR("Invalid value for <" << key << ">: " << value << ", " << validator->ErrorMessage());

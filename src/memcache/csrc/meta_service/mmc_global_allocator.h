@@ -153,10 +153,15 @@ public:
         }
 
         MMC_LOG_INFO("GlobalAllocator Mount " << loc << " enableMaxValueMode:" << enableMaxValueMode);
-        enableMaxValueMode_.store(enableMaxValueMode, std::memory_order_relaxed);
         auto allocator = MmcBlobAllocator::Create(loc, localMemInitInfo, enableMaxValueMode, &maxAlignedSize_);
-        allocators_[loc] = allocator;
-        if (allocator != nullptr && static_cast<int>(loc.mediaType_) < MEDIA_NONE) {
+        if (allocator == nullptr) {
+            globalAllocLock_.UnlockWrite();
+            MMC_LOG_ERROR("Failed to create blob allocator, loc: " << loc);
+            return MMC_MALLOC_FAILED;
+        }
+        allocators_.emplace(loc, allocator);
+        enableMaxValueMode_.store(enableMaxValueMode, std::memory_order_relaxed);
+        if (static_cast<int>(loc.mediaType_) < MEDIA_NONE) {
             totalSize_[loc.mediaType_].fetch_add(allocator->GetUsageInfo().first, std::memory_order_relaxed);
         }
 
