@@ -329,7 +329,7 @@ if __name__ == "__main__":
 
 ### 准备部署脚本vllm_0731_serve_p1.sh和vllm_0731_serve_d1.sh
 
-> 脚本中的 `nic_name` 和 `local_ip` 需按实际环境修改：`nic_name` 通过 `ifconfig` 查询实际网卡名，`local_ip` 填本节点实际 IP（与配置章节中的 `P0_node_ip` 保持一致）。下文脚本里的 `bond0`、`100.100.135.85` 均为示例值，直接影响 HCCL/Gloo 初始化，照抄会导致启动失败或连接超时。
+> 脚本中的 `nic_name` 和 `local_ip` 需按实际环境修改：`nic_name` 通过 `ifconfig` 查询实际网卡名，`local_ip` 填本节点实际 IP（与配置章节中的 `P0_node_ip` 保持一致）。下文脚本里的 `bond0`、`<P0_node_ip>` 均为示例值，直接影响 HCCL/Gloo 初始化，照抄会导致启动失败或连接超时。
 >
 > <span style="color:red">**⚠️ 必须使用高速网卡：`nic_name` 必须填承载节点间数据面通信的高速网卡（如 bond0、data0 等），`local_ip` 必须填该高速网卡上的 IP；严禁使用管理网卡（BMC/带外管理口、管理平面）的 IP，否则会导致带宽不足、性能下降甚至通信失败。**</span>
 
@@ -345,8 +345,7 @@ unset HCCL_INTRA_ROCE_ENABLE
 
 # 修改为实际网卡名与本节点IP，此处为示例
 nic_name=bond0
-local_ip=100.100.135.85
-export VLLM_VERSION=0.30.0
+local_ip="<P0_node_ip>"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
 export MEMCACHE_CONFIG_DIR=/data/30.0-dsv4-0731-deploy
@@ -362,7 +361,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
@@ -457,8 +456,7 @@ unset HCCL_INTRA_ROCE_ENABLE
 
 # 修改为实际网卡名与本节点IP，此处为示例
 nic_name=bond0
-local_ip=100.100.135.85
-export VLLM_VERSION=0.30.0
+local_ip="<P0_node_ip>"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
 export MEMCACHE_CONFIG_DIR=/data/30.0-dsv4-0731-deploy
@@ -473,7 +471,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=1024
 export OMP_PROC_BIND=false
@@ -557,7 +555,7 @@ vllm serve /data/deepseek-ai/DeepSeek-V4-Flash-0731 \
 
 ### 准备启动脚本start_p_memcache_0.30.sh和start_d_memcache_0.30.sh
 
-> 脚本中的 `--dp-address 100.100.135.85` 需替换为本节点实际 IP（与部署脚本中的 `local_ip` 一致），否则 P/D 进程间无法建立连接。
+> 脚本中的 `--dp-address <P0_node_ip>` 需替换为本节点实际 IP（与部署脚本中的 `local_ip` 一致），否则 P/D 进程间无法建立连接。
 
 P节点start_p_memcache_0.30.sh
 
@@ -573,7 +571,7 @@ export PYTHONHASHSEED=0
 nohup python3 "$SCRIPT_DIR/launch_online_dp.py" \
     --script "$SCRIPT_DIR/vllm_0731_serve_p1.sh" \
     --dp-size 1 --tp-size 1 --pcp-size 4 --dp-size-local 1 --dp-rank-start 0 \
-    --dp-address 100.100.135.85 --dp-rpc-port 12321 --vllm-start-port 9000 \
+    --dp-address "<P0_node_ip>" --dp-rpc-port 12321 --vllm-start-port 9000 \
     > "$SCRIPT_DIR/dsv4_1P1D_p_memcache.launcher.log" 2>&1 &
 
 ```
@@ -592,7 +590,7 @@ export PYTHONHASHSEED=0
 nohup python3 "$SCRIPT_DIR/launch_online_dp.py" \
     --script "$SCRIPT_DIR/vllm_0731_serve_d1.sh" \
     --dp-size 4 --tp-size 1 --pcp-size 1 --dp-size-local 4 --dp-rank-start 0 \
-    --dp-address 100.100.135.85 --dp-rpc-port 12325 --vllm-start-port 9001 \
+    --dp-address "<P0_node_ip>" --dp-rpc-port 12325 --vllm-start-port 9001 \
     > "$SCRIPT_DIR/dsv4_1P1D_d_memcache.launcher.log" 2>&1 &
 ```
 
@@ -623,13 +621,13 @@ root@localhost:/vllm-workspace# find -name load_balance_proxy_server_example.py
 
 nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
     --port 3999 \
-    --host 100.100.135.85 \
+    --host "<P0_node_ip>" \
     --prefiller-hosts \
-        100.100.135.85 \
+        "<P0_node_ip>" \
     --prefiller-ports \
         9000 \
     --decoder-hosts \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
+        "<P0_node_ip>" "<P0_node_ip>" "<P0_node_ip>" "<P0_node_ip>" \
     --decoder-ports \
         9001 9002 9003 9004 \
     > /data/30.0-dsv4-0731-deploy/proxy_memcache.log 2>&1 &
@@ -639,7 +637,7 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
 P/D 的 launcher 通过 `nohup ... &` 后台启动，命令返回时模型仍在加载。proxy 仅按 `--max-waiting-retries`（默认 3 次）和 `--waiting-retry-interval`（默认 10s）轮询后端 `/models`，未就绪的后端会被丢弃且不再重试，因此需先等待 P 的 9000 与 D 的 9001-9004 全部就绪，再拉起 proxy。可在容器内执行以下命令等待：
 
 ```bash
-local_ip=100.100.135.85  # 修改为实际节点IP
+local_ip="<P0_node_ip>"  # 修改为实际节点IP
 for port in 9000 9001 9002 9003 9004; do
     until curl -sf "http://$local_ip:$port/models" > /dev/null; do
         echo "waiting for port $port ..."

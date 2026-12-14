@@ -320,7 +320,7 @@ if __name__ == "__main__":
 
 ### 准备部署脚本run_dp_template.sh
 
-> 两份脚本中的 `nic_name`、`local_ip`、`MODEL_PATH` 需按实际环境修改：`nic_name` 通过 `ifconfig` 查询实际网卡名，`local_ip` 填本节点实际 IP（P 节点示例为 `100.100.135.84`，D 节点示例为 `100.100.135.85`），`MODEL_PATH` 与实际权重落盘目录保持一致。这些值直接影响 HCCL/Gloo 初始化，照抄示例值会导致启动失败或连接超时。
+> 两份脚本中的 `nic_name`、`local_ip`、`MODEL_PATH` 需按实际环境修改：`nic_name` 通过 `ifconfig` 查询实际网卡名，`local_ip` 填本节点实际 IP（P 节点示例为 `<P_node_ip>`，D 节点示例为 `<D_node_ip>`），`MODEL_PATH` 与实际权重落盘目录保持一致。这些值直接影响 HCCL/Gloo 初始化，照抄示例值会导致启动失败或连接超时。
 >
 > <span style="color:red">**⚠️ 必须使用高速网卡：`nic_name` 必须填承载节点间数据面通信的高速网卡（如 bond0、data0 等），`local_ip` 必须填该高速网卡上的 IP；严禁使用管理网卡（BMC/带外管理口、管理平面）的 IP。P/D 两节点的选择需保持一致，否则会导致带宽不足、性能下降甚至通信失败。**</span>
 
@@ -340,7 +340,7 @@ if __name__ == "__main__":
 
 # 修改为实际网卡名与本节点IP，此处为示例
 nic_name="bond0"
-local_ip="100.100.135.84"
+local_ip="<P_node_ip>"
 MODEL_PATH="/data/deepseek-ai/DeepSeek-V4.1-Flash"
 
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -352,7 +352,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1024
 export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=2040
+export HCCL_EXEC_TIMEOUT=3600
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
@@ -447,7 +447,7 @@ exec vllm serve "$MODEL_PATH" \
 
 # 修改为实际网卡名与本节点IP，此处为示例
 nic_name="bond0"
-local_ip="100.100.135.85"
+local_ip="<D_node_ip>"
 MODEL_PATH="/data/deepseek-ai/DeepSeek-V4.1-Flash"
 
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -459,7 +459,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1600
 export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=2040
+export HCCL_EXEC_TIMEOUT=3600
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
@@ -556,7 +556,7 @@ nohup python3 launch_online_dp.py \
 --tp-size 1 \
 --dp-size-local 8 \
 --dp-rank-start 0 \
---dp-address 100.100.135.84 \
+--dp-address "<P_node_ip>" \
 --dp-rpc-port 12321 \
 --vllm-start-port 7100 \
 > "$SCRIPT_DIR/prefill.launcher.log" 2>&1 &
@@ -573,7 +573,7 @@ nohup python3 launch_online_dp.py \
 --tp-size 1 \
 --dp-size-local 8 \
 --dp-rank-start 0 \
---dp-address 100.100.135.85 \
+--dp-address "<D_node_ip>" \
 --dp-rpc-port 12321 \
 --vllm-start-port 7100 \
 > "$SCRIPT_DIR/decode.launcher.log" 2>&1 &
@@ -608,7 +608,7 @@ root@localhost:/vllm-workspace# find -name load_balance_proxy_server_example.py
 
 ```bash
 #!/bin/bash
-# proxy：/data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log，8 P（.84:7100-7107）+ 8 D（.85:7100-7107）
+# proxy：/data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log，8 P（P 节点:7100-7107）+ 8 D（D 节点:7100-7107）
 
 unset ftp_proxy
 unset https_proxy
@@ -618,12 +618,12 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
     --host 0.0.0.0 \
     --port 1999 \
     --prefiller-hosts \
-        100.100.135.84 100.100.135.84 100.100.135.84 100.100.135.84 \
-        100.100.135.84 100.100.135.84 100.100.135.84 100.100.135.84 \
+        "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" \
+        "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" \
     --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
     --decoder-hosts \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
+        "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" \
+        "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" \
     --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
     > /data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log 2>&1 &
 ```
@@ -631,8 +631,8 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
 P/D 的 launcher 通过 `nohup ... &` 后台启动，命令返回时模型仍在加载。proxy 仅按 `--max-waiting-retries`（默认 3 次）和 `--waiting-retry-interval`（默认 10s）轮询后端 `/models`，未就绪的后端会被丢弃且不再重试，因此需先等待 P、D 各 8 个实例全部就绪，再拉起 proxy。可在容器内执行以下命令等待：
 
 ```bash
-prefiller_ip=100.100.135.84   # 修改为P节点实际IP
-decoder_ip=100.100.135.85     # 修改为D节点实际IP
+prefiller_ip="<P_node_ip>"   # 修改为P节点实际IP
+decoder_ip="<D_node_ip>"     # 修改为D节点实际IP
 for port in 7100 7101 7102 7103 7104 7105 7106 7107; do
     until curl -sf "http://$prefiller_ip:$port/models" > /dev/null; do
         echo "waiting for prefill $port ..."
@@ -653,7 +653,7 @@ bash proxy_1p1d.sh
 
 ## 性能测试
 
-在650E双机上，基于DeepSeek-V4.1-Flash-1017模型、PD分离架构（8卡 Prefill + 8卡 Decode），对MemCache前缀缓存进行了4组场景的性能测试。有缓存测试数据的前缀数量种类是并发数量一半，90%前缀重复，--dp 1预热前缀测试，模拟多用户多种前缀AI Coding场景。主要结果：
+在650E双机上，基于DeepSeek-V4.1-Flash-1017模型、PD分离架构（8卡 Prefill + 8卡 Decode），对MemCache前缀缓存进行了4组场景的性能测试。预热前缀种类数为并发数的一半，90%前缀重复，按 `dp-size 8` 预热前缀后进行压测，模拟多用户、多前缀的 AI Coding 场景。主要结果：
 
 | 场景 | Input Len | 实际 并发 | 有无缓存 | TTFT(ms) | TPOT(ms) | 输出吞吐(token/s) |
 | --- | --- | --- | --- | --- | --- | --- |
