@@ -767,12 +767,11 @@ TEST_F(TestMmcConfiguration, LogOutputTargetEnumConversionTest)
     metaConfig.GetMetaServiceConfig(config3);
     ASSERT_EQ(config3.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
 
-    // Default value (not explicitly set) should be "file" -> 1
     MetaServiceConfig defaultConfig;
     defaultConfig.LoadDefault();
     mmc_meta_service_config_t config4{};
     defaultConfig.GetMetaServiceConfig(config4);
-    ASSERT_EQ(config4.logOutputTarget, LOG_OUTPUT_TARGET_FILE);
+    ASSERT_EQ(config4.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
 
     // Case insensitivity: "SCREEN" and "Both" should work
     metaConfig.Set(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.first, std::string("SCREEN"));
@@ -1081,57 +1080,100 @@ TEST_F(TestMmcConfiguration, ClientConfigValidatesMetaServiceItems)
     std::remove(filePath.c_str());
 }
 
-// 场景：配置文件方式下未配置 ock.mmc.ptracer_path 时读取默认落盘目录。
-// 预期：MetaServiceConfig 与 ClientConfig 均返回默认值 /var/log/memcache_hybrid/ptrace。
-TEST_F(TestMmcConfiguration, PtracerDumpPathUsesDefaultWhenNotConfigured)
+// Meta、Local 和 Client 默认同时输出到屏幕和文件，并共用日志根目录。
+TEST_F(TestMmcConfiguration, LogDefaultsByProcess)
 {
-    MetaServiceConfig metaConfig;
-    metaConfig.LoadDefault();
-    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_PTRACER_DUMP_PATH), DEFAULT_PTRACE_DUMP_PATH);
+    MetaServiceConfig meta;
+    ClientConfig client;
+    meta.LoadDefault();
+    client.LoadDefault();
+    mmc_meta_service_config_t metaOptions{};
+    mmc_local_service_config_t localOptions{};
+    meta.GetMetaServiceConfig(metaOptions);
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(metaOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_STREQ(localOptions.logPath, "/var/log/memcache_hybrid");
+    EXPECT_STREQ(localOptions.logPath, metaOptions.logPath);
+    EXPECT_EQ(localOptions.logRotationFileSize, ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE.second * MB_NUM);
+    EXPECT_EQ(localOptions.logRotationFileCount, ConfConstant::OCK_MMC_LOG_ROTATION_FILE_COUNT.second);
 
-    ClientConfig clientConfig;
-    clientConfig.LoadDefault();
-    EXPECT_EQ(clientConfig.GetString(ConfConstant::OCK_MMC_PTRACER_DUMP_PATH), DEFAULT_PTRACE_DUMP_PATH);
+    client.Set(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.first, std::string("Screen"));
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_SCREEN);
 }
 
-// 场景：共用配置文件（融合部署最小必填项）中显式配置 ock.mmc.ptracer_path，模拟容器部署指向持久化目录。
-// 预期：MetaServiceConfig 与 ClientConfig 均加载成功并读取到自定义目录，且配置校验通过。
-TEST_F(TestMmcConfiguration, PtracerDumpPathLoadedFromConfigFile)
+TEST_F(TestMmcConfiguration, LogRootRejectsDanglingSymlink)
 {
-    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.ptracer_path=/data/ptrace\n";
-    const std::string filePath = WriteSharedConfigFile(content);
-    ASSERT_FALSE(filePath.empty());
-
-    MetaServiceConfig metaConfig;
-    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
-    EXPECT_EQ(metaConfig.GetString(ConfConstant::OCK_MMC_PTRACER_DUMP_PATH), "/data/ptrace");
-    EXPECT_TRUE(metaConfig.ValidateConf().empty());
-
-    ClientConfig clientConfig;
-    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
-    EXPECT_EQ(clientConfig.GetString(ConfConstant::OCK_MMC_PTRACER_DUMP_PATH), "/data/ptrace");
-    EXPECT_TRUE(clientConfig.ValidateConf().empty());
-    std::remove(filePath.c_str());
+    char root[] = "/tmp/mmc_log_root_XXXXXX";
+    ASSERT_NE(mkdtemp(root), nullptr);
+    const std::string path = std::string(root) + "/missing";
+    EXPECT_EQ(Configuration::ValidateLogPathConfig(path), MMC_OK);
+    ASSERT_EQ(symlink("missing_target", path.c_str()), 0);
+    EXPECT_NE(Configuration::ValidateLogPathConfig(path), MMC_OK);
+    unlink(path.c_str());
+    rmdir(root);
 }
 
-// 场景：共用配置文件将 ock.mmc.ptracer_path 配置为相对路径。
-// 预期：MetaServiceConfig 与 ClientConfig 均能解析该配置项，但 ValidateConf 返回错误，避免相对路径被
-//      MemFabric 按根目录创建目录、按当前工作目录打开落盘文件，最终因目录与文件位置不一致导致
-//      ptracer_init 返回 ENOENT。
-TEST_F(TestMmcConfiguration, PtracerDumpPathRejectsRelativePath)
+// 显式指定输出目标、相对目录和滚动参数时，两种进程应解析到相同绝对路径及参数。
+TEST_F(TestMmcConfiguration, SharedLogSettings)
 {
-    const std::string content = std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.ptracer_path=ptrace\n";
-    const std::string filePath = WriteSharedConfigFile(content);
-    ASSERT_FALSE(filePath.empty());
+    const auto path = WriteSharedConfigFile(std::string(SHARED_CONFIG_CONTENT) +
+                                            "ock.mmc.log_path=mmc_data\nock.mmc.log_output_target=both\n"
+                                            "ock.mmc.log_rotation_file_size=4\nock.mmc.log_rotation_file_count=3\n");
+    MetaServiceConfig meta;
+    ClientConfig client;
+    ASSERT_TRUE(meta.LoadFromFile(path));
+    ASSERT_TRUE(client.LoadFromFile(path));
+    std::remove(path.c_str());
+    ASSERT_TRUE(meta.ValidateConf().empty());
+    ASSERT_TRUE(client.ValidateConf().empty());
+    mmc_meta_service_config_t metaOptions{};
+    mmc_local_service_config_t localOptions{};
+    meta.GetMetaServiceConfig(metaOptions);
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_EQ(localOptions.logOutputTarget, metaOptions.logOutputTarget);
+    EXPECT_STREQ(localOptions.logPath, metaOptions.logPath);
+    EXPECT_EQ(localOptions.logPath[0], '/');
+    const std::string resolved(localOptions.logPath);
+    const std::string suffix = "/mmc_data";
+    ASSERT_GE(resolved.size(), suffix.size());
+    EXPECT_EQ(resolved.substr(resolved.size() - suffix.size()), suffix);
+    EXPECT_EQ(localOptions.logRotationFileSize, 4 * MB_NUM);
+    EXPECT_EQ(localOptions.logRotationFileCount, 3);
+    EXPECT_EQ(localOptions.logRotationFileSize, metaOptions.logRotationFileSize);
+    EXPECT_EQ(localOptions.logRotationFileCount, metaOptions.logRotationFileCount);
+}
 
-    MetaServiceConfig metaConfig;
-    ASSERT_TRUE(metaConfig.LoadFromFile(filePath));
-    EXPECT_FALSE(metaConfig.ValidateConf().empty());
+// 编程接口显式设置文件输出时，路径、滚动大小和数量应正确传递到本地服务。
+TEST_F(TestMmcConfiguration, SetupLocalLogOptions)
+{
+    auto options = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("/data/mmc", options.log_path, sizeof(options.log_path));
+    SafeCopy("file", options.log_output_target, sizeof(options.log_output_target));
+    options.log_rotation_file_size = 2;
+    options.log_rotation_file_count = 7;
+    ClientConfig client;
+    ASSERT_TRUE(client.Setup(&options));
+    ASSERT_TRUE(client.ValidateConf().empty());
+    mmc_local_service_config_t local{};
+    client.GetLocalServiceConfig(local);
+    EXPECT_EQ(local.logOutputTarget, LOG_OUTPUT_TARGET_FILE);
+    EXPECT_STREQ(local.logPath, options.log_path);
+    EXPECT_EQ(local.logRotationFileSize, options.log_rotation_file_size * MB_NUM);
+    EXPECT_EQ(local.logRotationFileCount, options.log_rotation_file_count);
+}
 
-    ClientConfig clientConfig;
-    ASSERT_TRUE(clientConfig.LoadFromFile(filePath));
-    EXPECT_FALSE(clientConfig.ValidateConf().empty());
-    std::remove(filePath.c_str());
+// 独立设置性能打点目录的配置项已经删除，两种进程均应拒绝加载。
+TEST_F(TestMmcConfiguration, RejectSeparatePtracerPath)
+{
+    const auto path = WriteSharedConfigFile(std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.ptracer_path=/data/trace\n");
+    MetaServiceConfig meta;
+    ClientConfig client;
+    EXPECT_FALSE(meta.LoadFromFile(path));
+    EXPECT_FALSE(client.LoadFromFile(path));
+    std::remove(path.c_str());
 }
 
 // 场景：共用配置文件中出现不属于任何组件的未知配置项（例如拼写错误）。

@@ -18,6 +18,10 @@
 #include "ptracer.h"
 #endif
 
+namespace ock::mmc {
+void InitProcessPtracer(const char *logPath, int32_t rotationSize, int32_t rotationCount);
+}
+
 enum TP_MMC_MOD {
     TP_MMC_START = PTRACER_ID(1, 0U),
     TP_MMC_PY_PUT,

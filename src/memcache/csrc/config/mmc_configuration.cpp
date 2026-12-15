@@ -25,13 +25,6 @@ namespace mmc {
 
 static constexpr int MAX_CONF_ITEM_COUNT = 100;
 
-void StringToUpper(std::string &str)
-{
-    for (char &c : str) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    }
-}
-
 Configuration::~Configuration()
 {
     for (auto validator : mValueValidator) {
@@ -93,6 +86,25 @@ bool Configuration::ApplyClientSettings(const local_config &config)
     return res;
 }
 
+bool Configuration::ApplyLogSettings(const local_config &config)
+{
+    using namespace ConfConstant;
+    bool res = SetWithTypeAutoConvert(OCK_MMC_LOG_LEVEL.first, config.log_level);
+    if (config.log_path[0] != '\0') {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_PATH.first, config.log_path);
+    }
+    if (config.log_output_target[0] != '\0') {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_OUTPUT_TARGET.first, config.log_output_target);
+    }
+    if (config.log_rotation_file_size != 0) {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, config.log_rotation_file_size);
+    }
+    if (config.log_rotation_file_count != 0) {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, config.log_rotation_file_count);
+    }
+    return res;
+}
+
 bool Configuration::Setup(const local_config *config)
 {
     if (config == nullptr) {
@@ -119,7 +131,7 @@ bool Configuration::Setup(const local_config *config)
     const std::string deploymentMode(config->deployment_mode,
                                      strnlen(config->deployment_mode, sizeof(config->deployment_mode)));
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE.first, deploymentMode);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOG_LEVEL.first, config->log_level);
+    res &= ApplyLogSettings(*config);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE.first, config->world_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL.first, config->protocol);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL.first, config->hcom_url);
@@ -478,8 +490,17 @@ void Configuration::RegisterCommonConfs()
         0);
     AddStrConf(OCK_MMC_META_SERVICE_CONFIG_STORE_URL, VNoCheck::Create(), 0);
     AddStrConf(OCK_MMC_LOG_LEVEL, VStrEnum::Create(OCK_MMC_LOG_LEVEL.first, LOG_LEVEL_ENUM_STR), 0);
-    // 性能打点落盘目录：MetaService 与 LocalService 共用，容器部署时可指向持久化挂载目录；仅接受绝对路径。
-    AddStrConf(OCK_MMC_PTRACER_DUMP_PATH, VAbsPath::Create(OCK_MMC_PTRACER_DUMP_PATH.first, PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_LOG_PATH, VStrLength::Create(OCK_MMC_LOG_PATH.first, PATH_MAX_LEN), 0);
+    AddIntConf(
+        OCK_MMC_LOG_ROTATION_FILE_SIZE,
+        VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, MIN_LOG_ROTATION_FILE_SIZE, MAX_LOG_ROTATION_FILE_SIZE),
+        0);
+    AddIntConf(OCK_MMC_LOG_ROTATION_FILE_COUNT,
+               VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, MIN_LOG_ROTATION_FILE_COUNT,
+                                 MAX_LOG_ROTATION_FILE_COUNT),
+               0);
+    AddStrConf(OCK_MMC_LOG_OUTPUT_TARGET, VStrEnum::Create(OCK_MMC_LOG_OUTPUT_TARGET.first, LOG_OUTPUT_TARGET_ENUM_STR),
+               0);
 
     AddBoolConf(OCK_MMC_TLS_ENABLE, VStrEnum::Create(OCK_MMC_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
     AddStrConf(OCK_MMC_TLS_CA_PATH, VStrLength::Create(OCK_MMC_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
@@ -605,17 +626,6 @@ void Configuration::RegisterMetaServiceConfs(bool owner)
         VUInt64Range::Create(OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
         0);
     AddBoolConf(OCK_MMC_META_HA_ENABLE, VStrEnum::Create(OCK_MMC_META_HA_ENABLE.first, BOOL_ENUM_STR), 0);
-    AddStrConf(OCK_MMC_LOG_PATH, VStrLength::Create(OCK_MMC_LOG_PATH.first, PATH_MAX_LEN), 0);
-    AddIntConf(
-        OCK_MMC_LOG_ROTATION_FILE_SIZE,
-        VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, MIN_LOG_ROTATION_FILE_SIZE, MAX_LOG_ROTATION_FILE_SIZE),
-        0);
-    AddIntConf(OCK_MMC_LOG_ROTATION_FILE_COUNT,
-               VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, MIN_LOG_ROTATION_FILE_COUNT,
-                                 MAX_LOG_ROTATION_FILE_COUNT),
-               0);
-    AddStrConf(OCK_MMC_LOG_OUTPUT_TARGET, VStrEnum::Create(OCK_MMC_LOG_OUTPUT_TARGET.first, LOG_OUTPUT_TARGET_ENUM_STR),
-               0);
     RegisterEvictionConfs();
 
     RegisterKvEventConfs();
@@ -812,6 +822,9 @@ std::vector<std::string> Configuration::ValidateConf()
         }
         ValidateItem(validate.first, errors);
     }
+    if (GetLogPath(GetString(OCK_MMC_LOG_PATH)).size() >= PATH_MAX_SIZE) {
+        errors.emplace_back("Resolved log path exceeds the maximum path length");
+    }
     return errors;
 }
 
@@ -916,45 +929,22 @@ int Configuration::ValidateTLSConfig(const mmc_tls_config &tlsConfig)
     return MMC_OK;
 }
 
-const std::string Configuration::GetBinDir()
+std::string Configuration::GetLogPath(const std::string &logPath)
 {
-    // 处理相对路径：获取当前可执行文件所在目录的父目录
-    // 第一步：获取mmc_meta_service路径
-    char pathBuf[PATH_MAX] = {0};
-    ssize_t count = readlink("/proc/self/exe", pathBuf, PATH_MAX - 1); // 预留终止符空间
-    if (count == -1) {
-        MMC_LOG_ERROR("mmc meta service not found bin path");
-        return ""; // 错误时返回空字符串，避免后续错误
-    }
-    pathBuf[count] = '\0'; // 确保字符串终止
-
-    // 第二步：获取可执行文件所在目录
-    std::string binPath(pathBuf);
-    size_t lastSlash = binPath.find_last_of('/');
-    if (lastSlash == std::string::npos) {
-        return ""; // 无效路径
-    }
-    std::string exeDir = binPath.substr(0, lastSlash);
-    return exeDir;
-}
-
-const std::string Configuration::GetLogPath(const std::string &logPath)
-{
-    if (!logPath.empty() && logPath[0] == '/') {
-        // 绝对路径直接返回
+    if (!logPath.empty() && logPath.front() == '/') {
         return logPath;
     }
 
-    std::string exeDir = GetBinDir();
-    // 第三步：获取该目录的父目录
-    size_t parentLastSlash = exeDir.find_last_of('/');
-    if (parentLastSlash == std::string::npos) {
-        return "/" + logPath; // 根目录下直接拼接相对路径
+    // 相对路径以可执行文件所在目录的父目录为基准。
+    char path[PATH_MAX];
+    const auto len = readlink("/proc/self/exe", path, sizeof(path));
+    if (len < 0) {
+        MMC_LOG_ERROR("Failed to resolve executable path, errno: " << errno);
+        return "/" + logPath;
     }
-    std::string parentDir = exeDir.substr(0, parentLastSlash);
-
-    // 拼接相对路径（确保路径分隔符正确）
-    return parentDir + "/" + logPath;
+    const std::string executable(path, len);
+    const auto binDir = executable.substr(0, executable.rfind('/'));
+    return binDir.substr(0, binDir.rfind('/')) + "/" + logPath;
 }
 
 int Configuration::ValidateLogPathConfig(const std::string &logPath)
@@ -966,15 +956,11 @@ int Configuration::ValidateLogPathConfig(const std::string &logPath)
         return MMC_ERROR;
     }
 
-    // 检查路径是否存在，不存在则返回成功，初始化时spdlog会创建
-    if (access(logPath.c_str(), F_OK) != 0) {
+    // 不存在的目录由 spdlog 创建。使用 lstat 避免漏掉悬空软链接。
+    if (lstat(logPath.c_str(), &pathStat) != 0) {
         if (errno == ENOENT) {
             return MMC_OK;
         }
-    }
-
-    // 使用lstat检查是否为软链接
-    if (lstat(logPath.c_str(), &pathStat) != 0) {
         MMC_LOG_ERROR("lstat failed for path " << logPath << ", error: " << errno);
         return MMC_ERROR;
     }
@@ -1156,6 +1142,17 @@ void MetaServiceConfig::ReadMetaCacheOptions(mmc_meta_service_config_t &config)
     config.evictYieldDurationUs = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_DURATION_US));
 }
 
+template<typename ServiceConfig>
+void Configuration::ReadLogOptions(ServiceConfig &config)
+{
+    using namespace ConfConstant;
+    config.logLevel = ParseLogLevel(GetString(OCK_MMC_LOG_LEVEL));
+    SafeCopy(GetLogPath(GetString(OCK_MMC_LOG_PATH)), config.logPath, sizeof(config.logPath));
+    config.logRotationFileSize = GetInt(OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;
+    config.logRotationFileCount = GetInt(OCK_MMC_LOG_ROTATION_FILE_COUNT);
+    config.logOutputTarget = ParseLogOutputTarget(GetString(OCK_MMC_LOG_OUTPUT_TARGET));
+}
+
 void MetaServiceConfig::GetMetaServiceConfig(mmc_meta_service_config_t &config)
 {
     SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), config.discoveryURL, DISCOVERY_URL_SIZE);
@@ -1163,23 +1160,8 @@ void MetaServiceConfig::GetMetaServiceConfig(mmc_meta_service_config_t &config)
     SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_HTTP_URL), config.httpURL, DISCOVERY_URL_SIZE);
 
     config.haEnable = GetBool(ConfConstant::OCK_MMC_META_HA_ENABLE);
-    std::string logLevelStr = GetString(ConfConstant::OCK_MMC_LOG_LEVEL);
-    StringToUpper(logLevelStr);
-    config.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
-
-    SafeCopy(GetLogPath(GetString(ConfConstant::OCK_MMC_LOG_PATH)), config.logPath, PATH_MAX_SIZE);
+    ReadLogOptions(config);
     ReadMetaCacheOptions(config);
-    config.logRotationFileSize = GetInt(ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;
-    config.logRotationFileCount = GetInt(ConfConstant::OCK_MMC_LOG_ROTATION_FILE_COUNT);
-    std::string logOutputTargetStr = GetString(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET);
-    StringToUpper(logOutputTargetStr);
-    if (logOutputTargetStr == "SCREEN") {
-        config.logOutputTarget = LOG_OUTPUT_TARGET_SCREEN;
-    } else if (logOutputTargetStr == "BOTH") {
-        config.logOutputTarget = LOG_OUTPUT_TARGET_BOTH;
-    } else {
-        config.logOutputTarget = LOG_OUTPUT_TARGET_FILE;
-    }
     config.metricsReportIntervalSeconds = GetUInt64(ConfConstant::OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS);
     config.evictCheckIntervalSeconds = GetUInt64(ConfConstant::OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS);
     GetAccTlsConfig(config.accTlsConfig);
@@ -1272,9 +1254,7 @@ void ClientConfig::GetLocalServiceConfig(mmc_local_service_config_t &config)
         config.flags |= SMEM_BM_FLAG_DRAM_BEST_EFFORT;
     }
 
-    std::string logLevelStr = GetString(ConfConstant::OCK_MMC_LOG_LEVEL);
-    StringToUpper(logLevelStr);
-    config.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
+    ReadLogOptions(config);
     GetAccTlsConfig(config.accTlsConfig);
     GetHcomTlsConfig(config.hcomTlsConfig);
     GetConfigStoreTlsConfig(config.configStoreTlsConfig);

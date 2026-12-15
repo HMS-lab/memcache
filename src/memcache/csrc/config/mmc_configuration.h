@@ -70,7 +70,27 @@ enum class ConfValueType {
     VUINT64 = 4,
 };
 
-void StringToUpper(std::string &str);
+inline void StringToUpper(std::string &str)
+{
+    for (char &c : str) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+}
+
+inline int32_t ParseLogLevel(std::string level)
+{
+    StringToUpper(level);
+    return MmcOutLogger::Instance().GetLogLevel(level);
+}
+
+inline int32_t ParseLogOutputTarget(std::string target)
+{
+    StringToUpper(target);
+    if (target == "SCREEN") {
+        return LOG_OUTPUT_TARGET_SCREEN;
+    }
+    return target == "BOTH" ? LOG_OUTPUT_TARGET_BOTH : LOG_OUTPUT_TARGET_FILE;
+}
 
 class KVParser;
 class Configuration;
@@ -141,8 +161,7 @@ public:
 
     static int ValidateTLSConfig(const mmc_tls_config &tlsConfig);
 
-    const std::string GetBinDir();
-    const std::string GetLogPath(const std::string &logPath);
+    static std::string GetLogPath(const std::string &logPath);
     static int ValidateLogPathConfig(const std::string &logPath);
 
     bool Initialized() const
@@ -172,6 +191,9 @@ protected:
     void RegisterMetaServiceConfs(bool owner);
     void RegisterLocalServiceConfs(bool owner);
 
+    template<typename ServiceConfig>
+    void ReadLogOptions(ServiceConfig &config);
+
     static uint32_t MustFlag(bool owner)
     {
         return owner ? CONF_MUST : 0U;
@@ -181,6 +203,7 @@ protected:
     void AddExternalConfPrefix(const std::string &prefix);
 
 private:
+    bool ApplyLogSettings(const local_config &config);
     bool ApplyClientSettings(const local_config &config);
 
     bool ApplyTlsSettings(const local_config &config);
@@ -300,9 +323,6 @@ public:
         AddIgnoredConfPrefix("ock.mmc.meta_service.net_pool_base");
         AddIgnoredConfPrefix("ock.mmc.evict");
         AddIgnoredConfPrefix("ock.mmc.defrag_");
-        AddIgnoredConfPrefix("ock.mmc.log_path");
-        AddIgnoredConfPrefix("ock.mmc.log_rotation_");
-        AddIgnoredConfPrefix("ock.mmc.log_output_target");
         AddIgnoredConfPrefix("ock.mmc.metrics.");
         AddIgnoredConfPrefix("ock.mmc.kv_events.");
         AddIgnoredConfPrefix("ock.mmc.zmq.");
@@ -350,9 +370,7 @@ public:
         config.batchChunkSize =
             GetUInt64(ConfConstant::OCK_MMC_CLIENT_BATCH_CHUNK_SIZE.first, DEFAULT_BATCH_CHUNK_SIZE);
         config.batchChunkCount = GetInt(ConfConstant::OCK_MMC_CLIENT_BATCH_CHUNK_COUNT);
-        std::string logLevelStr = GetString(ConfConstant::OCK_MMC_LOG_LEVEL);
-        StringToUpper(logLevelStr);
-        config.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
+        config.logLevel = ParseLogLevel(GetString(ConfConstant::OCK_MMC_LOG_LEVEL));
         GetAccTlsConfig(config.tlsConfig);
         SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL), config.dataOpType, PROTOCOL_SIZE);
         SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT), config.configStoreURL, DISCOVERY_URL_SIZE);

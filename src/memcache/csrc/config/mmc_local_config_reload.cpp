@@ -119,8 +119,7 @@ bool ReloadLocalConfigFromFile(const std::string &configFilePath, time_t &lastCo
         if (validator == nullptr || !validator->Validate(logLevelStr)) {
             MMC_LOG_ERROR("Invalid log level \"" << logLevelStr << "\"");
         } else {
-            StringToUpper(logLevelStr);
-            logLevelApplied = ApplyLogLevelFromConfig(MmcOutLogger::Instance().GetLogLevel(logLevelStr));
+            logLevelApplied = ApplyLogLevelFromConfig(ParseLogLevel(logLevelStr));
         }
     }
 

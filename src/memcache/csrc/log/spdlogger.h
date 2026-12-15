@@ -65,6 +65,7 @@ public:
     void AuditLogMessage(const char *message);
     static const char *GetLastErrorMessage();
     void Flush(void);
+    void Unregister();
     void CheckAndReopen();
 
 private:

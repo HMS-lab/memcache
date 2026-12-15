@@ -118,8 +118,7 @@ static bool ReadMetaLogLevel(KVParser &kvParser, mmc_meta_service_config_t &newM
         if (validator == nullptr || !validator->Validate(logLevelStr)) {
             MMC_LOG_WARN("Invalid log level \"" << logLevelStr << "\"");
         } else {
-            StringToUpper(logLevelStr);
-            newMetaConfig.logLevel = MmcOutLogger::Instance().GetLogLevel(logLevelStr);
+            newMetaConfig.logLevel = ParseLogLevel(logLevelStr);
             return true;
         }
     }

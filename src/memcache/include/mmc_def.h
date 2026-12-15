@@ -152,8 +152,10 @@ typedef struct {
     // 追加在末尾：避免破坏既有 positional aggregate 初始化
     char nodeLabel[PROTOCOL_SIZE];      // Node label for drain (one label may cover several ranks)
     char deploymentMode[PROTOCOL_SIZE]; // Deployment mode: "in_process"(default), "standalone"
-    // 性能打点（ptracer）落盘目录，由配置项 ock.mmc.ptracer_path 填充；容器部署时应指向持久化挂载目录。
-    char ptraceDumpPath[PATH_MAX_SIZE];
+    char logPath[PATH_MAX_SIZE];
+    int32_t logRotationFileSize; // bytes
+    int32_t logRotationFileCount;
+    int32_t logOutputTarget; // 0=screen, 1=file, 2=both
 } mmc_local_service_config_t;
 
 typedef struct {

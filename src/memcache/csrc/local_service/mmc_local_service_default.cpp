@@ -21,6 +21,7 @@
 #include "mmc_meta_net_client.h"
 #include "mmc_msg_client_meta.h"
 #include "mmc_ptracer.h"
+#include "spdlogger4c.h"
 #include "mmc_functions.h"
 #include "mmc_configuration.h"
 #include "mmc_smem_bm_helper.h"
@@ -182,11 +183,8 @@ Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
     // 初始化BM，并更新bmRankId
     options_ = config;
     MMC_RETURN_ERROR(ResolveNodeLabel(), "Invalid local service node label");
-    MMC_RETURN_ERROR(ock::mmc::MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(options_.logLevel)),
-                     "failed to set log level " << options_.logLevel);
-    if (options_.logFunc != nullptr) {
-        ock::mmc::MmcOutLogger::Instance().SetExternalLogFunction(options_.logFunc);
-    }
+    MMC_RETURN_ERROR(InitLocalLogger(options_), "Failed to initialize local logging");
+    options_.logFunc = MmcOutLogger::Instance().GetLogExtraFunc();
     MMC_LOG_TRACE("Starting MemCache LocalService " << name_ << ", " << LIB_VERSION);
     MMC_RETURN_ERROR(InitBm(), "Failed to init bm of local service " << name_);
 
@@ -304,29 +302,6 @@ void MmcLocalServiceDefault::Stop()
                                                   << ", rank: " << options_.rankId);
 }
 
-// 初始化进程级 ptracer。必须在 bmProxy->InitBm() 之前调用：其内部 SmemBmInit 会触发 hybm_init，
-// 而 ptracer_init 为首次调用生效，晚于 hybm_init 时自定义目录会静默失效。
-void MmcLocalServiceDefault::InitPtracer()
-{
-    // 落盘目录直接取自 options_（成员，生命周期覆盖 ptracer 使用期）；为空时回退默认目录。
-    // 仅接受绝对路径：MemFabric 创建目录按绝对路径从根逐级创建，打开落盘文件却按当前工作目录
-    // 解析，相对路径会因目录与文件位置不一致返回 ENOENT。
-    const std::string configuredPath = options_.ptraceDumpPath;
-    std::string dumpPath = DEFAULT_PTRACE_DUMP_PATH;
-    if (!configuredPath.empty() && configuredPath.front() != '/') {
-        MMC_LOG_WARN("Invalid ptracer dump path [" << configuredPath << "], only absolute path is supported, "
-                                                   << "fallback to default path: " << DEFAULT_PTRACE_DUMP_PATH);
-    } else if (!configuredPath.empty()) {
-        dumpPath = configuredPath;
-    }
-    ptracer_config_t ptraceConfig{.tracerType = 1, .dumpFilePath = dumpPath.c_str()};
-    const auto ptracerRet = ptracer_init(&ptraceConfig);
-    if (ptracerRet != MMC_OK) {
-        MMC_LOG_WARN("Failed to bind MMC ptracer to MF, result: " << ptracerRet
-                                                                  << ", error: " << ptracer_get_last_err_msg());
-    }
-}
-
 Result MmcLocalServiceDefault::InitBm()
 {
     uint32_t initFlags = options_.flags;
@@ -342,7 +317,7 @@ Result MmcLocalServiceDefault::InitBm()
                                        .ipPort = options_.bmIpPort,
                                        .hcomUrl = options_.bmHcomUrl,
                                        .logLevel = options_.logLevel,
-                                       .logFunc = options_.logFunc,
+                                       .logFunc = ForwardMemFabricLog,
                                        .flags = initFlags,
                                        .hcomTlsConfig = options_.hcomTlsConfig,
                                        .storeTlsConfig = options_.configStoreTlsConfig};
@@ -364,7 +339,8 @@ Result MmcLocalServiceDefault::InitBm()
 
     MmcBmProxyPtr bmProxy = MmcBmProxyFactory::GetInstance("bmProxyDefault");
     MMC_ASSERT_LOG_AND_RETURN(bmProxy != nullptr, "bmProxy is nullptr", MMC_ERROR);
-    InitPtracer();
+    // MemFabric keeps the first successful ptracer initialization, including its directory.
+    InitProcessPtracer(options_.logPath, options_.logRotationFileSize, options_.logRotationFileCount);
 
     Result ret = bmProxy->InitBm(initConfig, createConfig);
     if (ret != MMC_OK) {

@@ -23,6 +23,7 @@
 #include "mmc_read_write_lock.h"
 #include "mmc_ref.h"
 #include "spdlogger4c.h"
+#include "mmc_logger.h"
 #include "spdlogger.h"
 
 using namespace testing;
@@ -305,4 +306,55 @@ TEST_F(TestLog, reset_log_level_keeps_threshold_aligned_with_init)
     EXPECT_NE(content.find("mmc_reset_warn_at_threshold"), std::string::npos);
     EXPECT_EQ(content.find("mmc_reset_info_below_threshold"), std::string::npos);
     std::remove(logPath.c_str());
+}
+
+// 同进程重复初始化时，MemFabric 日志应跟随当前路径，关闭后恢复原先的标准输出。
+TEST_F(TestLog, LocalLoggerReopensWithNewRoot)
+{
+    auto &logger = MmcOutLogger::Instance();
+    const auto savedCallback = logger.GetLogExtraFunc();
+    const auto savedLevel = logger.GetLogLevel();
+    logger.SetExternalLogFunction(nullptr, true);
+    mmc_local_service_config_t options{};
+    options.logLevel = VALID_LOG_LEVEL;
+    options.logOutputTarget = OUTPUT_TARGET_FILE;
+    options.logRotationFileCount = VALID_ROTATION_FILE_COUNT;
+    options.logRotationFileSize = VALID_ROTATION_FILE_SIZE;
+    for (const auto *message : {"first destination", "second destination"}) {
+        char root[] = "/tmp/mmc_logger_XXXXXX";
+        ASSERT_NE(mkdtemp(root), nullptr);
+        std::snprintf(options.logPath, sizeof(options.logPath), "%s", root);
+        ASSERT_EQ(InitLocalLogger(options), 0);
+        ForwardMemFabricLog(VALID_LOG_LEVEL, message);
+        CloseLocalLogger();
+        EXPECT_EQ(logger.GetLogExtraFunc(), nullptr);
+        const auto dir = std::string(root) + "/logs";
+        const auto file = dir + "/mmc_" + std::to_string(getpid()) + ".log";
+        std::ifstream input(file);
+        std::stringstream contents;
+        contents << input.rdbuf();
+        EXPECT_NE(contents.str().find(message), std::string::npos);
+        std::remove(file.c_str());
+        rmdir(dir.c_str());
+        rmdir(root);
+    }
+    logger.SetExternalLogFunction(savedCallback, true);
+    logger.SetLogLevel(savedLevel);
+}
+
+TEST_F(TestLog, CloseLocalLoggerPreservesReplacementCallback)
+{
+    auto &logger = MmcOutLogger::Instance();
+    const auto saved = logger.GetLogExtraFunc();
+    static std::string message;
+    message.clear();
+    ExternalLog replacement = [](int, const char *msg) { message = msg; };
+    logger.SetExternalLogFunction(SPDLOG_LogMessage, true);
+    logger.SetExternalLogFunction(replacement, true);
+    logger.ClearExternalLogFunction(SPDLOG_LogMessage);
+    CloseLocalLogger();
+    EXPECT_EQ(logger.GetLogExtraFunc(), replacement);
+    ForwardMemFabricLog(VALID_LOG_LEVEL, "after close");
+    EXPECT_EQ(message, "after close");
+    logger.SetExternalLogFunction(saved, true);
 }

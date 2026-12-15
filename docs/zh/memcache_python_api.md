@@ -64,7 +64,7 @@ MetaConfig是元数据服务的启动配置类，用于设置MetaService的监�
 | log_path | str | "/var/log/memcache_hybrid" | 日志目录 |
 | log_rotation_file_size | int | 20 | 日志滚动文件大小，范围为 1–500 MB，超出范围的整数会引发 `ValueError` |
 | log_rotation_file_count | int | 50 | 日志滚动文件数量 |
-| log_output_target | str | "file" | 日志输出目标：screen（仅stdout），file（仅滚动文件），both（stdout + 滚动文件） |
+| log_output_target | str | "both" | 日志输出目标：screen（仅stdout），file（仅滚动文件），both（stdout + 滚动文件） |
 | evict_threshold_high | int | 90 | 驱逐高水位百分比 |
 | evict_threshold_low | int | 80 | 驱逐低水位百分比 |
 | evict_check_interval_seconds | int | 5 | 周期驱逐检查间隔，单位秒；设置为0时禁用周期检查；HA模式下仅选举出的Master执行周期检查，Standby和角色未知节点不执行 |
@@ -213,6 +213,10 @@ LocalConfig是分布式内存缓存的配置类，用于设置客户端的各种
 | role | str | "" | 节点角色：`writer`（P 侧，默认）/ `memory`（D 侧，只做内存）。留空表示不覆盖配置层取值（配置项 > 环境变量 > writer） |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store的URL地址 |
 | log_level | str | "info" | 日志级别：debug, info, warn, error |
+| log_path | str | "/var/log/memcache_hybrid" | 日志根目录，性能打点使用其下的 `ptrace/` |
+| log_output_target | str | "both" | screen、file 或 both，文件名为 `logs/mmc_<PID>.log` |
+| log_rotation_file_size | int | 20 | 单文件大小，单位 MiB，范围 1～500 |
+| log_rotation_file_count | int | 50 | 滚动文件数，范围 1～50 |
 | world_size | int | 256 | 最大支持的rank数量 |
 | protocol | str | "host_rdma" | 数据传输协议：host_rdma, host_urma, host_tcp, host_shm, device_rdma, device_urma, device_sdma |
 | hcom_url | str | "tcp://127.0.0.1:7000" | HCOM URL for RDMA network |

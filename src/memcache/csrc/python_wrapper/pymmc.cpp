@@ -200,7 +200,7 @@ void BindLocalIdentity(py::class_<local_config> &localConfigClass)
          )pbdoc");
 }
 
-void BindLocalTransport(py::class_<local_config> &localConfigClass)
+void BindLocalLogging(py::class_<local_config> &localConfigClass)
 {
     localConfigClass
         .def_property(
@@ -209,6 +209,21 @@ void BindLocalTransport(py::class_<local_config> &localConfigClass)
             R"pbdoc(
              Log level: debug, info, warn, error.
          )pbdoc")
+        .def_property(
+            "log_path", [](const local_config &cfg) { return std::string(cfg.log_path); },
+            [](local_config &cfg, const std::string &value) { SafeCopy(value, cfg.log_path, sizeof(cfg.log_path)); })
+        .def_property(
+            "log_output_target", [](const local_config &cfg) { return std::string(cfg.log_output_target); },
+            [](local_config &cfg, const std::string &value) {
+                SafeCopy(value, cfg.log_output_target, sizeof(cfg.log_output_target));
+            })
+        .def_readwrite("log_rotation_file_size", &local_config::log_rotation_file_size)
+        .def_readwrite("log_rotation_file_count", &local_config::log_rotation_file_count);
+}
+
+void BindLocalTransport(py::class_<local_config> &localConfigClass)
+{
+    localConfigClass
         .def_readwrite("world_size", &local_config::world_size, R"pbdoc(
              The maximum supported rank count.
          )pbdoc")
@@ -515,6 +530,7 @@ void BindLocalConfig(py::module_ &m)
              Default constructor. Initializes with default values.
          )pbdoc");
     BindLocalIdentity(localConfigClass);
+    BindLocalLogging(localConfigClass);
     BindLocalTransport(localConfigClass);
     BindLocalPoolSizes(localConfigClass);
     BindLocalClientOptions(localConfigClass);
@@ -595,9 +611,7 @@ void BindMetaLogging(py::class_<mmc_meta_service_config_t> &metaConfigClass)
     metaConfigClass
         .def_property(
             "log_level", [](const mmc_meta_service_config_t &config) { return MetaLogLevelToString(config.logLevel); },
-            [](mmc_meta_service_config_t &config, const std::string &value) {
-                config.logLevel = MetaLogLevelFromString(value);
-            },
+            [](mmc_meta_service_config_t &config, const std::string &value) { config.logLevel = ParseLogLevel(value); },
             R"pbdoc(
                     Log level: debug, info, warn, error.
                 )pbdoc")
@@ -624,7 +638,7 @@ void BindMetaLogging(py::class_<mmc_meta_service_config_t> &metaConfigClass)
             "log_output_target",
             [](const mmc_meta_service_config_t &config) { return MetaLogOutputTargetToString(config.logOutputTarget); },
             [](mmc_meta_service_config_t &config, const std::string &value) {
-                config.logOutputTarget = MetaLogOutputTargetFromString(value);
+                config.logOutputTarget = ParseLogOutputTarget(value);
             },
             R"pbdoc(
                     Log output target: screen (stdout only), file (rotating file only), both (stdout + file).

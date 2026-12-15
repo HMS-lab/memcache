@@ -28,6 +28,7 @@ public:
     void TearDown() override {}
 };
 
+// 默认配置应保留标准输出，并为日志根目录和文件滚动参数填入默认值。
 TEST_F(TestLocalConfigUtils, CreateDefaultLocalConfigReturnsExpectedDefaults)
 {
     local_config config = create_default_local_config();
@@ -37,6 +38,10 @@ TEST_F(TestLocalConfigUtils, CreateDefaultLocalConfigReturnsExpectedDefaults)
     EXPECT_STREQ(config.config_store_url, "tcp://127.0.0.1:6000");
     EXPECT_STREQ(config.backend_id, "");
     EXPECT_STREQ(config.log_level, "info");
+    EXPECT_STREQ(config.log_path, "/var/log/memcache_hybrid");
+    EXPECT_STREQ(config.log_output_target, "both");
+    EXPECT_EQ(config.log_rotation_file_size, 20);
+    EXPECT_EQ(config.log_rotation_file_count, 50);
     EXPECT_EQ(config.world_size, 256u);
     EXPECT_STREQ(config.protocol, "host_rdma");
     EXPECT_STREQ(config.hcom_url, "tcp://127.0.0.1:7000");
@@ -80,6 +85,7 @@ TEST_F(TestLocalConfigUtils, CreateDefaultLocalConfigReturnsExpectedDefaults)
     EXPECT_TRUE(config.dynamic_config_enable);
 }
 
+// 自定义日志目的地时，配置摘要应完整包含路径、目标和滚动参数。
 TEST_F(TestLocalConfigUtils, LocalConfigToStringReturnsExpectedFormat)
 {
     local_config config{};
@@ -90,6 +96,10 @@ TEST_F(TestLocalConfigUtils, LocalConfigToStringReturnsExpectedFormat)
     SafeCopy("writer", config.role, sizeof(config.role));
 
     SafeCopy("debug", config.log_level, sizeof(config.log_level));
+    SafeCopy("/data/mmc", config.log_path, sizeof(config.log_path));
+    SafeCopy("both", config.log_output_target, sizeof(config.log_output_target));
+    config.log_rotation_file_size = 8;
+    config.log_rotation_file_count = 4;
     config.world_size = 8UL;
     SafeCopy("device_rdma", config.protocol, sizeof(config.protocol));
     SafeCopy("tcp://10.0.0.3:7000", config.hcom_url, sizeof(config.hcom_url));
@@ -135,6 +145,10 @@ TEST_F(TestLocalConfigUtils, LocalConfigToStringReturnsExpectedFormat)
                                  "  deployment_mode: \n"
                                  "  role: writer\n"
                                  "  log_level: debug\n"
+                                 "  log_path: /data/mmc\n"
+                                 "  log_output_target: both\n"
+                                 "  log_rotation_file_size: 8\n"
+                                 "  log_rotation_file_count: 4\n"
                                  "  world_size: 8\n"
                                  "  protocol: device_rdma\n"
                                  "  tag: \n"

@@ -651,7 +651,7 @@ int32_t mmc_set_extern_logger(void (*func)(int level, const char *msg));
 
 **功能**
 
-设置外部日志函数，用户可以设置自定义的日志记录函数。在自定义的日志记录函数中，用户可以使用统一的日志工具，这样日志消息就可以写入与调用者相同的日志文件中。如果未设置，日志消息将被打印到标准输出。
+设置外部日志函数，用户可以设置自定义的日志记录函数。在自定义的日志记录函数中，用户可以使用统一的日志工具，这样日志消息就可以写入与调用者相同的日志文件中。自定义回调优先于普通日志输出配置，并传给同进程的 MemFabric。
 
 日志级别说明：
 
@@ -768,7 +768,9 @@ int32_t mmc_set_log_level(int level);
 - `bmHcomUrl`：BM HCOM URL。
 - `backendId`：kv_event的后端标识（如Pod IP）；为空时回退到环境变量`MMC_LOCAL_SERVICE_BACKEND_ID`。
 - `nodeLabel`：Drain 节点标签，最多 63 字节，以 NUL 结尾。有效配置和环境变量均为空时，该 rank 不参与按标签匹配。
-- `ptraceDumpPath`：性能打点（ptracer）落盘目录，只读，由配置项 `ock.mmc.ptracer_path` 在 `mmc_init` / `mmc_setup` 阶段填充，未配置时为 `/var/log/memcache_hybrid/ptrace`；该配置项仅接受绝对路径，配置为相对路径时配置校验失败，进程启动中止。
+- `logPath` 为日志根目录，性能打点写入其下的 `ptrace/ptracer_<PID>.dat`。
+- `logOutputTarget` 指定输出目标，0 为标准输出，1 为文件，2 为两者。文件名为 `logs/mmc_<PID>.log`。
+- `logRotationFileSize` 和 `logRotationFileCount` 分别控制单文件大小（字节）和滚动文件数。
 - `createId`：创建ID。
 - `dataOpType`：数据操作类型。
 - `localDRAMSize`：本地DRAM大小。

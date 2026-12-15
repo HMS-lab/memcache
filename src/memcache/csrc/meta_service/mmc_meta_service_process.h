@@ -59,8 +59,6 @@ private:
     static void SignalInterruptHandler(const int signal);
     static void RegisterFatalSignal();
     static void FatalSignalHandler(int signal, siginfo_t *info, void *ucontext);
-    static int InitLogger(const mmc_meta_service_config_t &options);
-    void InitPtracer();
     void StartConfigPolling();
     static acc::AccTlsOption BuildMetricsTlsOption(const mmc_meta_service_config_t &config);
     int ValidateMetaServiceReady() const;
@@ -70,7 +68,6 @@ private:
     void Exit();
 
     mmc_meta_service_config_t config_{};
-    std::string ptraceDumpPath_;
     bool isSetupConfig_{false};
     MmcMetaService *metaService_{};
     MmcMetaServiceLeaderElection *leaderElection_{};

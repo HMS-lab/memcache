@@ -32,8 +32,6 @@
 #pragma GCC diagnostic pop
 
 #include "spdlogger4c.h"
-#include "spdlogger.h"
-#include "smem_logger_api.h"
 
 #include "mmc_config_reload_utils.h"
 #include "mmc_configuration.h"
@@ -62,25 +60,6 @@ int MmcMetaServiceProcess::MainForExecutable()
     return MainForPython();
 }
 
-void MmcMetaServiceProcess::InitPtracer()
-{
-    // 仅接受绝对路径：MemFabric 创建目录按绝对路径从根逐级创建，打开落盘文件却按当前工作目录解析，
-    // 相对路径会因目录与文件位置不一致返回 ENOENT。
-    if (!ptraceDumpPath_.empty() && ptraceDumpPath_.front() != '/') {
-        std::cout << "Warning, invalid ptracer dump path [" << ptraceDumpPath_
-                  << "], only absolute path is supported, fallback to default path." << std::endl;
-        ptraceDumpPath_ = DEFAULT_PTRACE_DUMP_PATH;
-    } else if (ptraceDumpPath_.empty()) {
-        ptraceDumpPath_ = DEFAULT_PTRACE_DUMP_PATH;
-    }
-    ptracer_config_t ptraceConfig{.tracerType = 1, .dumpFilePath = ptraceDumpPath_.c_str()};
-    const auto result = ptracer_init(&ptraceConfig);
-    if (result != MMC_OK) {
-        std::cout << "Warning, init ptracer module failed, result: " << result
-                  << ", error msg: " << ptracer_get_last_err_msg() << std::endl;
-    }
-}
-
 void MmcMetaServiceProcess::WaitForExitSignal()
 {
     while (g_processExitRequested == 0) {
@@ -100,9 +79,7 @@ int MmcMetaServiceProcess::InitDiagnostics()
     RegisterSignal();
     RegisterFatalSignal();
 
-    InitPtracer();
-
-    if (InitLogger(config_)) {
+    if (InitMetaLogger(config_)) {
         std::cerr << "Error, failed to init logger." << std::endl;
         return -1;
     }
@@ -249,7 +226,6 @@ int MmcMetaServiceProcess::LoadConfig()
         }
     }
     configManager.GetMetaServiceConfig(config_);
-    ptraceDumpPath_ = configManager.GetString(ConfConstant::OCK_MMC_PTRACER_DUMP_PATH);
 
     ResolveAllUrlDomains();
 
@@ -509,45 +485,6 @@ void MmcMetaServiceProcess::FatalSignalHandler(int sig, siginfo_t *info, void *u
     sigemptyset(&action.sa_mask);
     sigaction(sig, &action, nullptr);
     (void)raise(sig);
-}
-
-int MmcMetaServiceProcess::InitLogger(const mmc_meta_service_config_t &options)
-{
-    const std::string logPath = std::string(options.logPath) + "/logs/mmc-meta.log";
-    const std::string logAuditPath = std::string(options.logPath) + "/logs/mmc-meta-audit.log";
-
-    std::cout << "Meta service log level " << options.logLevel << ", log path: " << logPath
-              << ", audit log path: " << logAuditPath << ", log rotation file size: " << options.logRotationFileSize
-              << ", log rotation file count: " << options.logRotationFileCount
-              << ", log output target: " << options.logOutputTarget << std::endl;
-
-    auto ret = MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(options.logLevel));
-    if (ret != 0) {
-        std::cerr << "Failed to set log level " << options.logLevel << std::endl;
-        return -1;
-    }
-    if (MFLoggerApi::LoadLibrary() != MMC_OK) {
-        std::cerr << "Failed to load MemFabric logger API" << std::endl;
-        return -1;
-    }
-    MFLoggerApi::SetLogLevel(options.logLevel);
-    ret = SPDLOG_Init(logPath.c_str(), options.logLevel, options.logRotationFileSize, options.logRotationFileCount,
-                      options.logOutputTarget);
-    if (ret != 0) {
-        std::cerr << "Failed to init spdlog, error: " << SPDLOG_GetLastErrorMessage() << std::endl;
-        return -1;
-    }
-    MmcOutLogger::Instance().SetExternalLogFunction(SPDLOG_LogMessage);
-    MFLoggerApi::SetExternLogger(SPDLOG_LogMessage);
-    ret = SPDLOG_AuditInit(logAuditPath.c_str(), options.logRotationFileSize, options.logRotationFileCount,
-                           options.logOutputTarget);
-    if (ret != 0) {
-        std::cerr << "Failed to init audit spdlog, error: " << SPDLOG_GetLastErrorMessage() << std::endl;
-        return -1;
-    }
-    MmcOutLogger::Instance().SetExternalAuditLogFunction(SPDLOG_AuditLogMessage);
-
-    return 0;
 }
 
 void MmcMetaServiceProcess::StartConfigPolling()

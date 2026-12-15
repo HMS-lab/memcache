@@ -143,6 +143,12 @@ typedef struct {
 
     // Deployment mode: "in_process"(default), "standalone"
     char deployment_mode[PROTOCOL_SIZE];
+
+    // Shared log root. Rotation size is in MiB.
+    char log_path[PATH_MAX_SIZE];
+    char log_output_target[PROTOCOL_SIZE];
+    int32_t log_rotation_file_size;
+    int32_t log_rotation_file_count;
 } local_config;
 
 /**
@@ -163,7 +169,7 @@ int32_t mmc_init(const mmc_init_config *config);
  * @brief Set external log function, user can set customized logger function,
  * in the customized logger function, user can use unified logger utility,
  * then the log message can be written into the same log file as caller's,
- * if it is not set, acc_links log message will be printed to stdout.
+ * this callback also receives logs from MemFabric initialized by MemCache.
  *
  * level description:
  * 0 DEBUG,

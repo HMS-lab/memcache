@@ -11,7 +11,10 @@
 */
 #include "mmc_service.h"
 #include "mmc_common_includes.h"
+#include "mmc_client_default.h"
 #include "mmc_meta_service.h"
+#include "spdlogger4c.h"
+#include "mmc_ptracer.h"
 #include "mmc_local_service_default.h"
 
 using namespace ock::mmc;
@@ -24,8 +27,17 @@ MMC_API mmc_meta_service_t mmcs_meta_service_start(mmc_meta_service_config_t *co
         MMC_LOG_AND_SET_LAST_ERROR("create or start meta service failed");
         return nullptr;
     }
+    const bool initDiagnostics = config->logPath[0] != '\0';
+    if (initDiagnostics && InitMetaLogger(*config) != MMC_OK) {
+        MMC_LOG_AND_SET_LAST_ERROR("Failed to initialize MetaService logging");
+        delete serviceDefault;
+        return nullptr;
+    }
     if (serviceDefault->Start(*config) == MMC_OK) {
         return serviceDefault;
+    }
+    if (initDiagnostics) {
+        ptracer_uninit();
     }
     delete serviceDefault;
     MMC_LOG_AND_SET_LAST_ERROR("create or start meta service failed");
@@ -35,7 +47,11 @@ MMC_API mmc_meta_service_t mmcs_meta_service_start(mmc_meta_service_config_t *co
 MMC_API void mmcs_meta_service_stop(mmc_meta_service_t handle)
 {
     MMC_VALIDATE_RETURN_VOID(handle != nullptr, "invalid param, handle is nullptr");
-    static_cast<MmcMetaService *>(handle)->Stop();
+    auto *service = static_cast<MmcMetaService *>(handle);
+    service->Stop();
+    if (service->Options().logPath[0] != '\0') {
+        ptracer_uninit();
+    }
 }
 
 MMC_API mmc_local_service_t mmcs_local_service_start(mmc_local_service_config_t *config)
@@ -51,16 +67,17 @@ MMC_API mmc_local_service_t mmcs_local_service_start(mmc_local_service_config_t 
     }
     delete serviceDefault;
     MMC_LOG_AND_SET_LAST_ERROR("create or start local service failed");
+    CloseLocalLogger();
     return nullptr;
 }
 
 MMC_API void mmcs_local_service_stop(mmc_local_service_t handle)
 {
     MMC_VALIDATE_RETURN_VOID(handle != nullptr, "invalid param, handle is nullptr");
-    auto service_default = static_cast<MmcLocalServiceDefault *>(handle);
-    if (service_default != nullptr) {
-        service_default->Stop();
-        delete service_default;
-        service_default = nullptr;
+    auto *service = static_cast<MmcLocalServiceDefault *>(handle);
+    service->Stop();
+    delete service;
+    if (MmcClientDefault::GetInstance() == nullptr) {
+        CloseLocalLogger();
     }
 }
