@@ -318,7 +318,7 @@ void RunClientSnapshotTest()
     BenchConfig cfg;
     cfg.processCount = clients;
     cfg.threadCount = workers;
-    SharedResults shared{};
+    auto shared = std::make_unique<SharedResults>();
     bench::QueueDepthMonitor monitor(clients, workers);
     Check(monitor.Valid());
     auto &first = monitor.Slot(0, 0).metrics;
@@ -336,12 +336,12 @@ void RunClientSnapshotTest()
     }
     second.Submit(bench::RequestKind::PUT, objectBytes);
     {
-        bench::ActiveClient running(shared.activeClients, 0);
+        bench::ActiveClient running(shared->activeClients, 0);
         {
-            bench::ActiveClient other(shared.activeClients, 1);
-            Check(BuildClientMetrics(cfg, shared, monitor).find("memcache_bench_active_clients 2\n") == 0);
+            bench::ActiveClient other(shared->activeClients, 1);
+            Check(BuildClientMetrics(cfg, *shared, monitor).find("memcache_bench_active_clients 2\n") == 0);
         }
-        const auto text = BuildClientMetrics(cfg, shared, monitor);
+        const auto text = BuildClientMetrics(cfg, *shared, monitor);
         const auto has = [&](const std::string &line) { return text.find(line + "\n") != std::string::npos; };
         Check(has("memcache_bench_active_clients 1"));
         Check(has("memcache_bench_client_active{client=\"1\"} 0"));
@@ -358,7 +358,7 @@ void RunClientSnapshotTest()
         }
         Check(rows == bench::kRecentRequests);
     }
-    Check(BuildClientMetrics(cfg, shared, monitor).find("memcache_bench_active_clients 0\n") == 0);
+    Check(BuildClientMetrics(cfg, *shared, monitor).find("memcache_bench_active_clients 0\n") == 0);
 }
 
 // Credit the committed K despite a failed V allocation. An aborted K and queued suffix must add no bytes.

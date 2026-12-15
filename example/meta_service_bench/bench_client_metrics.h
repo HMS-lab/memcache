@@ -27,8 +27,8 @@ namespace bench {
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "Shared client metrics must be lock-free");
 
 enum OpType : int { kOpPut = 0, kOpGet, kOpAlloc, kOpUpdate, kOpReadFinish, kOpExists, kOpTypeCount };
-constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish, kOpExists};
-constexpr std::array<const char *, kOpTypeCount> kOperationNames{
+inline constexpr std::array kTimedOperations{kOpAlloc, kOpUpdate, kOpGet, kOpReadFinish, kOpExists};
+inline constexpr std::array<const char *, kOpTypeCount> kOperationNames{
     "put", "get", "put-alloc", "put-update", "get-finish", "exists"};
 constexpr size_t kRecentRequests = 16;
 constexpr uint64_t kNanosPerMicro = 1000;
