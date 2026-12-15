@@ -987,7 +987,7 @@ curl -X DELETE "http://127.0.0.1:8000/key?key=demo_key&flags=2"
 | 参数名 | 类型 | 必填 | 描述 |
 |---|---|---|---|
 | `key` | String | 是 | 要删除的业务 KV Cache key |
-| `flags` | UInt32 | 否 | 删除标志位，缺省为 `0`；`1` 为懒删除（`MMC_REMOVE_FLAG_LAZY`），`2` 为保留 SSD 副本（`MMC_REMOVE_FLAG_KEEP_SSD`），未知位返回错误；两者同时置位时表示「内存层懒删除 + SSD 副本保留」：内存层按懒删除优先淘汰，淘汰时只释放内存层，SSD 数据与元数据始终保留；key 仅有 SSD 副本时不执行删除并返回成功；key 仅有内存副本时等同于普通懒删除；分片 LRU（`lruType=sharded_lru`）下懒删除 key 仍优先淘汰，但只在同一分片内按首次懒删除顺序淘汰，跨分片及按候选列表处理的路径不保证严格 FIFO |
+| `flags` | UInt32 | 否 | 删除标志位，缺省为 `0`；`1` 为懒删除（`MMC_REMOVE_FLAG_LAZY`），`2` 为立即删除时保留 SSD 副本（`MMC_REMOVE_FLAG_KEEP_SSD`），未知位返回错误；`KEEP_SSD` 仅作用于立即删除、不改变自然淘汰逻辑，因此两者同时置位时，位于内存层的 key 等同于单独使用 `LAZY`（按普通懒删除与默认淘汰逻辑处理），仅在 key 仅有 SSD 副本等退化为立即删除的场景下保留 SSD 副本并返回成功；分片 LRU（`lruType=sharded_lru`）下懒删除 key 仍优先淘汰，但只在同一分片内按首次懒删除顺序淘汰，跨分片及按候选列表处理的路径不保证严格 FIFO |
 
 ### 成功示例
 
@@ -1850,7 +1850,7 @@ curl "http://127.0.0.1:8000/kv_events/status"
 驱逐指定的 KV cache。根据 `locations` 字段决定行为：
 
 - **未指定 `locations` 或 `locations` 为 `null`**：全局删除 key（所有层级）
-- **指定了 `locations`**：将 key 从当前层级向下移动一层（如 DRAM → SSD）
+- **`locations` 存在且不为 `null`** 时，仅支持从 DRAM 驱逐到 SSD。SSD 空间不足时直接释放 DRAM 副本。跳过缺失的 key、没有可驱逐 DRAM 副本的 key、有效 soft pin 对象和存在有效 DRAM 读写租约的对象。只有未完成写入的 DRAM 副本时，写租约过期后可回收。
 
 ### curl
 
@@ -1865,7 +1865,7 @@ curl -X POST "http://127.0.0.1:8000/memory/evict" \
   -H "Content-Type: application/json" \
   -d '{"chunk_hashes": ["a1b2c3d4..."], "flags": 1}'
 
-# 向下移动一层（指定 locations）
+# 驱逐 DRAM 副本（指定 locations）
 curl -X POST "http://127.0.0.1:8000/memory/evict" \
   -H "Content-Type: application/json" \
   -d '{"chunk_hashes": ["a1b2c3d4..."], "locations": ["LocalCPUBackend"]}'
@@ -1878,8 +1878,8 @@ curl -X POST "http://127.0.0.1:8000/memory/evict" \
 | 参数名 | 类型 | 必填 | 描述 |
 |---|---|---|---|
 | `chunk_hashes` | Array[String] | 是 | 要驱逐的 chunk hash 列表 |
-| `locations` | Array[String] | 否 | 目标位置列表；不指定或为 `null` 时执行全局删除 |
-| `flags` | UInt32 | 否 | 仅在未指定 `locations`（全局删除）时生效的删除标志位，缺省为 `0`；`1` 为懒删除，`2` 为保留 SSD 副本，未知位返回错误；两者同时置位时表示「内存层懒删除 + SSD 副本保留」：内存层按懒删除优先淘汰，淘汰时只释放内存层，SSD 副本不会被删除；与 `locations` 同时出现且取值非 `0` 时返回错误（显式传 `0` 等价于不传）；分片 LRU 下懒删除 key 仅在同一分片内按首次懒删除顺序淘汰，跨分片不保证严格 FIFO |
+| `locations` | Array[String] | 否 | 省略或设为 `null` 时执行全局删除。当前仅根据该字段是否存在且非 `null` 选择驱逐方式，列表内容不参与介质选择 |
+| `flags` | UInt32 | 否 | 仅在未指定 `locations`（全局删除）时生效的删除标志位，缺省为 `0`；`1` 为懒删除，`2` 为保留 SSD 副本，未知位返回错误；两者同时置位时，`KEEP_SSD` 仅作用于立即删除，不改变自然淘汰逻辑。内存层对象按普通懒删除处理，SSD-only 等退化为立即删除的场景才保留 SSD 副本；与 `locations` 同时出现且取值非 `0` 时返回错误（显式传 `0` 等价于不传）；分片 LRU 下懒删除 key 仅在同一分片内按首次懒删除顺序淘汰，跨分片不保证严格 FIFO |
 
 ### 成功示例
 
@@ -1898,8 +1898,8 @@ curl -X POST "http://127.0.0.1:8000/memory/evict" \
 | 字段 | 含义 | 来源 |
 |---|---|---|
 | `status` | 操作状态；成功时固定为 `success` | 接口成功返回约定 |
-| `num_evicted` | 本次实际驱逐（释放或降级）的 chunk 数量；`KEEP_SSD` 释放内存层计入此项，懒删除不计入。按实际执行结果统计：SSD-only key 上设置懒删除会退化为立即全量删除，同样计入此项；已处于 SSD-only 的 key 再次执行 `KEEP_SSD`（含与 `LAZY` 同时置位）不产生实际释放，两个计数均不增加 | 接口成功返回约定 |
-| `num_marked` | 本次仅被标记为懒删除的 chunk 数量；这些 key 仍可访问，待内存压力自然淘汰。按实际执行结果统计，只有内存层 key 的懒删除才计入此项 | 接口成功返回约定 |
+| `num_evicted` | 本次驱逐的 chunk 数量。带非 `null` 的 `locations` 时，按服务端已接受释放或降级的不同 key 计数，跳过的 key 不计入，异步搬迁或释放可能尚未完成。全局删除时，`KEEP_SSD` 释放内存层和 SSD-only key 上懒删除退化为立即全量删除均计入此项。SSD-only key 再次执行 `KEEP_SSD`（含与 `LAZY` 同时置位）时，两个计数均不增加 | 接口成功返回约定 |
+| `num_marked` | 本次仅被标记为懒删除的内存层 chunk 数量。这些 key 仍可访问，待内存压力自然淘汰。带非 `null` 的 `locations` 时固定为 `0` | 接口成功返回约定 |
 
 ### 错误示例
 

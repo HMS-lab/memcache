@@ -29,18 +29,8 @@ MetaNetClient::MetaNetClient(const std::string &serverUrl, const std::string &in
     };
 }
 
-Result MetaNetClient::Start(const NetEngineOptions &config)
+static void RegisterClientNullHandlers(const NetEnginePtr &client)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (started_) {
-        MMC_LOG_TRACE("MetaNetClient [" << name_ << "] already started");
-        return MMC_OK;
-    }
-
-    /* init engine */
-
-    NetEnginePtr client = NetEngine::Create();
-    MMC_ASSERT_LOG_AND_RETURN(client != nullptr, "client is nullptr", MMC_MALLOC_FAILED);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PING_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_ALLOC_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_UPDATE_REQ, nullptr);
@@ -59,6 +49,22 @@ Result MetaNetClient::Start(const NetEngineOptions &config)
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PREFETCH_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_EVICT_REQ, nullptr);
+    client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_SOFT_PIN_REQ, nullptr);
+}
+
+Result MetaNetClient::Start(const NetEngineOptions &config)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (started_) {
+        MMC_LOG_TRACE("MetaNetClient [" << name_ << "] already started");
+        return MMC_OK;
+    }
+
+    /* init engine */
+
+    NetEnginePtr client = NetEngine::Create();
+    MMC_ASSERT_LOG_AND_RETURN(client != nullptr, "client is nullptr", MMC_MALLOC_FAILED);
+    RegisterClientNullHandlers(client);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_PING_REQ,
                                       std::bind(&MetaNetClient::HandlePing, this, std::placeholders::_1));
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ,

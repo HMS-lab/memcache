@@ -36,6 +36,8 @@
 #include "mmc_types.h"
 #include "mmc_mem_obj_meta.h"
 #include "mmc_meta_container.h"
+#include "mmcache.h"
+#include "mmc_msg_client_meta.h"
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_rank_blob_index.h"
@@ -278,6 +280,9 @@ struct DrainEvictionResult {
     std::unordered_set<std::string> removedKeys; // 本轮实际从容器删除的 key；释放部分副本时不计入。
     size_t keys{0};
     uint64_t bytes{0};
+    bool pinFallback{false};
+    size_t fallbackKeys{0};
+    uint64_t fallbackBytes{0};
 
     void RecordRelease(const std::string &key, uint64_t releasedBytes, bool keyRemoved)
     {
@@ -340,10 +345,7 @@ public:
         globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>(rankCapacity_);
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
         blobIndex_.SetRankStoppedFn([this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
-        auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
-        metaContainer_ =
-            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
-        MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
+        MMC_RETURN_ERROR(InitMetaContainer(), "meta container init failed");
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(threadPool_->Start(), "thread pool start failed");
@@ -426,6 +428,12 @@ public:
             std::unique_lock<std::shared_mutex> kvGuard(kvEventMutex_);
             kvEvents_.Shutdown();
         }
+        {
+            std::lock_guard<std::mutex> cacheLock(softPinCacheMutex_);
+            softPinCache_.clear();
+            softPinCacheOrder_.clear();
+            softPinStoredResults_ = 0;
+        }
         started_ = false;
         MMC_LOG_TRACE("Stop MmcMetaManager");
     }
@@ -483,6 +491,30 @@ public:
      * @brief remove all the keys
      */
     Result RemoveAll();
+
+    /**
+     * @brief 为各 key 增加 soft pin 引用，重复 key 按输入顺序逐项处理。
+     * @param keys      [in] 按调用顺序排列的对象键，保留重复项
+     * @param results   [out] 与输入键一一对应的操作状态
+     * @param requestId [in] RPC request ID，重试时保持不变；0 表示跳过幂等缓存
+     * @param ttlMs     [in] soft pin TTL（毫秒），0 表示永久保护
+     * @param retryTimeoutMs [in] 客户端重试预算（毫秒）
+     * @return 批次状态码；逐键结果写入 results
+     */
+    Result SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results, uint64_t requestId = 0,
+                      uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS, uint32_t retryTimeoutMs = MAX_RETRY_MS);
+
+    /**
+     * @brief 为各 key 释放一次引用，最后一次释放使对象恢复普通淘汰资格。
+     * @param keys      [in] 按调用顺序排列的对象键，保留重复项
+     * @param results   [out] 与输入键一一对应的操作状态
+     * @param requestId [in] RPC request ID，重试时保持不变；0 表示跳过幂等缓存
+     * @param ttlMs     [in] 重放校验使用的 TTL 参数，减引用不使用它续期
+     * @param retryTimeoutMs [in] 客户端重试预算（毫秒）
+     * @return 批次状态码；逐键结果写入 results
+     */
+    Result SoftPinDec(const std::vector<std::string> &keys, std::vector<Result> &results, uint64_t requestId = 0,
+                      uint64_t ttlMs = 0, uint32_t retryTimeoutMs = MAX_RETRY_MS);
 
     /**
      * @brief unmount new mem pool contributor
@@ -572,9 +604,10 @@ public:
      * @param srcMedia      [in] source media type, default MEDIA_DRAM (reserved)
      * @param dstMedia      [in] destination media type, default MEDIA_SSD (reserved)
      * @param flags         [in] reserved, not used yet
+     * @param evictedCount  [out] optional number of distinct keys accepted for removal or move-down, zero on error
      */
     Result EvictKeys(std::vector<std::string> keys, MediaType srcMedia = MediaType::MEDIA_DRAM,
-                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0);
+                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0, size_t *evictedCount = nullptr);
 
     /**
      * @brief Evict a single key from DRAM to SSD.
@@ -676,6 +709,12 @@ public:
      *        无碎片化地址空间时不投递异步任务
      */
     void DefragEvict();
+
+    /**
+     * @brief 用 softPinExpireCheck_ 避免重复扫描，调用 ExpirePinned 清理过期引用，退出时复位标志。
+     * @return 本轮实际清理数，已有 ExpireSoftPins 调用在执行时为 0
+     */
+    size_t ExpireSoftPins();
 
     /**
      * @brief 同步碎片检测：逐介质枚举已挂载 location，按（总空闲, 最大连续空闲块）
@@ -918,6 +957,73 @@ private:
     Result RemoveFailedWrite(const std::string &key, const MmcLocation &loc);
 
     Result AllocWithNodeFallback(const AllocOptions &options, std::vector<MmcMemBlobPtr> &blobs);
+    static constexpr size_t kSoftPinCacheMaxStoredResults = 4U * 1024U * 1024U;
+    struct SoftPinCacheEntry {
+        SoftPinOp op;
+        uint64_t keysHash;
+        uint64_t ttlMs;
+        size_t keyCount;
+        Result uniformResult;
+        std::vector<Result> results;
+        Result ret;
+    };
+    std::mutex softPinCacheMutex_;
+    std::unordered_map<uint64_t, SoftPinCacheEntry> softPinCache_;
+    std::multimap<uint64_t, uint64_t> softPinCacheOrder_; // 到期时间 -> 请求 ID
+    size_t softPinStoredResults_{0};
+
+    /**
+     * @brief 按键复核对象身份并在对象锁内增减引用；增加引用要求对象在内存 LRU 且有可读内存副本。
+     * @param op      [in] 增加或减少引用的操作类型
+     * @param keys    [in] 按调用顺序排列的对象键，保留重复项
+     * @param results [out] 与输入键一一对应的操作状态
+     * @param ttlMs   [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return 批处理完成返回 MMC_OK；单键失败写入 results
+     */
+    Result InitMetaContainer()
+    {
+        auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
+        metaContainer_ =
+            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+        MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
+        auto IsPinnedFunc = [](const MmcMemObjMetaPtr &objMeta) -> bool {
+            return objMeta != nullptr && objMeta->IsSoftPinned();
+        };
+        metaContainer_->SetIsPinnedFunc(IsPinnedFunc);
+        {
+            std::lock_guard<std::mutex> cacheLock(softPinCacheMutex_);
+            softPinCache_.clear();
+            softPinCacheOrder_.clear();
+            softPinStoredResults_ = 0;
+        }
+        return MMC_OK;
+    }
+
+    Result ApplySoftPinToObject(const MmcMemObjMetaPtr &objMeta, bool add, const MmcBlobFilterPtr &readableMemory,
+                                uint64_t ttlMs);
+    Result ApplySoftPinBatch(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                             uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
+    /**
+     * @brief 对非零请求标识串行校验、执行并缓存结果，匹配的重试直接重放首次结果。
+     * @param op        [in] 增加或减少引用的操作类型
+     * @param keys      [in] 按调用顺序排列的对象键，保留重复项
+     * @param results   [out] 与输入键一一对应的操作状态
+     * @param requestId [in] RPC request ID，重试时保持不变；0 表示跳过幂等缓存
+     * @param ttlMs     [in] soft pin TTL（毫秒），0 表示永久保护
+     * @param retryTimeoutMs [in] 客户端重试预算（毫秒）
+     * @return 批次状态码；重放参数冲突返回 MMC_INVALID_PARAM，缓存已满返回 MMC_EXCEED_CAPACITY
+     */
+    Result ExecuteSoftPinRequest(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                                 uint64_t requestId, uint64_t ttlMs, uint32_t retryTimeoutMs);
+    /**
+     * @brief 调用方须持有 softPinCacheMutex_；按到期时间移除过期记录并归还结果配额。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     */
+    void PruneSoftPinCacheLocked(uint64_t nowMs);
+    static Result ReplaySoftPinCacheEntry(const SoftPinCacheEntry &entry, SoftPinOp op, uint64_t ttlMs, size_t keyCount,
+                                          uint64_t hash, std::vector<Result> &results);
+    void StoreSoftPinCacheEntryLocked(uint64_t requestId, SoftPinOp op, uint64_t hash, uint64_t ttlMs,
+                                      uint32_t retryTimeoutMs, const std::vector<Result> &results, Result ret);
 
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
                         MmcMemBlobPtr &lowerBlob);
@@ -1012,9 +1118,8 @@ private:
 
     bool CheckActiveLease(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter);
 
-    /* Remove 辅助：返回 true 表示请求已处理完毕(ret 为最终结果)，false 表示继续走普通删除路径。
-     * keepSsdOnEvict：懒删除淘汰时只释放内存层、保留 SSD 副本（LAZY|KEEP_SSD 组合语义） */
-    bool TryLazyRemove(const std::string &key, Result &ret, bool keepSsdOnEvict = false);
+    /* Remove 辅助：返回 true 表示请求已处理完毕(ret 为最终结果)，false 表示继续走立即删除路径 */
+    bool TryLazyRemove(const std::string &key, Result &ret);
 
     /* examinedObj：返回本次判定所依据的对象版本；返回 false（无 SSD 副本）时调用方必须用它做条件删除，
      * 避免按 key 删掉并发重建的新对象 */
@@ -1065,20 +1170,25 @@ private:
      * @param wantAllocSize    [in] 触发淘汰的申请大小，仅用于日志
      * @return 本次实际释放的 key 个数，0 表示无可释放的 key
      */
+    bool ForceReleaseFragmentationPass(MediaType media, size_t fetchCount, size_t releaseTarget,
+                                       const std::vector<uint32_t> &candidateRanks, bool pinnedFallback,
+                                       std::unordered_set<std::string> &attemptedKeys, size_t &releasedCount,
+                                       size_t &fallbackReleased, bool &pinFallback);
+    void SyncContainerAfterForceRelease(const std::string &key, MediaType media, bool shouldErase,
+                                        bool hasSameMediaBlob);
     size_t ForceEvictForFragmentation(MediaType media, const std::vector<uint32_t> &fragmentedRanks,
                                       uint64_t wantAllocSize);
 
     /**
-     * @brief 同步强制释放 key 在指定介质上目标 rank 的 blob（与 EvictCallBackFunction 同构但同步执行）：
-     *        持锁选取首个命中 targetRanks 的 READABLE blob，目标层有空间时同步 move-down 该 rank 的 blob，
-     *        否则同步删除；该 blob 有活跃租约时直接跳过。key 在同介质其他 rank 的副本及其他介质
-     *        （如 SSD）的 blob 均保留，避免跨 rank 释放错空间、无谓丢数据
-     * @param key         [in] 待释放的 key
-     * @param media       [in] 源介质类型
-     * @param targetRanks [in] 目标 rank 列表（碎片化 rank），仅释放这些 rank 上的 blob
-     * @return true 表示已成功释放；key 不存在、目标 rank 无可释放 READABLE blob 或有活跃租约时返回 false
+     * @brief 在目标 rank 上同步删除指定介质的可读副本，复核 pin 策略和活跃租约后再释放。
+     * @param key         [in] 要操作的对象键
+     * @param media       [in] 要释放副本的源介质
+     * @param targetRanks [in] 候选副本的目标 rank 集合
+     * @param allowPinned [in] 是否允许回退释放仍受保护的对象
+     * @return 实际释放副本返回 true，跳过或无法释放返回 false
      */
-    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks);
+    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks,
+                         bool allowPinned);
 
     /**
      * @brief 校验源、目标 rank，领取源 rank，冻结备份并检查池水位。
@@ -1188,14 +1298,15 @@ private:
                                            const MmcDrainStats &stats);
 
     /**
-     * @brief 选取一个匹配的 rank，释放该 key 在指定介质上该 rank 的可读副本，遇到活跃租约时跳过。
-     * @param key   [in] 待淘汰的 key
-     * @param media [in] 副本所在介质
-     * @param ranks [in] 允许释放副本的 rank 集合
+     * @brief 在排空目标 rank 上复核保护状态和租约，释放匹配介质的副本。
+     * @param key         [in] 要操作的对象键
+     * @param media       [in] 要释放副本的源介质
+     * @param ranks       [in] 允许释放副本的 rank 集合
+     * @param allowPinned [in] 是否允许回退释放仍受保护的对象
      * @return 实际释放的字节数，以及是否从容器中删除了整个 key
      */
     std::pair<uint64_t, bool> ReleaseKeyForDrain(const std::string &key, MediaType media,
-                                                 const std::unordered_set<uint32_t> &ranks);
+                                                 const std::unordered_set<uint32_t> &ranks, bool allowPinned = true);
 
     /**
      * @brief 单个介质上的碎片整理式淘汰（异步任务内执行）：对同步检测传入的
@@ -1291,28 +1402,14 @@ private:
     void PrepareRewarmTask(const std::string &key, size_t index, const MmcMemObjMetaPtr &memObj,
                            const MmcMemBlobPtr &srcBlob, GetByRankContext &context);
 
-    /**
-     * @brief 将单个 Meta key 分类为可读、等待写入或需要回温，并归入对应分组
-     * @param index            [in] key 在原始请求中的下标
-     * @param memObj           [in] 已查询到的 Meta 对象
-     * @param context          [in/out] 批量查询结果和回温分组
-     */
-    void ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context);
+    // 分类已提升的对象，遇到空对象时只复查一次同名映射。
+    void ClassifyAndGroupMetaKey(size_t index, GetByRankContext &context);
 
-    /**
-     * @brief 对单个 Meta 对象做只读分类（非空 blob 路径）。空 blob 时返回 false，
-     *        由调用方按 key 复查（批量取引用窗口内可能被并发删除+同名重建）。
-     * @return true 已分类完成（含无可用 blob 的未命中），false 空 blob 需复查
-     */
-    bool ClassifyMetaBlobs(size_t index, const std::string &key, const MmcMemObjMetaPtr &memObj,
-                           GetByRankContext &context);
+    // 在对象锁内分类并准备回温任务，缺少 blob 时返回 false。
+    bool ClassifyMetaBlobs(size_t index, GetByRankContext &context);
 
-    /**
-     * @brief 空 blob 时按 key 复查一次：映射已更换则更新 current 并返回 true 供重试
-     * @param current          [in/out] 当前（可能已过期的）对象，命中新对象时更新
-     * @return true 已切换到新对象，可重试分类；false 未命中，按未命中处理
-     */
-    bool RecheckEmptyBlob(size_t index, const std::string &key, MmcMemObjMetaPtr &current, GetByRankContext &context);
+    // 回温命中或同名重建时，提升并回填当前映射的对象。
+    bool RefreshAndPromoteMeta(size_t index, GetByRankContext &context);
 
     /**
      * @brief 批量查询并分类 Meta key，记录需要继续查询存储的缺失项
@@ -1388,7 +1485,20 @@ private:
     void RemoveBackendRankLocked(const std::string &backendId, uint32_t rank);
     void AddBackendRankLocked(const std::string &backendId, const std::string &role, uint32_t rank);
     void ReleaseDrainCandidate(const std::string &key, MediaType media, const std::unordered_set<uint32_t> &ranks,
-                               std::unordered_set<std::string> &releasedKeys, DrainEvictionResult &released);
+                               bool allowPinned, bool usedFallback, std::unordered_set<std::string> &attemptedKeys,
+                               DrainEvictionResult &released);
+    bool ReleaseDrainCandidateBatch(const std::vector<std::string> &coldKeys, size_t firstLivePinned, MediaType media,
+                                    const std::unordered_set<uint32_t> &ranks, uint64_t targetBytes,
+                                    const MmcDrainStats &stats, bool usedFallback,
+                                    std::unordered_set<std::string> &attemptedKeys, DrainEvictionResult &released);
+    void ForceEvictDrainPass(MediaType media, const std::unordered_set<uint32_t> &ranks,
+                             const std::vector<uint32_t> &targetRanks, size_t totalKeys, size_t initialWindow,
+                             uint64_t targetBytes, const MmcDrainStats &stats, bool pinnedFallback,
+                             std::unordered_set<std::string> &attemptedKeys, DrainEvictionResult &released);
+    std::pair<uint64_t, bool> SyncContainerAfterDrainRelease(const std::string &key, const MmcMemObjMetaPtr &obj,
+                                                             MediaType media,
+                                                             const std::vector<MmcMemBlobPtr> &remaining,
+                                                             uint64_t releasedBytes);
 
     static constexpr uint32_t kEvictThresholdShift = 16;
 
@@ -1425,6 +1535,7 @@ private:
     // 避免周期任务内 CheckAndEvict 异步未完成时碎片整理始终被跳过；
     // 与其他淘汰并发释放同一 key 时由 objMeta 锁内 GetBlobs 空检查兜底
     std::atomic<bool> defragCheck_{false};
+    std::atomic<bool> softPinExpireCheck_{false};
     MetaNetServerPtr metaNetServer_;
     MmcThreadPoolPtr threadPool_;
 

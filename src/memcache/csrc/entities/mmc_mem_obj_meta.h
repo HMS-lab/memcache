@@ -12,10 +12,12 @@
 #ifndef MEM_FABRIC_MMC_MEM_OBJ_META_H
 #define MEM_FABRIC_MMC_MEM_OBJ_META_H
 
+#include <algorithm>
 #include <vector>
 #include <atomic>
 #include <mutex>
 #include <list>
+#include <limits>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -36,6 +38,18 @@ namespace ock {
 namespace mmc {
 
 class MmcRankBlobIndex;
+
+constexpr uint64_t kInfiniteSoftPin = std::numeric_limits<uint64_t>::max();
+
+/**
+ * @brief 读取单调时钟，供截止时间计算和过期比较共用。
+ * @return 单调时钟的毫秒计数
+ */
+inline uint64_t SoftPinNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 class MmcMemObjMeta : public MmcReferable {
 public:
@@ -110,15 +124,138 @@ public:
     uint16_t NumBlobs();
 
     /**
-     * @brief 标记「淘汰时保留 SSD 副本」：LAZY|KEEP_SSD 组合请求下，key 仍按懒删除优先淘汰，
-     *        但淘汰时只释放内存层，SSD 副本始终保留
+     * @brief 读取已发布的保护截止时间。
+     * @return 0 表示未保护，kInfiniteSoftPin 表示永久保护，其余值为单调毫秒时间
      */
-    void SetKeepSsdOnEvict(bool keepSsdOnEvict);
+    uint64_t SoftPinExpireAtMs() const
+    {
+        return softPinExpireAtMs_.load(std::memory_order_acquire);
+    }
 
     /**
-     * @brief 是否需要在淘汰时保留 SSD 副本
+     * @brief 比较当前时刻和已发布的截止时间，永久引用始终有效。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @return 当前仍受保护时返回 true
      */
-    bool KeepSsdOnEvict() const;
+    bool IsSoftPinned(uint64_t nowMs = SoftPinNowMs()) const
+    {
+        const auto expireAt = SoftPinExpireAtMs();
+        return expireAt == kInfiniteSoftPin || (expireAt != 0 && nowMs < expireAt);
+    }
+
+    /**
+     * @brief 判断有限保护是否已到达截止时间。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @return 仅已到期且尚未清零的有限保护返回 true
+     */
+    bool IsSoftPinExpired(uint64_t nowMs = SoftPinNowMs()) const
+    {
+        const auto expireAt = SoftPinExpireAtMs();
+        return expireAt != 0 && expireAt != kInfiniteSoftPin && nowMs >= expireAt;
+    }
+
+    /**
+     * @brief 读取已登记的引用数；到期引用可留待巡检清零。
+     * @return 当前记录的引用数
+     */
+    uint32_t SoftPinRefCount() const
+    {
+        return softPinRefCount_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 在调用方持有 Mutex() 时增加引用；过期后重新计数，已有保护保留较长的期限和并发续期结果。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @param ttlMs [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return 成功返回 MMC_OK，引用数已达上限返回 MMC_ERROR
+     */
+    Result AddSoftPinRef(uint64_t nowMs, uint64_t ttlMs)
+    {
+        const auto newExpire = SoftPinDeadline(nowMs, ttlMs);
+        auto current = SoftPinExpireAtMs();
+        const auto count = SoftPinRefCount();
+        if (count == 0 || current == 0 || (current != kInfiniteSoftPin && nowMs >= current)) {
+            softPinTtlMs_.store(ttlMs, std::memory_order_relaxed);
+            softPinRefCount_.store(1, std::memory_order_relaxed);
+            softPinExpireAtMs_.store(newExpire, std::memory_order_release);
+            return MMC_OK;
+        }
+        if (count == UINT32_MAX) {
+            return MMC_ERROR;
+        }
+        const auto mergedTtl = current == kInfiniteSoftPin || newExpire == kInfiniteSoftPin
+                                   ? 0
+                                   : std::max(softPinTtlMs_.load(std::memory_order_relaxed), ttlMs);
+        softPinTtlMs_.store(mergedTtl, std::memory_order_relaxed);
+        softPinRefCount_.store(count + 1, std::memory_order_relaxed);
+        // A reader may renew the live deadline while the writer holds Mutex(). Infinity sorts last.
+        while (!softPinExpireAtMs_.compare_exchange_weak(current, std::max(current, newExpire),
+                                                         std::memory_order_release, std::memory_order_acquire)) {}
+        return MMC_OK;
+    }
+
+    /**
+     * @brief 在调用方持有 Mutex() 时减少引用；最后一次释放或发现过期时清除保护。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @return 实际减少有效引用返回 true，无引用或已过期返回 false
+     */
+    bool DecSoftPinRef(uint64_t nowMs)
+    {
+        const auto count = SoftPinRefCount();
+        if (count == 0 || ClearExpiredSoftPin(nowMs)) {
+            return false;
+        }
+        if (count == 1) {
+            ClearSoftPin();
+        } else {
+            softPinRefCount_.store(count - 1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    /**
+     * @brief 在调用方持有 Mutex() 时复核截止时间，仅对过期对象清除全部引用。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @return 本次清除了过期保护时返回 true
+     */
+    bool ClearExpiredSoftPin(uint64_t nowMs)
+    {
+        if (!IsSoftPinExpired(nowMs)) {
+            return false;
+        }
+        ClearSoftPin();
+        return true;
+    }
+
+    /**
+     * @brief 对剩余时间不足半个续期周期的有效引用，用 CAS 延长截止时间。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     */
+    void TouchSoftPin(uint64_t nowMs)
+    {
+        auto expireAt = SoftPinExpireAtMs();
+        while (expireAt != 0 && expireAt != kInfiniteSoftPin && nowMs < expireAt) {
+            const auto ttl = softPinTtlMs_.load(std::memory_order_relaxed);
+            if (ttl == 0 || expireAt - nowMs >= ttl / 2 + ttl % 2) {
+                return;
+            }
+            const auto newExpire = SoftPinDeadline(nowMs, ttl);
+            if (newExpire <= expireAt ||
+                softPinExpireAtMs_.compare_exchange_weak(expireAt, newExpire, std::memory_order_release,
+                                                         std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * @brief 在调用方持有对象锁期间提供副本列表的只读视图，避免筛选副本时复制列表。
+     * @return 对象当前副本列表的常量引用
+     */
+    const std::list<MmcMemBlobPtr> &GetBlobs() const
+    {
+        return blobs_;
+    }
 
     /**
      * @brief Get blobs with filter
@@ -235,16 +372,43 @@ public:
 private:
     Result RemoveBlobs(const MmcBlobFilterPtr &filter = nullptr, bool revert = false);
 
+    /**
+     * @brief 根据当前时刻和 TTL 计算截止时间，为永久保护保留最大值。
+     * @param nowMs [in] 单调时钟的当前毫秒数
+     * @param ttlMs [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return TTL 为 0 时返回 kInfiniteSoftPin，有限期限最多为 kInfiniteSoftPin - 1
+     */
+    static uint64_t SoftPinDeadline(uint64_t nowMs, uint64_t ttlMs)
+    {
+        if (ttlMs == 0) {
+            return kInfiniteSoftPin;
+        }
+        return ttlMs >= kInfiniteSoftPin - nowMs ? kInfiniteSoftPin - 1 : nowMs + ttlMs;
+    }
+
+    /**
+     * @brief 在调用方持有 Mutex() 时清零续期时长和引用数，最后发布未保护状态。
+     */
+    void ClearSoftPin()
+    {
+        softPinTtlMs_.store(0, std::memory_order_relaxed);
+        softPinRefCount_.store(0, std::memory_order_relaxed);
+        softPinExpireAtMs_.store(0, std::memory_order_release);
+    }
+
 private:
+    friend class TestMmcMetaManager;
     struct ReadWaitState {
         std::condition_variable cv;
         std::size_t waiterCount{0};
     };
 
     std::string sessionId_;
-    uint8_t priority_{0};                     /* priority of the memory object, used for eviction */
-    uint8_t numBlobs_{0};                     /* number of blob that the memory object, i.e. replica count */
-    std::atomic<bool> keepSsdOnEvict_{false}; /* 淘汰时仅释放内存层，保留 SSD 副本（LAZY|KEEP_SSD） */
+    uint8_t priority_{0}; /* priority of the memory object, used for eviction */
+    uint8_t numBlobs_{0}; /* number of blob that the memory object, i.e. replica count */
+    std::atomic<uint32_t> softPinRefCount_{0};
+    std::atomic<uint64_t> softPinExpireAtMs_{0};
+    std::atomic<uint64_t> softPinTtlMs_{0};
     std::list<MmcMemBlobPtr> blobs_;          /* 24 bytes */
     uint64_t size_{0};                        /* byteSize of each blob */
     std::mutex mutex_;                        /* must lock before read/write this meta */
@@ -267,16 +431,6 @@ struct BackupReadLease {
 inline uint8_t MmcMemObjMeta::Priority()
 {
     return priority_;
-}
-
-inline void MmcMemObjMeta::SetKeepSsdOnEvict(bool keepSsdOnEvict)
-{
-    keepSsdOnEvict_.store(keepSsdOnEvict, std::memory_order_relaxed);
-}
-
-inline bool MmcMemObjMeta::KeepSsdOnEvict() const
-{
-    return keepSsdOnEvict_.load(std::memory_order_relaxed);
 }
 
 inline uint16_t MmcMemObjMeta::NumBlobs()

@@ -60,6 +60,7 @@ enum LOCAL_META_OPCODE_REQ : int16_t {
     ML_EVICT_REQ = 27,              /* evict keys from DRAM to SSD */
     ML_BATCH_PROMOTE_REQ = 28,      /* promote keys in LRU without blob access */
     LM_BATCH_STORAGE_STAT_REQ = 29, /* query UBSIO file status, size and Session ID by keys in batch */
+    ML_BATCH_SOFT_PIN_REQ = 31,     /* add or decrease soft pin ref count by keys in batch */
     ML_OPCODE_REQ_COUNT,
 };
 
@@ -85,6 +86,7 @@ enum LOCAL_META_OPCODE_RESP : int16_t {
     ML_EVICT_RESP = 27,              /* evict keys response */
     ML_BATCH_PROMOTE_RESP = 28,      /* batch promote response */
     LM_BATCH_STORAGE_STAT_RESP = 29, /* response to the UBSIO batch status query */
+    ML_BATCH_SOFT_PIN_RESP = 31,     /* add or decrease soft pin ref count by keys in batch response */
 };
 } // namespace mmc
 } // namespace ock

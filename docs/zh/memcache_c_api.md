@@ -303,8 +303,8 @@ int32_t mmcc_remove(const char *key, uint32_t flags);
   - `MMC_REMOVE_FLAG_LAZY`（`1`）：懒删除。标记为优先淘汰（按首次懒删除先后顺序），淘汰前访问会取消标记。
     - 淘汰降级到低层后按普通数据对待；SSD-only key（未置 `KEEP_SSD`）退化为默认删除。
     - `lruType=sharded_lru` 下仅保证同分片内先后顺序，跨分片及候选列表路径不保证全局 FIFO。
-  - `MMC_REMOVE_FLAG_KEEP_SSD`（`2`）：仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`（`3`）：内存层懒删除，淘汰时保留 SSD 副本；仅 SSD 副本时直接返回成功。
+  - `MMC_REMOVE_FLAG_KEEP_SSD`（`2`）：立即删除时仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`（`3`）：`KEEP_SSD` 仅作用于立即删除，不改变自然淘汰逻辑；对象位于内存层时等同于单独使用 `MMC_REMOVE_FLAG_LAZY`（按普通懒删除与默认淘汰逻辑处理），仅在对象已处于 SSD-only 等退化为立即删除的场景时保留 SSD 副本并返回成功。
 
 **说明**
 
@@ -506,8 +506,8 @@ int32_t mmcc_batch_remove(const char **keys, uint32_t keys_count, int32_t *remov
 - `flags`：删除标志位，默认 `0`，含义与 `mmcc_remove` 一致；含未知位时服务端逐 key 返回 `MMC_INVALID_PARAM`：
   - `0`：立即摘除索引，底层内存与已登记 SSD 副本异步释放（有活跃租约时等待释放或超时）。
   - `MMC_REMOVE_FLAG_LAZY`（`1`）：懒删除（优先淘汰，访问取消标记；SSD-only 退化为默认删除；详见 `mmcc_remove`）。
-  - `MMC_REMOVE_FLAG_KEEP_SSD`（`2`）：仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`（`3`）：内存层懒删除，淘汰时保留 SSD 副本。
+  - `MMC_REMOVE_FLAG_KEEP_SSD`（`2`）：立即删除时仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`（`3`）：`KEEP_SSD` 仅作用于立即删除、不影响淘汰逻辑；内存层对象等同于单独使用 `MMC_REMOVE_FLAG_LAZY`，仅 SSD-only 等退化为立即删除时保留 SSD 副本。
 
 **说明**
 

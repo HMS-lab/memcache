@@ -13,6 +13,9 @@
 #ifndef MF_HYBRID_MMC_MSG_CLIENT_META_H
 #define MF_HYBRID_MMC_MSG_CLIENT_META_H
 
+#include <algorithm>
+#include "mmcache.h"
+#include "mmc_config_const.h"
 #include "mmc_mem_blob.h"
 #include "mmc_msg_base.h"
 #include "mmc_msg_packer.h"
@@ -363,6 +366,122 @@ struct BatchAllocResponse : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(results_), "deserialize results failed");
         MMC_RETURN_ERROR(packer.Deserialize(fileSlots_), "deserialize fileSlots failed");
         return MMC_OK;
+    }
+};
+
+enum SoftPinOp : uint8_t { SOFT_PIN_ADD = 0, SOFT_PIN_DEC = 1 };
+
+struct BatchSoftPinRequest : MsgBase {
+    static constexpr size_t MAX_KEY_LEN = 256;
+    static bool ValidKeys(const std::vector<std::string> &keys)
+    {
+        return keys.size() <= MAX_BATCH_OP_COUNT && std::all_of(keys.begin(), keys.end(), [](const auto &key) {
+                   return !key.empty() && key.size() <= MAX_KEY_LEN;
+               });
+    }
+
+    std::vector<std::string> keys_;
+    uint8_t action_{SOFT_PIN_ADD};
+    // 客户端生成的请求标识：同一请求超时重试时保持不变，服务端据此返回首次结果
+    uint64_t requestId_{0};
+    uint64_t ttlMs_{0};
+    uint32_t retryTimeoutMs_{MAX_RETRY_MS};
+
+    /**
+     * @brief 初始化请求消息头，默认操作为加引用，供随后解码请求使用。
+     */
+    BatchSoftPinRequest() : MsgBase{0, ML_BATCH_SOFT_PIN_REQ, 0} {}
+
+    /**
+     * @brief 初始化批量 soft pin 请求头和操作参数。
+     * @param keys      [in] 按调用顺序排列的对象键，保留重复项
+     * @param action    [in] 请求中编码的引用更新操作
+     * @param requestId [in] RPC request ID，重试时保持不变；0 表示跳过幂等缓存
+     * @param ttlMs     [in] soft pin TTL（毫秒），0 表示永久保护
+     */
+    BatchSoftPinRequest(const std::vector<std::string> &keys, uint8_t action, uint64_t requestId = 0,
+                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS)
+        : MsgBase{0, ML_BATCH_SOFT_PIN_REQ, 0}, keys_(keys), action_(action), requestId_(requestId), ttlMs_(ttlMs)
+    {}
+
+    /**
+     * @brief 按协议顺序写入消息头和键列表、操作码、请求标识、TTL 和重试预算。
+     * @param packer [in,out] 追加编码字段的消息打包器
+     * @return 完成后返回 MMC_OK
+     */
+    Result Serialize(NetMsgPacker &packer) const override
+    {
+        packer.Serialize(msgVer);
+        packer.Serialize(msgId);
+        packer.Serialize(destRankId);
+        packer.Serialize(keys_);
+        packer.Serialize(action_);
+        packer.Serialize(requestId_);
+        packer.Serialize(ttlMs_);
+        packer.Serialize(retryTimeoutMs_);
+        return MMC_OK;
+    }
+
+    /**
+     * @brief 按协议顺序读取消息头和键列表、操作码、请求标识、TTL 和重试预算，填充当前消息。
+     * @param packer [in,out] 从当前位置读取字段并推进游标的解包器
+     * @return 完成后返回 MMC_OK
+     */
+    Result Deserialize(NetMsgUnpacker &packer) override
+    {
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize soft pin version failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize soft pin opcode failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize soft pin rank failed");
+        // 在分配键列表前校验线上 vector 的元素数量。
+        size_t count = 0;
+        if (packer.Deserialize(count) != MMC_OK || count > MAX_BATCH_OP_COUNT)
+            return MMC_INVALID_PARAM;
+        keys_.resize(count);
+        for (auto &key : keys_) {
+            if (packer.Deserialize(key) != MMC_OK || key.empty() || key.size() > MAX_KEY_LEN)
+                return MMC_INVALID_PARAM;
+        }
+        if (packer.Deserialize(action_) != MMC_OK || (action_ != SOFT_PIN_ADD && action_ != SOFT_PIN_DEC))
+            return MMC_INVALID_PARAM;
+        MMC_RETURN_ERROR(packer.Deserialize(requestId_), "Deserialize soft pin request ID failed");
+        MMC_RETURN_ERROR(packer.Deserialize(ttlMs_), "Deserialize soft pin TTL failed");
+        return packer.Deserialize(retryTimeoutMs_);
+    }
+};
+
+struct BatchSoftPinResponse : MsgBase {
+    std::vector<Result> results_;
+
+    /**
+     * @brief 初始化批量 soft pin 响应头和空的逐键结果列表。
+     */
+    BatchSoftPinResponse() : MsgBase{0, ML_BATCH_SOFT_PIN_RESP, 0} {}
+
+    /**
+     * @brief 按协议顺序写入消息头和逐键状态列表。
+     * @param packer [in,out] 追加编码字段的消息打包器
+     * @return 完成后返回 MMC_OK
+     */
+    Result Serialize(NetMsgPacker &packer) const override
+    {
+        packer.Serialize(msgVer);
+        packer.Serialize(msgId);
+        packer.Serialize(destRankId);
+        packer.Serialize(results_);
+        return MMC_OK;
+    }
+
+    /**
+     * @brief 按协议顺序读取消息头和逐键状态列表，填充当前消息。
+     * @param packer [in,out] 从当前位置读取字段并推进游标的解包器
+     * @return 完成后返回 MMC_OK
+     */
+    Result Deserialize(NetMsgUnpacker &packer) override
+    {
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize soft pin version failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize soft pin opcode failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize soft pin rank failed");
+        return packer.Deserialize(results_);
     }
 };
 

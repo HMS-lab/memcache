@@ -663,8 +663,8 @@ result = store.remove(key, flags=0)
     - 期间 `get`/`get_key_info`/`is_exist`/`batch_add_lease` 等访问会恢复热度并取消标记。
     - 淘汰降级到低层后按普通数据对待；SSD-only key（未置 `KEEP_SSD`）退化为默认删除。
     - `lruType=sharded_lru` 下仅保证同分片内先后顺序，跨分片及候选列表路径不保证全局 FIFO。
-  - `2`（`MMC_REMOVE_FLAG_KEEP_SSD`）：仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
-  - `3`（`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`）：内存层懒删除，淘汰时保留 SSD 副本；仅 SSD 副本时直接返回成功。
+  - `2`（`MMC_REMOVE_FLAG_KEEP_SSD`）：立即删除时仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
+  - `3`（`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`）：`KEEP_SSD` 仅作用于立即删除，不改变自然淘汰逻辑；对象位于内存层时等同于单独使用 `MMC_REMOVE_FLAG_LAZY`（按普通懒删除与默认淘汰逻辑处理），仅在对象已处于 SSD-only 等退化为立即删除的场景时保留 SSD 副本并返回成功。
 
 **说明**
 
@@ -672,6 +672,7 @@ result = store.remove(key, flags=0)
   - `metadata_mode=aggregated`：已完成刷盘并回填元数据的 SSD 副本会异步删除；刷盘在途未登记时不触发 UBS IO 删除。
   - `metadata_mode=separated`：MetaService 不登记 SSD 元数据，默认删除与 `KEEP_SSD` 均只清内存层，不删 UBS IO / SSD 数据。
 - **本地缓存**：返回 `0` 时清理本进程 GVA 追踪记录（含懒删除成功）。
+- **SoftPin**：对象的 soft pin 有效时，删除请求返回 `MMC_OBJECT_SOFT_PINNED`，不改变对象的副本或删除状态；`remove_all` 为强制清理，不受 soft pin 限制。
 
 **返回值**
 
@@ -694,14 +695,15 @@ results = store.remove_batch(keys, flags=0)
 - `flags`：删除标志位，默认 `0`，含义与 `remove` 一致；含未知位时服务端逐 key 返回 `MMC_INVALID_PARAM`：
   - `0`：立即摘除索引，底层内存与已登记 SSD 副本异步释放（有活跃租约时等待释放或超时）。
   - `1`（`MMC_REMOVE_FLAG_LAZY`）：懒删除（优先淘汰，访问取消标记；SSD-only 退化为默认删除；详见 `remove`）。
-  - `2`（`MMC_REMOVE_FLAG_KEEP_SSD`）：仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
-  - `3`（`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`）：内存层懒删除，淘汰时保留 SSD 副本。
+  - `2`（`MMC_REMOVE_FLAG_KEEP_SSD`）：立即删除时仅释放内存层并保留 SSD 副本；无 SSD 副本时退化为默认删除。
+  - `3`（`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`）：`KEEP_SSD` 仅作用于立即删除、不影响淘汰逻辑；内存层对象等同于单独使用 `MMC_REMOVE_FLAG_LAZY`，仅 SSD-only 等退化为立即删除时保留 SSD 副本。
 
 **说明**
 
 - **SSD 边界**：`aggregated` 仅异步尽力删已登记 SSD 副本（刷盘在途未登记不触发）；`separated` 仅清内存层，不删 UBS IO。
 - **部分非法 key**：空串或超长（`> 256` 字节）key 本地过滤并填 `MMC_INVALID_PARAM`，不影响同批合法 key。
 - **本地缓存**：返回 `0` 的 key 会清理本进程 GVA 追踪记录（含懒删除成功）。
+- **SoftPin**：对象的 soft pin 有效时，对应 key 返回 `MMC_OBJECT_SOFT_PINNED`，不执行删除或状态变更；`remove_all` 为强制清理，不受 soft pin 限制。
 
 **返回值**
 
@@ -709,6 +711,57 @@ results = store.remove_batch(keys, flags=0)
 
 - `0`：对应 key 删除成功。
 - 负错误码：失败（如 `MMC_INVALID_PARAM`、`MMC_UNMATCHED_KEY`；未初始化或整批 RPC 失败时全表填同一错误码）。
+
+#### soft_pin_add
+
+```python
+results = store.soft_pin_add(keys, ttl_ms=1800000)
+```
+
+**功能**
+
+批量增加数据 soft pin 引用计数。引用计数大于零且保护尚未过期的数据处于 soft pin 状态，缓存淘汰时优先淘汰非 soft pin 数据。
+
+成功增加引用后，该键与执行 `get` 访问时一样移到 LRU 队首，取消之前的懒删除标记。soft pin 有效时，`remove` 和 `remove_batch` 对该键使用 `0`、`LAZY`、`KEEP_SSD` 或 `LAZY | KEEP_SSD` 均返回 `MMC_OBJECT_SOFT_PINNED`，副本、淘汰顺序和删除状态保持不变。
+
+**参数**
+
+`keys` 最多包含 16384 个键，每个键为 1 至 256 字节。超过批量上限或任一键不合法时，整批逐项返回 `MMC_INVALID_PARAM`。
+
+`ttl_ms`：保护时长，单位为毫秒，默认 `1800000`（30 分钟），`0` 表示永不过期。多次增加有限引用时保留最晚截止时间和最长续期时长，永不过期优先。
+
+`get`、`is_exist` 和 `batch_is_exist` 命中热键时，剩余时间小于半个 TTL 才续期。已过期的保护不会因访问而恢复。启用周期水位检查时，服务端在每轮检查前清除过期引用，并将对象放回普通淘汰候选表。关闭周期检查后，保护仍按原截止时间失效。
+
+**返回值**
+
+结果列表，每个元素表示对应操作的返回码：
+
+- `0`：成功
+- 负数：失败（如键不存在）
+- `MMC_UNMATCHED_STATE`：对象不在内存层 LRU（如仅保留 SSD 副本或正在淘汰）、已不存在实际内存副本，或内存副本仍处于写入中的 `ALLOCATED` 状态；只有真实 `READABLE` 的非 SSD 副本才能增加引用，本次失败不会保留引用计数
+
+#### soft_pin_dec
+
+```python
+results = store.soft_pin_dec(keys)
+```
+
+**功能**
+
+批量减少数据 soft pin 引用计数。引用计数降为 `0` 后数据恢复正常淘汰状态。
+
+**参数**
+
+`keys` 最多包含 16384 个键，每个键为 1 至 256 字节。超过批量上限或任一键不合法时，整批逐项返回 `MMC_INVALID_PARAM`。
+
+**返回值**
+
+结果列表，每个元素表示对应操作的返回码：
+
+- `0`：成功
+- 负数：失败（如引用已过期或计数已为 `0`，返回 `MMC_UNMATCHED_STATE`；键不存在时返回 `MMC_OBJECT_NOT_EXISTS`）。对象已转为 SSD-only 或正在淘汰迁移时，仍可减少该对象已有的引用计数
+
+`client_retry_milliseconds` 为默认 `0` 时，soft_pin_add/soft_pin_dec 严格只投递一次并使用请求 ID `0`，不占服务端幂等重放缓存；配置为正数时，同一操作的重试复用稳定的非零请求 ID，服务端在缓存命中时返回首次结果。缓存按客户端重试预算计算重放期限，最多保留 65536 个请求。统一结果仅存一份状态码，混合结果合计最多保存 4194304 个逐键状态码。多键新请求按整批键数预检剩余配额。请求数达到上限或剩余配额不足时，重试窗口内已接受的请求仍可重放首次结果；使用新请求 ID 的批次逐项返回 `MMC_EXCEED_CAPACITY`，不修改任何对象的软固定引用计数。记录过期后，相同请求 ID 再次到达时按新请求处理。客户端未初始化或已注销时，返回与输入等长且逐项为 `MMC_CLIENT_NOT_INIT` 的列表；空输入返回空列表。
 
 #### remove_all
 

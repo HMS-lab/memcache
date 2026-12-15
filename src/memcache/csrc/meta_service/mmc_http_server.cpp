@@ -334,10 +334,7 @@ int32_t MmcHttpServer::HandleEvict(acc::AccHttpRequestContext &ctx)
     if (!hasLocations) {
         ret = RemoveEvictedKeys(keys, flags, numEvicted, numMarked);
     } else {
-        ret = restApiFacade_->EvictKeys(keys);
-        if (ret == MMC_OK) {
-            numEvicted = keys.size();
-        }
+        ret = restApiFacade_->EvictKeys(keys, MEDIA_DRAM, MEDIA_SSD, flags, &numEvicted);
     }
     // MMC_UNMATCHED_KEY 视为成功（key 已被清除），静默通过；仅真实失败才返回错误
     if (ret != MMC_OK && ret != MMC_UNMATCHED_KEY) {

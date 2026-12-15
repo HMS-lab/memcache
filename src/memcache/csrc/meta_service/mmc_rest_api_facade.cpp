@@ -460,10 +460,12 @@ Result MmcRestApiFacade::BatchQueryKeys(const std::vector<std::string> &keys, nl
 }
 
 Result MmcRestApiFacade::EvictKeys(const std::vector<std::string> &keys, MediaType srcMedia, MediaType dstMedia,
-                                   uint32_t flags) const
+                                   uint32_t flags, size_t *evictedCount) const
 {
+    if (evictedCount != nullptr)
+        *evictedCount = 0;
     MMC_VALIDATE_RETURN(metaMgrProxy_ != nullptr, "meta manager proxy is nullptr", MMC_NOT_INITIALIZED);
-    return metaMgrProxy_->EvictKeys(keys, srcMedia, dstMedia, flags);
+    return metaMgrProxy_->EvictKeys(keys, srcMedia, dstMedia, flags, evictedCount);
 }
 
 Result MmcRestApiFacade::PrefetchKeys(const std::vector<std::string> &keys, MediaType srcMedia, MediaType dstMedia,

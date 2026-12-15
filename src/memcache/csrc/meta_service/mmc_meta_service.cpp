@@ -81,6 +81,7 @@ void MmcMetaService::StartPeriodicEviction()
             if (!periodicEvictActive_.load(std::memory_order_relaxed)) {
                 return;
             }
+            metaManagerPtr->ExpireSoftPins();
             metaManagerPtr->CheckAndEvict(MEDIA_NONE, 0);
             // 碎片整理式异步淘汰：水位淘汰后释放与空闲地址段相邻的 LRU 冷数据，合并出更大的连续空闲块，缓解内存碎片
             // DefragEvict 内部逐 (rank, media) 判断：仅多段空闲且最大连续空闲块不足 1000MB（存在碎片）时才释放

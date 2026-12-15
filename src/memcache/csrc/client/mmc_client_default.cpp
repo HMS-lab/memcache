@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <random>
 #include <thread>
 
 namespace ock {
@@ -101,6 +102,22 @@ NdsReadArgs PrepareNdsReadArgs(const std::vector<std::string> &keys, const std::
         }
     }
     return args;
+}
+
+/**
+ * @brief 为一次可重试的批量请求生成随机标识，遇到保留值 0 时重新取样。
+ * @return 本次请求及其重试共用的非零标识
+ */
+uint64_t GenerateSoftPinRequestId()
+{
+    // 服务端只按 requestId 缓存结果；随机值避免客户端重启或 fork 后复用旧 ID，
+    // 被误判为前一个进程请求的重试。0 保留给「不启用幂等缓存」的本地调用。
+    std::random_device rd;
+    uint64_t requestId = 0U;
+    while (requestId == 0U) {
+        requestId = (static_cast<uint64_t>(rd()) << 32U) | static_cast<uint64_t>(rd());
+    }
+    return requestId;
 }
 } // namespace
 
@@ -999,6 +1016,38 @@ Result MmcClientDefault::BatchRemove(const std::vector<std::string> &keys, std::
             gvaBlobTracker_.RemoveByKey(keys[i]);
         }
     }
+    return MMC_OK;
+}
+
+Result MmcClientDefault::SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results, uint64_t ttlMs)
+{
+    return BatchSoftPin(SOFT_PIN_ADD, keys, results, ttlMs);
+}
+
+Result MmcClientDefault::BatchSoftPin(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                                      uint64_t ttlMs)
+{
+    results.clear();
+    if (keys.empty())
+        return MMC_OK;
+    MMC_VALIDATE_RETURN(BatchSoftPinRequest::ValidKeys(keys), "Invalid soft pin batch", MMC_INVALID_PARAM);
+    MMC_VALIDATE_RETURN(metaNetClient_ != nullptr, "MetaNetClient is null", MMC_CLIENT_NOT_INIT);
+
+    const auto retryTimeoutMs = std::min<uint32_t>(GetRpcRetryTimeOut(), MAX_RETRY_MS);
+    const uint64_t requestId = retryTimeoutMs == 0 ? 0 : GenerateSoftPinRequestId();
+    BatchSoftPinRequest request{keys, op, requestId, ttlMs};
+    request.retryTimeoutMs_ = retryTimeoutMs;
+    BatchSoftPinResponse response;
+
+    MMC_RETURN_ERROR(metaNetClient_->SyncCall(request, response, retryTimeoutMs),
+                     "client " << name_ << " BatchSoftPin failed");
+
+    if (response.results_.size() != keys.size()) {
+        MMC_LOG_ERROR("BatchSoftPin response size mismatch. Expected: " << keys.size()
+                                                                        << ", Got: " << response.results_.size());
+        return MMC_ERROR;
+    }
+    results = std::move(response.results_);
     return MMC_OK;
 }
 

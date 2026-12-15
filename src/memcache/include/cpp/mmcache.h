@@ -23,6 +23,8 @@
 namespace ock {
 namespace mmc {
 
+constexpr uint64_t DEFAULT_SOFT_PIN_TTL_MS = 1800000ULL;
+
 class KeyInfo {
 public:
     KeyInfo(uint64_t size, uint32_t blobNum) : size_(size), blobNum_(blobNum) {};
@@ -283,7 +285,7 @@ public:
     /**
      * @brief remove the object
      * @param key Key of the object to remove
-     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy
+     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy on immediate removal
      * @return 0 on success, negative value on error
      */
     virtual int Remove(const std::string &key, uint32_t flags = 0) = 0;
@@ -291,7 +293,7 @@ public:
     /**
      * @brief Remove objects with keys
      * @param keys Keys of the objects
-     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy
+     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy on immediate removal
      * @return std::vector<int> Remove status for each key, 0 if success, -1 if error
      * exist
      */
@@ -408,6 +410,22 @@ public:
      */
     virtual std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
                                               const std::vector<int32_t> &writeResults) = 0;
+
+    /**
+     * @brief 为各 key 增加 soft pin 引用，重复 key 按输入顺序逐项处理。
+     * @param keys  [in] 按调用顺序排列的对象键，保留重复项
+     * @param ttlMs [in] soft pin TTL（毫秒），0 表示永久保护，默认 30 分钟
+     * @return 与输入顺序一致的逐键状态码，批次失败时每项均为该错误码，成功为 0，失败为负值
+     */
+    virtual std::vector<int> SoftPinAdd(const std::vector<std::string> &keys,
+                                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS) = 0;
+
+    /**
+     * @brief 为各 key 释放一次引用，最后一次释放使对象恢复普通淘汰资格。
+     * @param keys [in] 按调用顺序排列的对象键，保留重复项
+     * @return 与输入顺序一致的逐键状态码，批次失败时每项均为该错误码，成功为 0，失败为负值
+     */
+    virtual std::vector<int> SoftPinDec(const std::vector<std::string> &keys) = 0;
 };
 
 } // namespace mmc

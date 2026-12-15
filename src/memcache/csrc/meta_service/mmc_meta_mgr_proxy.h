@@ -92,6 +92,14 @@ public:
 
     Result BatchAlloc(const BatchAllocRequest &req, BatchAllocResponse &resp);
 
+    /**
+     * @brief 按请求操作码调用管理器的增加或减少引用方法。
+     * @param req  [in] 已解码的批量 soft pin 请求
+     * @param resp [out] 发回客户端的逐键处理结果
+     * @return 管理器的批次状态码，未知操作返回 MMC_INVALID_PARAM
+     */
+    Result BatchSoftPin(const BatchSoftPinRequest &req, BatchSoftPinResponse &resp);
+
     Result UpdateState(const UpdateRequest &req, Response &resp);
 
     Result BatchUpdateState(const BatchUpdateRequest &req, BatchUpdateResponse &resp);
@@ -284,9 +292,12 @@ public:
     Result BatchPromote(const BatchPromoteRequest &req, BatchPromoteResponse &resp);
 
     Result EvictKeys(std::vector<std::string> keys, MediaType srcMedia = MediaType::MEDIA_DRAM,
-                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0)
+                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0, size_t *evictedCount = nullptr)
     {
-        return metaMangerPtr_->EvictKeys(std::move(keys), srcMedia, dstMedia, flags);
+        if (evictedCount != nullptr)
+            *evictedCount = 0;
+        MMC_VALIDATE_RETURN(metaMangerPtr_ != nullptr, "meta manager is nullptr", MMC_NOT_INITIALIZED);
+        return metaMangerPtr_->EvictKeys(std::move(keys), srcMedia, dstMedia, flags, evictedCount);
     }
 
     Result Query(const QueryRequest &req, QueryResponse &resp);

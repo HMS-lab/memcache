@@ -107,7 +107,8 @@ protected:
 
     void StartService();
     void MountSegments();
-    void PrepareAllocatedKey();
+    void PrepareAllocatedKey(const std::string &key = kHttpAllocKey, MediaType media = MEDIA_HBM,
+                             uint64_t size = SIZE_32K);
     void StartHttpServer();
 
 protected:
@@ -229,18 +230,18 @@ void MmcMetaServiceHttpTest::MountSegments()
     ASSERT_EQ(metaManager_->Mount(locations, initInfos, blobMap, StorageOptions{}), MMC_OK);
 }
 
-void MmcMetaServiceHttpTest::PrepareAllocatedKey()
+void MmcMetaServiceHttpTest::PrepareAllocatedKey(const std::string &key, MediaType media, uint64_t size)
 {
-    AllocRequest allocRequest(
-        kHttpAllocKey, AllocOptions(SIZE_32K, kHttpExpectedBlobCount, MEDIA_HBM, {kHttpRankId}, kHttpAllocOffset),
-        GenerateOperateId(kHttpRankId), kHttpRankId);
+    AllocRequest allocRequest(key, AllocOptions(size, kHttpExpectedBlobCount, media, {kHttpRankId}, kHttpAllocOffset),
+                              GenerateOperateId(kHttpRankId), kHttpRankId);
     AllocResponse allocResponse;
     ASSERT_EQ(metaMgrProxy_->Alloc(allocRequest, allocResponse), MMC_OK);
     ASSERT_EQ(allocResponse.numBlobs_, kHttpExpectedBlobCount);
     ASSERT_EQ(allocResponse.blobs_.size(), kHttpExpectedBlobCountSize);
 
     const auto &allocatedBlob = allocResponse.blobs_[kHttpFirstItemIndex];
-    UpdateRequest updateRequest(MMC_WRITE_OK, kHttpAllocKey, allocatedBlob.rank_, allocatedBlob.mediaType_,
+    ASSERT_EQ(allocatedBlob.mediaType_, media);
+    UpdateRequest updateRequest(MMC_WRITE_OK, key, allocatedBlob.rank_, allocatedBlob.mediaType_,
                                 allocRequest.operateId_);
     Response updateResponse;
     ASSERT_EQ(metaMgrProxy_->UpdateState(updateRequest, updateResponse), MMC_OK);
@@ -935,6 +936,7 @@ TEST_F(MmcMetaServiceHttpTest, ProxyBatchOpsTrackCounters)
     EXPECT_EQ(afterSnapshot.batchRemoveFailureCount, beforeSnapshot.batchRemoveFailureCount);
 }
 
+// 批量提升混合命中、全命中或空请求时，代理应按请求顺序返回等长的逐键结果。
 TEST_F(MmcMetaServiceHttpTest, ProxyBatchPromoteResultsAlignedWithKeys)
 {
     const std::string missingBatchPromoteKey = "http-contract-missing-batch-promote-key";
@@ -990,7 +992,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithoutLocations_RemovesKey)
     EXPECT_EQ(queryJson.at("error_message"), "Key not found");
 }
 
-TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithLocations_EvictsKey)
+// 只有 HBM 副本时跳过 DRAM 驱逐，对象仍可增加 soft pin。
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictWithLocationsSkipsHbmOnly)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);
 
@@ -1004,10 +1007,43 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithLocations_EvictsKey)
     ASSERT_EQ(response->status, kHttpStatusOk);
     auto responseJson = nlohmann::json::parse(response->body);
     EXPECT_EQ(responseJson.at("status"), "success");
-    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 1u);
+    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 0U);
+    std::vector<Result> results;
+    ASSERT_EQ(metaManager_->SoftPinAdd({kHttpAllocKey}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+}
 
-    // Wait for async operation
-    usleep(100000U);
+// 混合批次只计一次释放和一次降级，跳过重复、缺失、受保护和租约中的 key，失败时计数归零。
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictCountsDistinctEligibleDramKeys)
+{
+    constexpr uint64_t keyBytes = 8U * kBytesPerKilobyte, leaseTtlMs = 60000;
+    constexpr size_t expectedCount = 2;
+    const std::string dram = "dram", tiered = "tiered", pinned = "pinned", leased = "leased";
+    for (const auto &key : {dram, tiered, pinned, leased})
+        ASSERT_NO_FATAL_FAILURE(PrepareAllocatedKey(key, MEDIA_DRAM, keyBytes));
+    ASSERT_EQ(metaManager_->AddSsdBlob(tiered, {kHttpRankId, 0, keyBytes, MEDIA_SSD, READABLE, 0}), MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(metaManager_->SoftPinAdd({pinned}, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    const auto leaseId = GenerateOperateId(kHttpRankId);
+    MemObjQueryInfo info;
+    ASSERT_EQ(metaManager_->AddLease(leased, leaseId, leaseTtlMs, info), MMC_OK);
+
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body{{"chunk_hashes", {dram, tiered, "missing", pinned, leased, tiered}},
+                        {"locations", {"LocalCPUBackend"}}};
+    auto response = client.Post("/memory/evict", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->status, kHttpStatusOk);
+    auto result = nlohmann::json::parse(response->body);
+    size_t count = result.at("num_evicted").get<size_t>();
+    EXPECT_EQ(count, expectedCount);
+    EXPECT_EQ(result.at("num_marked"), 0U);
+    EXPECT_EQ(metaManager_->ExistKey(dram), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(metaManager_->ExistKey(tiered), MMC_OK);
+    EXPECT_EQ(metaManager_->RemoveLease(leased, leaseId), MMC_OK);
+    EXPECT_EQ(restApiFacade_->EvictKeys({}, MEDIA_DRAM, MEDIA_SSD, 0, &count), MMC_INVALID_PARAM);
+    EXPECT_EQ(count, 0U);
 }
 
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_NullLocations_RemovesKey)
@@ -1187,7 +1223,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_FlagsWithLocations_ReturnsError)
     EXPECT_EQ(responseJson.at("error_message"), "'flags' is only supported when 'locations' is absent");
 }
 
-TEST_F(MmcMetaServiceHttpTest, MemoryEvict_ZeroFlagsWithLocations_EvictsKeys)
+// 显式 flags=0 也不驱逐 HBM-only 对象。
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictZeroFlagsWithLocationsSkipsHbmOnly)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);
 
@@ -1202,9 +1239,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_ZeroFlagsWithLocations_EvictsKeys)
     ASSERT_EQ(response->status, kHttpStatusOk);
     auto responseJson = nlohmann::json::parse(response->body);
     EXPECT_EQ(responseJson.at("status"), "success");
-    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 1u);
-
-    usleep(100000U);
+    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 0U);
+    EXPECT_EQ(metaManager_->ExistKey(kHttpAllocKey), MMC_OK);
 }
 
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_LazyFlag_ReportsMarkedInsteadOfEvicted)

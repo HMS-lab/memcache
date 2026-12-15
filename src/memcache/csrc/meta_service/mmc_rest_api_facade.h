@@ -79,7 +79,8 @@ public:
     Result BatchQueryKeys(const std::vector<std::string> &keys, nlohmann::json &result) const;
 
     Result EvictKeys(const std::vector<std::string> &keys, MediaType srcMedia = MediaType::MEDIA_DRAM,
-                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0) const;
+                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0,
+                     size_t *evictedCount = nullptr) const;
     Result PrefetchKeys(const std::vector<std::string> &keys, MediaType srcMedia = MediaType::MEDIA_SSD,
                         MediaType dstMedia = MediaType::MEDIA_DRAM, uint32_t flags = 0) const;
     Result GetAllKeysText(std::string &result) const;

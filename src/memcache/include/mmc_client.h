@@ -173,8 +173,10 @@ int32_t mmcc_batch_write_finish(const char **keys, uint32_t keys_count, const in
  *
  * @param key              [in] key of data, less than 256
  * @param flags            [in] remove flags: MMC_REMOVE_FLAG_LAZY for lazy removal,
- *                          MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy (with LAZY: lazy-evict
- *                          the memory tier and keep the SSD copy),
+ *                          MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy on immediate removal
+ *                          (does not alter eviction; with LAZY, memory-tier keys follow normal lazy
+ *                          removal and KEEP_SSD only applies when falling back to immediate removal
+ *                          such as SSD-only keys),
  *                          0 for immediate full removal
  * @return  0 if successful
  */

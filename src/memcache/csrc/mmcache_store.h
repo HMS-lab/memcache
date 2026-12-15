@@ -147,6 +147,22 @@ public:
     std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
                                       const std::vector<int32_t> &writeResults) override;
 
+    /**
+     * @brief 为各 key 增加 soft pin 引用，重复 key 按输入顺序逐项处理。
+     * @param keys  [in] 按调用顺序排列的对象键，保留重复项
+     * @param ttlMs [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return 与输入顺序一致的逐键状态码，批次失败时每项均为该错误码，成功为 0，失败为负值
+     */
+    std::vector<int> SoftPinAdd(const std::vector<std::string> &keys,
+                                uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS) override;
+
+    /**
+     * @brief 为各 key 释放一次引用，最后一次释放使对象恢复普通淘汰资格。
+     * @param keys [in] 按调用顺序排列的对象键，保留重复项
+     * @return 与输入顺序一致的逐键状态码，批次失败时每项均为该错误码，成功为 0，失败为负值
+     */
+    std::vector<int> SoftPinDec(const std::vector<std::string> &keys) override;
+
     // bellow only python api use
     mmc_buffer Get(const std::string &key);
 

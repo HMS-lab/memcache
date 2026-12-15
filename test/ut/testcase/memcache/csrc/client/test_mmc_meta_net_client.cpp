@@ -9,10 +9,25 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
 */
+#include <algorithm>
+#include <cstdlib>
+
 #include "gtest/gtest.h"
+
+// Load dependencies before changing access to the client under test.
+#include "mmc_common_includes.h"
+#include "mmc_def.h"
+#include "mmc_bm_proxy.h"
+#include "mmc_interval_map.h"
+#include "mmc_client_local_gva_blob_tracker.h"
+#include "mmc_ubs_io_proxy.h"
+#include "mmc_thread_pool.h"
+#include "mmc_msg_client_meta.h"
+#include "mmc_bandwidth_collector.h"
 
 #define private public
 #include "mmc_meta_net_client.h"
+#include "mmc_client_default.h"
 #undef private
 
 using namespace testing;
@@ -48,7 +63,30 @@ public:
     Result Call(uint32_t targetId, int16_t opCode, const char *reqData, uint32_t reqDataLen, char **respData,
                 uint32_t &respDataLen, int32_t timeoutInSecond) override
     {
-        return MMC_ERROR;
+        if (opCode != ML_BATCH_SOFT_PIN_REQ) {
+            return MMC_ERROR;
+        }
+        NetMsgUnpacker unpacker(std::string(reqData, reqDataLen));
+        BatchSoftPinRequest request;
+        EXPECT_EQ(request.Deserialize(unpacker), MMC_OK);
+        softPinRequests.push_back(request);
+        const size_t callIndex = softPinRequests.size() - 1U;
+        const Result callResult = callIndex < softPinCallResults.size() ? softPinCallResults[callIndex] : MMC_OK;
+        if (callResult != MMC_OK) {
+            return callResult;
+        }
+        BatchSoftPinResponse response;
+        response.results_ = softPinResults;
+        NetMsgPacker packer;
+        response.Serialize(packer);
+        const auto data = packer.String();
+        *respData = static_cast<char *>(std::malloc(data.size()));
+        if (*respData == nullptr) {
+            return MMC_MALLOC_FAILED;
+        }
+        std::copy(data.begin(), data.end(), *respData);
+        respDataLen = static_cast<uint32_t>(data.size());
+        return MMC_OK;
     }
 
     Result Send(uint32_t peerId, const char *reqData, uint32_t reqDataLen, int32_t timeoutInSecond) override
@@ -64,6 +102,9 @@ public:
     bool lastForce = false;
     bool lastIgnoreRankId = false;
     Result connectResult = MMC_OK;
+    std::vector<BatchSoftPinRequest> softPinRequests;
+    std::vector<Result> softPinCallResults;
+    std::vector<Result> softPinResults{MMC_OK};
 };
 
 /* ── Existing UpdateServerUrl tests ──────────────────────────────────────── */
@@ -426,4 +467,60 @@ TEST_F(TestMetaNetClient, ServerChangedNotify_NewAddress_ConnectsForceAndUpdates
     EXPECT_EQ(client.serverUrl_, "tcp://10.0.0.1:6000");
     EXPECT_EQ(client.ip_, "10.0.0.1");
     EXPECT_EQ(client.port_, 6000U);
+}
+
+using TestMmcMetaNetClient = TestMetaNetClient;
+
+// 空批次直接成功，非法批次不上网；协议拒绝截断的请求、响应及未知操作。
+TEST_F(TestMmcMetaNetClient, SoftPinBatchValidation)
+{
+    MmcClientDefault client("soft_pin");
+    std::vector<Result> results{MMC_ERROR};
+    EXPECT_EQ(client.SoftPinAdd({}, results), MMC_OK);
+    EXPECT_TRUE(results.empty());
+    EXPECT_EQ(client.SoftPinAdd({"ok", ""}, results), MMC_INVALID_PARAM);
+    EXPECT_EQ(client.SoftPinAdd(std::vector<std::string>(MAX_BATCH_OP_COUNT + 1, "k"), results), MMC_INVALID_PARAM);
+    NetMsgPacker packer;
+    BatchSoftPinRequest invalid({"k"}, UINT8_MAX);
+    invalid.Serialize(packer);
+    NetMsgUnpacker badOp(packer.String()), noKeys(""), noResults("");
+    EXPECT_NE(invalid.Deserialize(badOp), MMC_OK);
+    EXPECT_NE(BatchSoftPinRequest{}.Deserialize(noKeys), MMC_OK);
+    EXPECT_NE(BatchSoftPinResponse{}.Deserialize(noResults), MMC_OK);
+}
+
+// Zero retry budget sends once. Both mutations reuse their wire ID after a timeout.
+TEST_F(TestMmcMetaNetClient, SoftPinRetryIdentity)
+{
+    constexpr uint32_t retryBudgetMs = 1000;
+    const std::vector<std::string> keys{"soft_pin_retry"};
+    for (auto op : {SOFT_PIN_ADD, SOFT_PIN_DEC}) {
+        for (auto budget : {0U, retryBudgetMs}) {
+            SCOPED_TRACE(budget);
+            auto engine = MmcMakeRef<FakeNetEngine>();
+            auto metaClient = MmcMakeRef<MetaNetClient>("", "test_soft_pin");
+            metaClient->engine_.Set(engine.Get());
+            engine->softPinCallResults = {MMC_TIMEOUT, MMC_OK};
+            MmcClientDefault client("test_soft_pin");
+            client.metaNetClient_.Set(metaClient.Get());
+            client.rpcRetryTimeOut_.store(budget);
+
+            std::vector<Result> results;
+            constexpr uint64_t ttlMs = 150;
+            const Result ret = client.BatchSoftPin(op, keys, results, ttlMs);
+            EXPECT_EQ(ret, budget ? MMC_OK : MMC_TIMEOUT);
+            ASSERT_EQ(engine->softPinRequests.size(), budget ? 2U : 1U);
+            const auto id = engine->softPinRequests.front().requestId_;
+            EXPECT_EQ(id == 0, budget == 0);
+            for (const auto &request : engine->softPinRequests) {
+                EXPECT_EQ(request.requestId_, id);
+                EXPECT_EQ(request.retryTimeoutMs_, budget);
+                EXPECT_EQ(request.ttlMs_, ttlMs);
+                EXPECT_EQ(request.keys_, keys);
+                EXPECT_EQ(request.action_, op);
+            }
+            if (budget)
+                EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+        }
+    }
 }

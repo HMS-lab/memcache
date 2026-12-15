@@ -163,6 +163,7 @@ static void TestStore(std::shared_ptr<ObjectStore> &store, const std::vector<voi
     store->BatchRemove({"k"});
 }
 
+// SoftPin 在初始化前和注销后应逐 key 返回未初始化且空输入返回空；正常初始化和增减调用应成功。
 TEST_F(TestMmcacheStore, Init)
 {
     // 1、启动 meta
@@ -192,6 +193,13 @@ TEST_F(TestMmcacheStore, Init)
     auto ret = GenerateLocalConf(confPath_);
     ASSERT_EQ(ret, 0);
     MMC_LOCAL_CONF_PATH = confPath_;
+    const std::vector<std::string> softPinKeys{"before_init_a", "before_init_b"};
+    const std::vector<int> notInitResults(softPinKeys.size(), MMC_CLIENT_NOT_INIT);
+    EXPECT_EQ(store->SoftPinDec({""}), std::vector<int>{MMC_INVALID_PARAM});
+    EXPECT_EQ(store->SoftPinAdd({}), std::vector<int>{});
+    EXPECT_EQ(store->SoftPinDec({}), std::vector<int>{});
+    EXPECT_EQ(store->SoftPinAdd(softPinKeys), notInitResults);
+    EXPECT_EQ(store->SoftPinDec(softPinKeys), notInitResults);
     ret = store->Init(0);
     ASSERT_EQ(ret, 0);
 
@@ -211,12 +219,18 @@ TEST_F(TestMmcacheStore, Init)
     EXPECT_EQ(ret, 0);
     ret = store->IsExist(key);
     EXPECT_EQ(ret, 1);
+    EXPECT_EQ(store->SoftPinAdd({key}), std::vector<int>{MMC_OK});
+    EXPECT_EQ(store->SoftPinDec({key}), std::vector<int>{MMC_OK});
     ret = store->GetIntoLayers(key, buffers, sizes, 2UL);
     EXPECT_EQ(ret, 0);
     ret = store->Remove(key);
     EXPECT_EQ(ret, 0);
     // 3、stop
     store->TearDown();
+    EXPECT_EQ(store->SoftPinAdd({}), std::vector<int>{});
+    EXPECT_EQ(store->SoftPinDec({}), std::vector<int>{});
+    EXPECT_EQ(store->SoftPinAdd(softPinKeys), notInitResults);
+    EXPECT_EQ(store->SoftPinDec(softPinKeys), notInitResults);
     mmcs_meta_service_stop(meta_service);
     for (const auto buffer : buffers) {
         free(buffer);

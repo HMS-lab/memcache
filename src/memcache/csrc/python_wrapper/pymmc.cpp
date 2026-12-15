@@ -996,6 +996,13 @@ void BindStoreLifecycle(py::class_<MmcacheStore> &store)
              py::arg("flags") = 0)
         .def("remove_batch", &MmcacheStore::BatchRemove, py::call_guard<py::gil_scoped_release>(), py::arg("keys"),
              py::arg("flags") = 0)
+        .def("soft_pin_add", &MmcacheStore::SoftPinAdd, py::call_guard<py::gil_scoped_release>(), py::arg("keys"),
+             py::arg("ttl_ms") = DEFAULT_SOFT_PIN_TTL_MS,
+             "Increase soft pin ref count of keys (TTL in milliseconds; 0 means never expire). Returns per-key result: "
+             "0 if success, negative if error")
+        .def("soft_pin_dec", &MmcacheStore::SoftPinDec, py::call_guard<py::gil_scoped_release>(), py::arg("keys"),
+             "Decrease soft pin ref count of keys. Returns per-key result: 0 if success, "
+             "negative if error")
         .def("remove_all", &MmcacheStore::RemoveAll, py::call_guard<py::gil_scoped_release>())
         .def("is_exist", &MmcacheStore::IsExist, py::call_guard<py::gil_scoped_release>())
         .def("batch_is_exist", &MmcacheStore::BatchIsExist, py::call_guard<py::gil_scoped_release>(), py::arg("keys"),

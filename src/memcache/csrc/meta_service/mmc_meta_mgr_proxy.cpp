@@ -159,6 +159,19 @@ Result MmcMetaMgrProxy::BatchAlloc(const BatchAllocRequest &req, BatchAllocRespo
     return MMC_OK;
 }
 
+Result MmcMetaMgrProxy::BatchSoftPin(const BatchSoftPinRequest &req, BatchSoftPinResponse &resp)
+{
+    const auto retryMs = req.retryTimeoutMs_;
+    switch (req.action_) {
+        case SOFT_PIN_ADD:
+            return metaMangerPtr_->SoftPinAdd(req.keys_, resp.results_, req.requestId_, req.ttlMs_, retryMs);
+        case SOFT_PIN_DEC:
+            return metaMangerPtr_->SoftPinDec(req.keys_, resp.results_, req.requestId_, req.ttlMs_, retryMs);
+        default:
+            return MMC_INVALID_PARAM;
+    }
+}
+
 Result MmcMetaMgrProxy::UpdateState(const UpdateRequest &req, Response &resp)
 {
     MmcMetaMetricManager &metricManager = MmcMetaMetricManager::GetInstance();

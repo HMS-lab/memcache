@@ -65,9 +65,11 @@ Result MmcMemObjMeta::AttachLinkedBlobs()
     std::unique_lock<std::mutex> guard(mutex_);
     for (const auto &blob : blobs_) {
         if (blob != nullptr && !rankBlobIndex_->Attach(this, blob)) {
-            // rank 已 stop：不再挂链，摘除本对象已挂的 blob，调用方负责撤回容器条目并归还空间
+            // rank 已 stop：不再挂链，摘除本对象已挂的 blob 并清除可能并发加上的 soft pin，
+            // 保证调用方 EraseIfMatch 撤回容器条目不会被拒而留下 0-blob 僵尸元数据
             MMC_LOG_ERROR("AttachLinkedBlobs rejected: rank " << blob->Rank() << " stopped, rollback key=" << key_);
             RemoveBlobs();
+            ClearSoftPin();
             return MMC_NOT_ENOUGH_MEMORY;
         }
     }

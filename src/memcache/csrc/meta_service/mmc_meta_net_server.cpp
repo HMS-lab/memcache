@@ -67,6 +67,7 @@ void MetaNetServer::RegisterRequestHandlers(const NetEnginePtr &server)
         {LOCAL_META_OPCODE_REQ::ML_BATCH_QUERY_REQ, &MetaNetServer::HandleBatchQuery},
         {LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_LEASE_REQ, &MetaNetServer::HandleBatchUpdateLease},
         {LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ, &MetaNetServer::HandleBatchAlloc},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_SOFT_PIN_REQ, &MetaNetServer::HandleBatchSoftPin},
         {LOCAL_META_OPCODE_REQ::LM_PING_REQ, nullptr},
         {LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ, nullptr},
         {LOCAL_META_OPCODE_REQ::LM_BLOB_COPY_REQ, nullptr},
@@ -267,6 +268,26 @@ Result MetaNetServer::HandleBatchAlloc(const NetContextPtr &context)
     if (batchResult != MMC_OK) {
         MMC_LOG_ERROR("BatchAlloc failed. Keys count: " << req.keys_.size() << ", Error: " << batchResult);
     }
+    return context->Reply(req.msgId, resp);
+}
+
+Result MetaNetServer::HandleBatchSoftPin(const NetContextPtr &context)
+{
+    BatchSoftPinRequest req;
+    BatchSoftPinResponse resp;
+
+    Result getResult = context->GetRequest<BatchSoftPinRequest>(req);
+    if (getResult != MMC_OK) {
+        MMC_LOG_ERROR("Failed to get BatchSoftPinRequest: " << getResult);
+        return getResult;
+    }
+
+    MMC_LOG_DEBUG("HandleBatchSoftPin start. Keys count: " << req.keys_.size()
+                                                           << ", action: " << static_cast<uint32_t>(req.action_));
+    auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
+    const Result ret = metaMgrProxy->BatchSoftPin(req, resp);
+    if (ret != MMC_OK)
+        resp.results_.assign(req.keys_.size(), ret);
     return context->Reply(req.msgId, resp);
 }
 

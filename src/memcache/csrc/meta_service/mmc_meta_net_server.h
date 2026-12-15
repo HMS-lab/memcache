@@ -64,6 +64,13 @@ private:
 
     Result HandleBatchAlloc(const NetContextPtr &context);
 
+    /**
+     * @brief 解码请求并交给元数据管理代理，将批次错误展开为逐键结果后发送响应。
+     * @param context [in] 用于读取请求并发送响应的网络上下文
+     * @return 解码失败返回解析错误，否则返回发送响应的结果
+     */
+    Result HandleBatchSoftPin(const NetContextPtr &context);
+
     Result HandleBmRegister(const NetContextPtr &context);
 
     Result HandleBmUnregister(const NetContextPtr &context);

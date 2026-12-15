@@ -45,6 +45,57 @@ constexpr int TIMEOUT_SECOND = 60;
 constexpr int BATCH_STORAGE_STAT_RPC_TIMEOUT_SECOND = 1;
 
 namespace {
+constexpr size_t kSoftPinRequestCacheCapacity = 65536U;
+constexpr uint64_t kSoftPinTransitMarginMs = 1000U;
+constexpr uint64_t kSoftPinRpcTimeoutMs = TIMEOUT_SECOND * 1000U;
+
+/**
+ * @brief 按输入顺序计算键序列摘要，用于校验重复请求的参数。
+ * @param keys [in] 按调用顺序排列的对象键，保留重复项
+ * @return 键序列的 64 位摘要
+ */
+uint64_t HashKeys(const std::vector<std::string> &keys)
+{
+    // Combine individual string hashes in order, preserving key boundaries.
+    constexpr uint64_t mix = 0x9e3779b97f4a7c15ULL;
+    uint64_t hash = 0;
+    for (const auto &key : keys)
+        hash ^= std::hash<std::string>{}(key) + mix + (hash << 6U) + (hash >> 2U);
+    return hash;
+}
+
+Result PrepareKeepSsdBlobs(const std::string &key, const MmcMemObjMetaPtr &objMeta, MmcBlobFilterPtr &memFilter,
+                           bool &hasSsdBlob, bool &hasMemBlob)
+{
+    MmcBlobFilterPtr ssdFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, NONE);
+    if (ssdFilter == nullptr) {
+        MMC_LOG_ERROR("KeepSsdRemove: create filter failed for key=" << key);
+        return MMC_MALLOC_FAILED;
+    }
+    // 先完成可能失败的资源准备，再提交 LRU 状态变更：否则分配失败时内存 blob 仍在，
+    // 而 key 已被移出内存层 LRU，后续内存压力无法再选中它
+    memFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, NONE, true);
+    if (memFilter == nullptr) {
+        MMC_LOG_ERROR("KeepSsdRemove: create mem filter failed for key=" << key);
+        return MMC_MALLOC_FAILED;
+    }
+    std::unique_lock<std::mutex> guard(objMeta->Mutex());
+    hasSsdBlob = !objMeta->GetBlobs(ssdFilter).empty();
+    hasMemBlob = !objMeta->GetBlobs(memFilter).empty();
+    return MMC_OK;
+}
+
+void RollbackRewarmObject(const std::string &key, const MmcMemObjMetaPtr &objMeta, std::unique_lock<std::mutex> &guard,
+                          uint32_t rollbackRank, MediaType dstMediaType, MmcGlobalAllocatorPtr &allocator)
+{
+    MmcBlobFilterPtr rbFilter = MmcMakeRef<MmcBlobFilter>(rollbackRank, dstMediaType, NONE);
+    auto blobs = objMeta->DetachBlobs(rbFilter);
+    guard.unlock();
+    objMeta->FinalizeBlobs(key, allocator, blobs, false);
+    guard.lock();
+    objMeta->NotifyReadable();
+}
+
 constexpr size_t kSingleBlobCount = 1U;
 constexpr size_t kSsdRewarmBlobCount = 2U;
 constexpr uint32_t K_BACKUP_LEASE_RANK_ID = UINT32_MAX;
@@ -427,15 +478,10 @@ Result MmcMetaManager::GetByRank(const std::vector<std::string> &keys, uint64_t 
 
 bool MmcMetaManager::ClassifyExistingRewarm(size_t index, GetByRankContext &context)
 {
-    MmcMemObjMetaPtr existingMeta;
-    if (metaContainer_->Get(context.keys[index], existingMeta) != MMC_OK || existingMeta == nullptr) {
+    if (!RefreshAndPromoteMeta(index, context)) {
         return false;
     }
-    // ClassifyAndGroupMetaKey 不再逐 key Promote / 回填 objs，回温命中路径（含 Insert 失败回退）
-    // 统一在此显式保留冷热调整语义并回填对象。
-    metaContainer_->Promote(context.keys[index]);
-    context.objs[index] = existingMeta;
-    ClassifyAndGroupMetaKey(index, existingMeta, context);
+    ClassifyAndGroupMetaKey(index, context);
     return true;
 }
 
@@ -582,28 +628,22 @@ bool MmcMetaManager::CanDirectRead(uint32_t readerRank, uint32_t owner, uint8_t 
            SelectDirectStorage(owner, readerSlot, slot);
 }
 
-void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context)
+void MmcMetaManager::ClassifyAndGroupMetaKey(size_t index, GetByRankContext &context)
 {
-    const std::string &key = context.keys[index];
-    // 不在此处回填 objs / 逐 key Promote：批量读的「查 + 提升」统一由 ClassifyAndGroupMetaKeys
-    // 一次 PromoteEntries 完成（回填 objs 出参 + 提升命中 key），此处仅做只读分类。
-    // 批量取引用把「命中到分类」窗口扩大到整批：空 blob 时按 key 复查一次（映射可能已被并发同名重建）。
-    MmcMemObjMetaPtr current = memObj;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (ClassifyMetaBlobs(index, key, current, context)) {
-            return;
-        }
-        if (attempt == 0 && RecheckEmptyBlob(index, key, current, context)) {
-            continue;
-        }
-        MMC_LOG_WARN("key " << key << " exists but has no blob, respond as unmatched");
+    if (ClassifyMetaBlobs(index, context)) {
         return;
     }
+    // 空对象可能已被同名重建。释放对象锁后只复查一次，新对象也需要提升和续期。
+    if (RefreshAndPromoteMeta(index, context) && ClassifyMetaBlobs(index, context)) {
+        return;
+    }
+    MMC_LOG_WARN("key " << context.keys[index] << " exists but has no blob, respond as unmatched");
 }
 
-bool MmcMetaManager::ClassifyMetaBlobs(size_t index, const std::string &key, const MmcMemObjMetaPtr &memObj,
-                                       GetByRankContext &context)
+bool MmcMetaManager::ClassifyMetaBlobs(size_t index, GetByRankContext &context)
 {
+    const auto &key = context.keys[index];
+    const auto &memObj = context.objs[index];
     std::unique_lock<std::mutex> guard(memObj->Mutex());
     MmcBlobFilterPtr filterPtr = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_NONE, NONE);
     auto blobs = memObj->GetBlobs(filterPtr);
@@ -648,15 +688,20 @@ bool MmcMetaManager::ClassifyMetaBlobs(size_t index, const std::string &key, con
     return true;
 }
 
-bool MmcMetaManager::RecheckEmptyBlob(size_t index, const std::string &key, MmcMemObjMetaPtr &current,
-                                      GetByRankContext &context)
+bool MmcMetaManager::RefreshAndPromoteMeta(size_t index, GetByRankContext &context)
 {
-    MmcMemObjMetaPtr freshMeta;
-    if (metaContainer_->Get(key, freshMeta) != MMC_OK || freshMeta == nullptr || freshMeta == current) {
+    const auto &key = context.keys[index];
+    MmcMemObjMetaPtr fresh;
+    // 跳过仍未命中的 SSD 键和已提升过的同一空对象。
+    if (metaContainer_->Get(key, fresh) != MMC_OK || fresh == context.objs[index]) {
         return false;
     }
-    context.objs[index] = freshMeta;
-    current = freshMeta;
+    // 首次查询后映射仍可能变化，分类必须使用提升时在同一临界区取得的对象。
+    metaContainer_->PromoteEntries({{key, &fresh}});
+    if (fresh == nullptr) {
+        return false;
+    }
+    context.objs[index] = std::move(fresh);
     return true;
 }
 
@@ -680,7 +725,7 @@ void MmcMetaManager::ClassifyAndGroupMetaKeys(GetByRankContext &context)
         // 分类可能获取对象锁或申请回温空间，必须在分片锁释放后执行。
         for (size_t i = start; i < end; ++i) {
             if (context.objs[i] != nullptr) {
-                ClassifyAndGroupMetaKey(i, context.objs[i], context);
+                ClassifyAndGroupMetaKey(i, context);
             } else if (IsSsdMetadataSeparated()) {
                 // 分离模式下 SSD-only key 不在 Meta 中，记录后统一查询 UBSIO。
                 context.missingIndexes.push_back(i);
@@ -883,7 +928,9 @@ Result MmcMetaManager::ApplyRewarm(const std::string &key, const MmcMemObjMetaPt
     // 保留源 SSD blob 作为冗余副本，若 DRAM 被淘汰则无需重复 CopyBlob
     objMeta.FillFromMeta(memObj, {dstBlob->GetDesc()});
 
+    guard.unlock();
     metaContainer_->InsertLru(key, ctx.dstMedia);
+    guard.lock();
     MmcMetaMetricManager::GetInstance().IncrementRewarmCounter(srcDesc.rank_);
     if (attachReadLease) {
         MmcMetaMetricManager::GetInstance().IncrementGetHitSsdCounter(srcDesc.rank_);
@@ -1113,7 +1160,7 @@ Result MmcMetaManager::ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &me
     }
 
     // 不在此处逐 key Promote：exist 冷热调整统一由调用方处理（单 key 走 ExistKey 的 Promote、
-    // 批量走 BatchExist 的 BatchPromote），避免批量查询逐 key 拿写锁。此处仅保留只读 Get + ClassifyBlobs。
+    // 批量走 BatchExist 的 PromoteEntries），避免批量查询逐 key 拿写锁。此处仅保留只读 Get + ClassifyBlobs。
 
     // 在持有锁的单次遍历内完成分类并返回上层/低层可读 blob，
     // 调用方据此判断预取资格，无需再次加锁或再次读 blobs。
@@ -1292,6 +1339,32 @@ Result MmcMetaManager::AllocWithForceEvict(const AllocOptions &allocOpt, MediaTy
     return ret;
 }
 
+bool MmcMetaManager::ForceReleaseFragmentationPass(MediaType media, size_t fetchCount, size_t releaseTarget,
+                                                   const std::vector<uint32_t> &candidateRanks, bool pinnedFallback,
+                                                   std::unordered_set<std::string> &attemptedKeys,
+                                                   size_t &releasedCount, size_t &fallbackReleased, bool &pinFallback)
+{
+    bool usedFallback = false;
+    size_t firstLivePinned = 0;
+    const auto keys = metaContainer_->GetEvictCandidateKeys(media, fetchCount, &usedFallback, candidateRanks,
+                                                            pinnedFallback, &firstLivePinned);
+    pinFallback = pinFallback || usedFallback;
+    const size_t releasedBefore = releasedCount;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (releasedCount >= releaseTarget) {
+            break;
+        }
+        if (attemptedKeys.insert(keys[i]).second &&
+            ForceReleaseKey(keys[i], media, candidateRanks, i >= firstLivePinned)) {
+            ++releasedCount;
+        }
+    }
+    if (usedFallback) {
+        fallbackReleased += releasedCount - releasedBefore;
+    }
+    return usedFallback;
+}
+
 size_t MmcMetaManager::ForceEvictForFragmentation(MediaType media, const std::vector<uint32_t> &fragmentedRanks,
                                                   uint64_t wantAllocSize)
 {
@@ -1324,23 +1397,23 @@ size_t MmcMetaManager::ForceEvictForFragmentation(MediaType media, const std::ve
     // 从 LRU 尾部直接强制释放 5% 的 key；有活跃租约等不可释放的 key 跳过后，
     // 向后延伸一次补足目标（候选预留一倍余量），遍历完候选即结束，不再继续延伸
     const size_t fetchCount = std::min(releaseTarget * FORCE_EVICT_FETCH_MULTIPLIER, totalKeys);
-    const auto candidateKeys = metaContainer_->GetEvictCandidateKeys(media, fetchCount);
-
     size_t releasedCount = 0;
-    for (const auto &key : candidateKeys) {
-        if (releasedCount >= releaseTarget) {
-            break;
-        }
-        // 同步释放：move-down 或直接删除，跳过有活跃租约的 key；仅释放碎片化 rank 上的 blob在 ForceReleaseKey 内部完成
-        if (ForceReleaseKey(key, media, candidateRanks)) {
-            ++releasedCount;
-        }
+    std::unordered_set<std::string> attemptedKeys;
+    size_t fallbackReleased = 0;
+    bool pinFallback = false;
+    const bool usedFallback =
+        ForceReleaseFragmentationPass(media, fetchCount, releaseTarget, candidateRanks, false, attemptedKeys,
+                                      releasedCount, fallbackReleased, pinFallback);
+    if (!usedFallback && releasedCount < releaseTarget) {
+        ForceReleaseFragmentationPass(media, fetchCount, releaseTarget, candidateRanks, true, attemptedKeys,
+                                      releasedCount, fallbackReleased, pinFallback);
     }
 
-    MMC_LOG_INFO("ForceEvictForFragmentation media: " << media << ", wantAllocSize: " << wantAllocSize
-                                                      << ", totalKeys: " << totalKeys << ", releaseTarget: "
-                                                      << releaseTarget << ", released: " << releasedCount
-                                                      << ", fragmentedRanks.size: " << candidateRanks.size());
+    MMC_LOG_INFO("ForceEvictForFragmentation media: "
+                 << media << ", wantAllocSize: " << wantAllocSize << ", totalKeys: " << totalKeys
+                 << ", releaseTarget: " << releaseTarget << ", released: " << releasedCount
+                 << ", fragmentedRanks.size: " << candidateRanks.size() << ", pinFallback=" << pinFallback
+                 << ", fallbackReleased=" << fallbackReleased);
     return releasedCount;
 }
 
@@ -1364,7 +1437,8 @@ static bool HasBlobOnMedia(const MmcMemObjMetaPtr &objMeta, MediaType media)
     return (anyStateFilter != nullptr) && !objMeta->GetBlobs(anyStateFilter).empty();
 }
 
-bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks)
+bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks,
+                                     bool allowPinned)
 {
     // 与 EvictCallBackFunction 同构但同步执行：双写已保证数据在目标层有副本，
     // 直接同步删除源层 blob 无需 move-down；有活跃租约时跳过（LRU 不动）。
@@ -1383,6 +1457,9 @@ bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, co
     bool hasSameMediaBlob = false;
     {
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
+        if (!allowPinned && objMeta->IsSoftPinned()) {
+            return false;
+        }
         const auto evictRank = SelectEvictRank(objMeta, mediaFilter, targetRanks);
         // 目标 rank 无可释放的 READABLE blob，LRU 不动
         if (evictRank == UINT32_MAX) {
@@ -1404,6 +1481,13 @@ bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, co
             hasSameMediaBlob = HasBlobOnMedia(objMeta, media);
         }
     }
+    SyncContainerAfterForceRelease(key, media, shouldErase, hasSameMediaBlob);
+    return true;
+}
+
+void MmcMetaManager::SyncContainerAfterForceRelease(const std::string &key, MediaType media, bool shouldErase,
+                                                    bool hasSameMediaBlob)
+{
     // 重新判空（锁序：容器锁 → objMeta 锁，与 EvictDefragTargets 一致）
     if (shouldErase) {
         metaContainer_->EraseIfEmpty(key, [](const MmcMemObjMetaPtr &meta) {
@@ -1413,7 +1497,30 @@ bool MmcMetaManager::ForceReleaseKey(const std::string &key, MediaType media, co
     } else if (!hasSameMediaBlob) {
         metaContainer_->InsertLru(key, MEDIA_NONE);
     }
-    return true;
+}
+
+size_t MmcMetaManager::ExpireSoftPins()
+{
+    bool expected = false;
+    if (!softPinExpireCheck_.compare_exchange_strong(expected, true)) {
+        return 0;
+    }
+    struct ResetOnExit {
+        std::atomic<bool> &active;
+        /**
+         * @brief 退出 ExpireSoftPins 时复位 softPinExpireCheck_，允许下一轮扫描。
+         */
+        ~ResetOnExit()
+        {
+            active.store(false);
+        }
+    } reset{softPinExpireCheck_};
+
+    const size_t expired = metaContainer_->ExpirePinned(SoftPinNowMs());
+    if (expired > 0) {
+        MMC_LOG_DEBUG("Soft pin TTL sweep: expired=" << expired);
+    }
+    return expired;
 }
 
 void MmcMetaManager::DefragEvict()
@@ -1532,8 +1639,11 @@ bool MmcMetaManager::GetDefragColdKeys(MediaType media, std::unordered_set<std::
     const size_t totalKeys = metaContainer_->GetKeyCount(media);
     const size_t coldCount =
         std::max(totalKeys * DEFRAG_EVICT_CANDIDATE_PERCENT / DEFRAG_EVICT_PERCENT_DENOM, static_cast<size_t>(1));
-    const auto coldKeyVec = metaContainer_->GetEvictCandidateKeys(media, coldCount);
-    coldKeys.insert(coldKeyVec.begin(), coldKeyVec.end());
+    size_t firstLivePinned = 0;
+    auto coldKeyVec = metaContainer_->GetEvictCandidateKeys(media, coldCount, nullptr, {}, false, &firstLivePinned);
+    coldKeyVec.resize(firstLivePinned);
+    coldKeys.reserve(coldKeyVec.size());
+    coldKeys.insert(std::make_move_iterator(coldKeyVec.begin()), std::make_move_iterator(coldKeyVec.end()));
     if (coldKeys.empty()) {
         MMC_LOG_DEBUG("DefragEvictForMedia skip: no cold key, media: " << media);
         return false;
@@ -2070,8 +2180,15 @@ Result MmcMetaManager::RemoveSsdBlob(const std::string &key, uint32_t rank)
     MMC_LOG_DEBUG("RemoveSsdBlob: key=" << key << ", rank=" << rank);
     if (objMeta->NumBlobs() == 0) {
         guard.unlock();
-        metaContainer_->Erase(key);
-        MMC_LOG_DEBUG("RemoveSsdBlob: key=" << key << " fully removed (no remaining blobs)");
+        const Result eraseRet = metaContainer_->EraseIfEmpty(key, [](const MmcMemObjMetaPtr &meta) {
+            std::unique_lock<std::mutex> lock(meta->Mutex());
+            return meta->NumBlobs() == 0;
+        });
+        if (eraseRet == MMC_OK || eraseRet == MMC_UNMATCHED_KEY) {
+            MMC_LOG_DEBUG("RemoveSsdBlob: key=" << key << " fully removed (no remaining blobs)");
+        } else {
+            MMC_LOG_WARN("RemoveSsdBlob: skip erasing key=" << key << ", eraseRet=" << eraseRet);
+        }
     }
     return MMC_OK;
 }
@@ -2165,7 +2282,7 @@ Result MmcMetaManager::AddSsdBlob(const std::string &key, const MmcMemBlobDesc &
     return MMC_OK;
 }
 
-bool MmcMetaManager::TryLazyRemove(const std::string &key, Result &ret, bool keepSsdOnEvict)
+bool MmcMetaManager::TryLazyRemove(const std::string &key, Result &ret)
 {
     MmcMemObjMetaPtr objMeta;
     if (metaContainer_->Get(key, objMeta) != MMC_OK || objMeta == nullptr) {
@@ -2173,20 +2290,19 @@ bool MmcMetaManager::TryLazyRemove(const std::string &key, Result &ret, bool kee
         ret = MMC_UNMATCHED_KEY;
         return true;
     }
-    // 先置位淘汰行为再标记懒删除，避免淘汰线程在两者之间把 SSD 副本一并删除；
-    // Demote 失败时回滚，交给后续路径决定按普通删除还是立即 KEEP_SSD 处理
-    if (keepSsdOnEvict) {
-        objMeta->SetKeepSsdOnEvict(true);
+    if (objMeta->IsSoftPinned()) {
+        ret = MMC_OBJECT_SOFT_PINNED;
+        return true;
     }
-    // 身份校验版本：Get 之后 key 可能已被删除并同名重建，不能把新对象标成懒删除
-    Result demoteRet = metaContainer_->DemoteIfMatch(key, objMeta);
+    const Result demoteRet = metaContainer_->DemoteIfMatch(key, objMeta);
     if (demoteRet == MMC_OK) {
-        MMC_LOG_DEBUG("LazyRemove: key=" << key << " marked lazy, FIFO eviction order, keepSsd=" << keepSsdOnEvict);
+        MMC_LOG_DEBUG("LazyRemove: key=" << key << " marked lazy, FIFO eviction order");
         ret = MMC_OK;
         return true;
     }
-    if (keepSsdOnEvict) {
-        objMeta->SetKeepSsdOnEvict(false);
+    if (demoteRet == MMC_OBJECT_SOFT_PINNED) {
+        ret = demoteRet;
+        return true;
     }
     if (demoteRet == MMC_SKIPPED) {
         // key 不在内存层 LRU（SSD-only 停泊或迁移中）：自然淘汰不会触及，退化为立即全量删除，
@@ -2215,27 +2331,17 @@ bool MmcMetaManager::TryKeepSsdRemove(const std::string &key, Result &ret, Remov
         ret = MMC_UNMATCHED_KEY;
         return true;
     }
+    if (objMeta->IsSoftPinned()) {
+        ret = MMC_OBJECT_SOFT_PINNED;
+        return true;
+    }
     examinedObj = objMeta;
-    MmcBlobFilterPtr ssdFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, NONE);
-    if (ssdFilter == nullptr) {
-        MMC_LOG_ERROR("KeepSsdRemove: create filter failed for key=" << key);
-        ret = MMC_MALLOC_FAILED;
-        return true;
-    }
-    // 先完成可能失败的资源准备，再提交 LRU 状态变更：否则分配失败时内存 blob 仍在，
-    // 而 key 已被移出内存层 LRU，后续内存压力无法再选中它
-    MmcBlobFilterPtr memFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, NONE, true);
-    if (memFilter == nullptr) {
-        MMC_LOG_ERROR("KeepSsdRemove: create mem filter failed for key=" << key);
-        ret = MMC_MALLOC_FAILED;
-        return true;
-    }
+    MmcBlobFilterPtr memFilter;
     bool hasSsdBlob = false;
     bool hasMemBlob = false;
-    {
-        std::unique_lock<std::mutex> guard(objMeta->Mutex());
-        hasSsdBlob = !objMeta->GetBlobs(ssdFilter).empty();
-        hasMemBlob = !objMeta->GetBlobs(memFilter).empty();
+    ret = PrepareKeepSsdBlobs(key, objMeta, memFilter, hasSsdBlob, hasMemBlob);
+    if (ret != MMC_OK) {
+        return true;
     }
     if (!hasSsdBlob) {
         // 无 SSD 副本：退化为普通删除。删除必须绑定本次判定的对象版本（examinedObj），
@@ -2257,6 +2363,10 @@ bool MmcMetaManager::TryKeepSsdRemove(const std::string &key, Result &ret, Remov
         // PushRemoveList 契约要求调用方持有对象锁：CheckActiveLease 需无锁竞争地遍历 blobs，
         // 入队失败时 DoRemoveBlobs 也会接管该锁同步执行
         std::unique_lock<std::mutex> guard(objMeta->Mutex());
+        if (objMeta->IsSoftPinned()) {
+            ret = MMC_OBJECT_SOFT_PINNED;
+            return true;
+        }
         PushRemoveList(key, objMeta, memFilter, false);
     }
     if (!hasMemBlob && outcome != nullptr) {
@@ -2311,12 +2421,13 @@ Result MmcMetaManager::Remove(const std::string &key, uint32_t flags, RemoveOutc
     Result ret = MMC_ERROR;
     const bool lazyFlag = (flags & MMC_REMOVE_FLAG_LAZY) != 0;
     const bool keepSsdFlag = (flags & MMC_REMOVE_FLAG_KEEP_SSD) != 0;
-    if (lazyFlag && TryLazyRemove(key, ret, keepSsdFlag)) {
+    if (lazyFlag && TryLazyRemove(key, ret)) {
         if (ret == MMC_OK && outcome != nullptr) {
             *outcome = RemoveOutcome::kMarkedLazy;
         }
         return ret;
     }
+    // KEEP_SSD 仅作用于立即删除（含 LAZY 无法 Demote 退化到立即删除的 SSD-only 场景）：释放内存层、保留 SSD 副本
     if (keepSsdFlag) {
         MmcMemObjMetaPtr examinedObj;
         if (TryKeepSsdRemove(key, ret, outcome, examinedObj)) {
@@ -2343,6 +2454,132 @@ Result MmcMetaManager::RemoveAll()
 
     MMC_LOG_INFO("Removed all keys");
     return MMC_OK;
+}
+
+Result MmcMetaManager::SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results,
+                                  uint64_t requestId, uint64_t ttlMs, uint32_t retryTimeoutMs)
+{
+    return ExecuteSoftPinRequest(SOFT_PIN_ADD, keys, results, requestId, ttlMs, retryTimeoutMs);
+}
+
+Result MmcMetaManager::SoftPinDec(const std::vector<std::string> &keys, std::vector<Result> &results,
+                                  uint64_t requestId, uint64_t ttlMs, uint32_t retryTimeoutMs)
+{
+    return ExecuteSoftPinRequest(SOFT_PIN_DEC, keys, results, requestId, ttlMs, retryTimeoutMs);
+}
+
+Result MmcMetaManager::ApplySoftPinToObject(const MmcMemObjMetaPtr &objMeta, bool add,
+                                            const MmcBlobFilterPtr &readableMemory, uint64_t ttlMs)
+{
+    std::lock_guard<std::mutex> guard(objMeta->Mutex());
+    if (!add) {
+        return objMeta->DecSoftPinRef(SoftPinNowMs()) ? MMC_OK : MMC_UNMATCHED_STATE;
+    }
+    const auto blobs = objMeta->GetBlobs(readableMemory);
+    const bool hasAvailableReplica = std::any_of(blobs.begin(), blobs.end(), [this](const MmcMemBlobPtr &blob) {
+        return blob != nullptr && (globalAllocator_ == nullptr || !globalAllocator_->IsUnavailable(blob->Rank()));
+    });
+    if (!hasAvailableReplica) {
+        return MMC_UNMATCHED_STATE;
+    }
+    return objMeta->AddSoftPinRef(SoftPinNowMs(), ttlMs);
+}
+
+Result MmcMetaManager::ApplySoftPinBatch(SoftPinOp op, const std::vector<std::string> &keys,
+                                         std::vector<Result> &results, uint64_t ttlMs)
+{
+    const bool add = op == SOFT_PIN_ADD;
+    MmcBlobFilterPtr readableMemory;
+    if (add) {
+        readableMemory = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, READABLE, true);
+        if (readableMemory == nullptr) {
+            results.assign(keys.size(), MMC_MALLOC_FAILED);
+            return MMC_OK;
+        }
+    }
+    auto update = [this, add, &readableMemory, ttlMs](const MmcMemObjMetaPtr &objMeta) -> Result {
+        return ApplySoftPinToObject(objMeta, add, readableMemory, ttlMs);
+    };
+    results.clear();
+    results.reserve(keys.size());
+    for (const auto &key : keys) {
+        MmcMemObjMetaPtr objMeta;
+        const auto ret = metaContainer_->Get(key, objMeta);
+        results.push_back(ret == MMC_OK && objMeta != nullptr
+                              ? metaContainer_->UpdateIfMatch(key, objMeta, update, add, add)
+                              : MMC_OBJECT_NOT_EXISTS);
+    }
+    return MMC_OK;
+}
+
+void MmcMetaManager::PruneSoftPinCacheLocked(uint64_t nowMs)
+{
+    auto it = softPinCacheOrder_.begin();
+    while (it != softPinCacheOrder_.end() && it->first <= nowMs) {
+        auto entry = softPinCache_.find(it->second);
+        softPinStoredResults_ -= entry->second.results.size();
+        softPinCache_.erase(entry);
+        it = softPinCacheOrder_.erase(it);
+    }
+}
+
+Result MmcMetaManager::ReplaySoftPinCacheEntry(const SoftPinCacheEntry &entry, SoftPinOp op, uint64_t ttlMs,
+                                               size_t keyCount, uint64_t hash, std::vector<Result> &results)
+{
+    if (op != entry.op || ttlMs != entry.ttlMs || keyCount != entry.keyCount || hash != entry.keysHash) {
+        return MMC_INVALID_PARAM;
+    }
+    if (entry.results.empty()) {
+        results.assign(entry.keyCount, entry.uniformResult);
+    } else {
+        results = entry.results;
+    }
+    return entry.ret;
+}
+
+void MmcMetaManager::StoreSoftPinCacheEntryLocked(uint64_t requestId, SoftPinOp op, uint64_t hash, uint64_t ttlMs,
+                                                  uint32_t retryTimeoutMs, const std::vector<Result> &results,
+                                                  Result ret)
+{
+    const Result first = results.empty() ? MMC_OK : results.front();
+    const bool uniform = std::all_of(results.begin(), results.end(), [first](Result value) { return value == first; });
+    softPinCache_.emplace(requestId, SoftPinCacheEntry{op, hash, ttlMs, results.size(), first,
+                                                       uniform ? std::vector<Result>{} : results, ret});
+    softPinStoredResults_ += uniform ? 0 : results.size();
+    // 短预算内仅断链等快速失败能重试。长预算另覆盖一次完整 RPC 超时。
+    const auto retryMs = std::min<uint32_t>(retryTimeoutMs, MAX_RETRY_MS);
+    const auto window = retryMs + kSoftPinTransitMarginMs + (retryMs < kSoftPinRpcTimeoutMs ? 0 : kSoftPinRpcTimeoutMs);
+    softPinCacheOrder_.emplace(SoftPinNowMs() + window, requestId);
+}
+
+Result MmcMetaManager::ExecuteSoftPinRequest(SoftPinOp op, const std::vector<std::string> &keys,
+                                             std::vector<Result> &results, uint64_t requestId, uint64_t ttlMs,
+                                             uint32_t retryTimeoutMs)
+{
+    results.clear();
+    MMC_VALIDATE_RETURN(BatchSoftPinRequest::ValidKeys(keys), "Invalid soft pin batch", MMC_INVALID_PARAM);
+    if (requestId == 0) {
+        return ApplySoftPinBatch(op, keys, results, ttlMs);
+    }
+    const uint64_t hash = HashKeys(keys);
+    // Serialize lookup, mutation and publication so concurrent retries observe the same outcome.
+    std::lock_guard<std::mutex> guard(softPinCacheMutex_);
+    PruneSoftPinCacheLocked(SoftPinNowMs());
+    auto it = softPinCache_.find(requestId);
+    if (it != softPinCache_.end()) {
+        return ReplaySoftPinCacheEntry(it->second, op, ttlMs, keys.size(), hash, results);
+    }
+    // 变更引用前按最坏情况预留混合结果空间，空批次和单键无需配额。
+    if (softPinCache_.size() >= kSoftPinRequestCacheCapacity ||
+        (keys.size() > 1 && keys.size() > kSoftPinCacheMaxStoredResults - softPinStoredResults_)) {
+        MMC_LOG_WARN("SoftPin idempotency cache full (" << softPinCache_.size() << "/" << kSoftPinRequestCacheCapacity
+                                                        << "), rejecting requestId=" << requestId);
+        results.assign(keys.size(), MMC_EXCEED_CAPACITY);
+        return MMC_EXCEED_CAPACITY;
+    }
+    const Result ret = ApplySoftPinBatch(op, keys, results, ttlMs);
+    StoreSoftPinCacheEntryLocked(requestId, op, hash, ttlMs, retryTimeoutMs, results, ret);
+    return ret;
 }
 
 Result MmcMetaManager::Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo,
@@ -2948,6 +3185,10 @@ Result MmcMetaManager::EraseAllForReset()
         // 容器已丢弃对 meta 的引用，但反向索引链上 blob 仍持有 owner 强引用；必须清索引
         // 归还引用，否则 meta+blobs 形成引用环永不析构，且残留索引会在重注册后被再次 drain。
         blobIndex_.Clear();
+        std::lock_guard<std::mutex> cacheLock(softPinCacheMutex_);
+        softPinCache_.clear();
+        softPinCacheOrder_.clear();
+        softPinStoredResults_ = 0;
     }
     TP_TRACE_END(TP_MMC_META_ERASE_ALL_RESET, ret);
     return ret;
@@ -3228,9 +3469,12 @@ Result MmcMetaManager::AsyncPrefetchKeys(const std::vector<std::string> &keys, c
     return MMC_OK;
 }
 
-Result MmcMetaManager::EvictKeys(std::vector<std::string> keys, MediaType srcMedia, MediaType dstMedia, uint32_t flags)
+Result MmcMetaManager::EvictKeys(std::vector<std::string> keys, MediaType srcMedia, MediaType dstMedia, uint32_t flags,
+                                 size_t *evictedCount)
 {
     (void)flags;
+    if (evictedCount != nullptr)
+        *evictedCount = 0;
     MMC_LOG_DEBUG("EvictKeys called, keys size: " << keys.size());
     if (keys.empty()) {
         MMC_LOG_INFO("EvictKeys called with empty keys");
@@ -3245,14 +3489,18 @@ Result MmcMetaManager::EvictKeys(std::vector<std::string> keys, MediaType srcMed
     // 回调按 string_view 适配后内部仍复用 EvictCallBackFunction。
     std::vector<std::string_view> keyViews;
     keyViews.reserve(keys.size());
+    std::unordered_set<std::string_view> seen(keys.size());
     for (const auto &key : keys) {
-        keyViews.emplace_back(key);
+        if (seen.emplace(key).second)
+            keyViews.emplace_back(key);
     }
     auto moveFunc = [this](std::string_view key, const MmcMemObjMetaPtr &objMeta, MediaType mediaType) -> EvictResult {
         return this->EvictCallBackFunction(std::string(key), objMeta, mediaType);
     };
     // 在容器锁内应用驱逐结果，最后一个 blob 被驱逐时同时移除 key。
-    metaContainer_->EvictDefragTargets(keyViews, moveFunc, srcMedia);
+    const size_t evicted = metaContainer_->EvictDefragTargets(keyViews, moveFunc, srcMedia);
+    if (evictedCount != nullptr)
+        *evictedCount = evicted;
     return MMC_OK;
 }
 
@@ -3603,7 +3851,8 @@ static bool IsReadableOnDrainRank(const MmcMemBlobPtr &blob, MediaType media, co
 }
 
 std::pair<uint64_t, bool> MmcMetaManager::ReleaseKeyForDrain(const std::string &key, MediaType media,
-                                                             const std::unordered_set<uint32_t> &ranks)
+                                                             const std::unordered_set<uint32_t> &ranks,
+                                                             bool allowPinned)
 {
     MmcMemObjMetaPtr obj;
     if (metaContainer_->Get(key, obj) != MMC_OK || obj == nullptr) {
@@ -3611,6 +3860,9 @@ std::pair<uint64_t, bool> MmcMetaManager::ReleaseKeyForDrain(const std::string &
     }
 
     std::unique_lock<std::mutex> guard(obj->Mutex());
+    if (!allowPinned && obj->IsSoftPinned()) {
+        return {};
+    }
     const auto blobs = obj->GetBlobs();
     const auto first = std::find_if(blobs.begin(), blobs.end(), [&](const MmcMemBlobPtr &blob) {
         return IsReadableOnDrainRank(blob, media, ranks);
@@ -3634,6 +3886,14 @@ std::pair<uint64_t, bool> MmcMetaManager::ReleaseKeyForDrain(const std::string &
 
     const auto remaining = obj->GetBlobs();
     guard.unlock();
+    return SyncContainerAfterDrainRelease(key, obj, media, remaining, releasedBytes);
+}
+
+std::pair<uint64_t, bool> MmcMetaManager::SyncContainerAfterDrainRelease(const std::string &key,
+                                                                         const MmcMemObjMetaPtr &obj, MediaType media,
+                                                                         const std::vector<MmcMemBlobPtr> &remaining,
+                                                                         uint64_t releasedBytes)
+{
     // 回到容器前先释放 key 锁，遵循容器锁在前的锁序。
     if (remaining.empty()) {
         const auto ret = metaContainer_->EraseIfEmpty(key, [&](const MmcMemObjMetaPtr &current) {
@@ -3650,18 +3910,68 @@ std::pair<uint64_t, bool> MmcMetaManager::ReleaseKeyForDrain(const std::string &
 }
 
 void MmcMetaManager::ReleaseDrainCandidate(const std::string &key, MediaType media,
-                                           const std::unordered_set<uint32_t> &ranks,
-                                           std::unordered_set<std::string> &releasedKeys, DrainEvictionResult &released)
+                                           const std::unordered_set<uint32_t> &ranks, bool allowPinned,
+                                           bool usedFallback, std::unordered_set<std::string> &attemptedKeys,
+                                           DrainEvictionResult &released)
 {
-    if (releasedKeys.count(key) != 0) {
+    if (!attemptedKeys.insert(key).second) {
         return;
     }
-    const auto [bytes, removed] = ReleaseKeyForDrain(key, media, ranks);
+    const auto [bytes, removed] = ReleaseKeyForDrain(key, media, ranks, allowPinned);
     if (bytes == 0) {
         return;
     }
-    releasedKeys.insert(key);
     released.RecordRelease(key, bytes, removed);
+    if (usedFallback) {
+        ++released.fallbackKeys;
+        released.fallbackBytes += bytes;
+    }
+}
+
+bool MmcMetaManager::ReleaseDrainCandidateBatch(const std::vector<std::string> &coldKeys, size_t firstLivePinned,
+                                                MediaType media, const std::unordered_set<uint32_t> &ranks,
+                                                uint64_t targetBytes, const MmcDrainStats &stats, bool usedFallback,
+                                                std::unordered_set<std::string> &attemptedKeys,
+                                                DrainEvictionResult &released)
+{
+    for (size_t i = 0; i < coldKeys.size(); ++i) {
+        if (stats.cancelRequested.load()) {
+            return true;
+        }
+        ReleaseDrainCandidate(coldKeys[i], media, ranks, i >= firstLivePinned, usedFallback, attemptedKeys, released);
+        if (released.bytes >= targetBytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MmcMetaManager::ForceEvictDrainPass(MediaType media, const std::unordered_set<uint32_t> &ranks,
+                                         const std::vector<uint32_t> &targetRanks, size_t totalKeys,
+                                         size_t initialWindow, uint64_t targetBytes, const MmcDrainStats &stats,
+                                         bool pinnedFallback, std::unordered_set<std::string> &attemptedKeys,
+                                         DrainEvictionResult &released)
+{
+    size_t window = std::min(totalKeys, initialWindow);
+    while (window > 0 && targetBytes > 0 && !stats.cancelRequested.load()) {
+        bool usedFallback = false;
+        size_t firstLivePinned = 0;
+        const auto coldKeys = metaContainer_->GetEvictCandidateKeys(media, window, &usedFallback, targetRanks,
+                                                                    pinnedFallback, &firstLivePinned);
+        // The container can select pinned fallback automatically when no ordinary candidates remain.
+        if (usedFallback && !pinnedFallback) {
+            break;
+        }
+        released.pinFallback = released.pinFallback || usedFallback;
+        if (ReleaseDrainCandidateBatch(coldKeys, firstLivePinned, media, ranks, targetBytes, stats, usedFallback,
+                                       attemptedKeys, released)) {
+            return;
+        }
+        if (coldKeys.size() < window || window == totalKeys) {
+            break;
+        }
+        window += std::min(window, totalKeys - window);
+    }
 }
 
 DrainEvictionResult MmcMetaManager::ForceEvictForDrain(MediaType media, const std::vector<uint32_t> &dstRanks,
@@ -3674,33 +3984,22 @@ DrainEvictionResult MmcMetaManager::ForceEvictForDrain(MediaType media, const st
         return {};
     }
     ranks.insert(dstRanks.begin(), dstRanks.end());
+    const std::vector<uint32_t> targetRanks(ranks.begin(), ranks.end());
 
     const size_t totalKeys = metaContainer_->GetKeyCount(media);
     const size_t initialWindow = std::max<size_t>(1, static_cast<size_t>(totalKeys * kDrainInitialWindowRatio));
-    size_t window = std::min(totalKeys, initialWindow);
-    std::unordered_set<std::string> releasedKeys;
+    std::unordered_set<std::string> attemptedKeys;
     DrainEvictionResult released;
-    while (window > 0 && !stats.cancelRequested.load()) {
-        const auto coldKeys = metaContainer_->GetEvictCandidateKeys(media, window);
-        for (const auto &key : coldKeys) {
-            if (stats.cancelRequested.load()) {
-                return released;
-            }
-            // 扩大窗口后可能再次看到多副本 key，同一轮只释放它在一个 rank 上的副本。
-            ReleaseDrainCandidate(key, media, ranks, releasedKeys, released);
-            if (released.bytes >= targetBytes) {
-                return released;
-            }
+    for (bool pinnedFallback : {false, true}) {
+        ForceEvictDrainPass(media, ranks, targetRanks, totalKeys, initialWindow, targetBytes, stats, pinnedFallback,
+                            attemptedKeys, released);
+        if (stats.cancelRequested.load() || released.bytes >= targetBytes) {
+            return released;
         }
-        if (released.keys == 0) {
-            MMC_LOG_INFO("drain: no releasable candidate, drainId=" << stats.id << ", media=" << media << ", totalKeys="
-                                                                    << totalKeys << ", window=" << window
-                                                                    << ", candidates=" << coldKeys.size());
-        }
-        if (window == totalKeys) {
-            break;
-        }
-        window += std::min(window, totalKeys - window);
+    }
+    if (released.keys == 0 && totalKeys > 0 && targetBytes > 0 && !stats.cancelRequested.load()) {
+        MMC_LOG_INFO("drain: no releasable candidate, drainId=" << stats.id << ", media=" << media
+                                                                << ", totalKeys=" << totalKeys);
     }
     return released;
 }
@@ -4004,7 +4303,9 @@ std::unordered_set<std::string> MmcMetaManager::EvictForDrainRetry(const std::ve
         auto released = ForceEvictForDrain(media, dstByMedia.at(media), targetBytes, stats);
         MMC_LOG_INFO("drain: drainId=" << stats.id << ", round=" << round << ", media=" << media
                                        << ", oomBytes=" << oomBytes << ", targetBytes=" << targetBytes
-                                       << ", releasedKeys=" << released.keys << ", releasedBytes=" << released.bytes);
+                                       << ", releasedKeys=" << released.keys << ", releasedBytes=" << released.bytes
+                                       << ", pinFallback=" << released.pinFallback << ", fallbackKeys="
+                                       << released.fallbackKeys << ", fallbackBytes=" << released.fallbackBytes);
         finalRetry[media] = (released.keys == 0);
         removedKeys.merge(released.removedKeys);
     }
@@ -4275,16 +4576,28 @@ EvictResult MmcMetaManager::DispatchMoveBlob(const std::string &key, const MmcMe
     return EvictResult::MOVE_DOWN;
 }
 
-static bool HasActiveEvictionLease(const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType)
+static bool IsPreferredEvictionSource(const MmcMemBlobPtr &candidate, const MmcMemBlobPtr &current)
 {
-    // Lease state and the eviction decision share the object lock with Alloc/UpdateState.
-    // Released or expired leases do not protect blobs from reclamation.
-    for (const auto &blob : objMeta->GetBlobs()) {
-        if (blob != nullptr && blob->Type() == srcMediaType && blob->UseCount() > 0 && blob->LeaseTimeoutTtlMs() > 0) {
-            return true;
+    if (candidate->State() == READABLE) {
+        return current == nullptr || current->State() != READABLE;
+    }
+    return candidate->State() == ALLOCATED && current == nullptr;
+}
+
+// 调用方持有对象锁。优先选首个可读源副本，允许回收未完成的过期写入，但任何有效源租约都阻止驱逐。
+static MmcMemBlobPtr FindEvictionSource(const MmcMemObjMeta &objMeta, MediaType srcMediaType)
+{
+    MmcMemBlobPtr source;
+    for (const auto &blob : objMeta.GetBlobs()) {
+        if (blob == nullptr || blob->Type() != srcMediaType)
+            continue;
+        if (blob->UseCount() > 0 && blob->LeaseTimeoutTtlMs() > 0)
+            return nullptr;
+        if (IsPreferredEvictionSource(blob, source)) {
+            source = blob;
         }
     }
-    return false;
+    return source;
 }
 
 EvictResult MmcMetaManager::EvictCallBackFunction(const std::string &key, const MmcMemObjMetaPtr &objMeta,
@@ -4298,40 +4611,28 @@ EvictResult MmcMetaManager::EvictCallBackFunction(const std::string &key, const 
     TP_TRACE_BEGIN(TP_MMC_META_EVICT);
 
     std::unique_lock<std::mutex> guard(objMeta->Mutex());
-    if (HasActiveEvictionLease(objMeta, srcMediaType)) {
-        MMC_LOG_DEBUG("Evict skip key=" << key << " from " << srcMediaType << ", active lease");
+    const auto source = FindEvictionSource(*objMeta.Get(), srcMediaType);
+    if (source == nullptr) {
+        MMC_LOG_DEBUG("Evict skip key=" << key << " from " << srcMediaType << ", no eligible source or active lease");
         TP_TRACE_END(TP_MMC_META_EVICT, MMC_OK);
         return EvictResult::FAIL;
     }
 
     MediaType dstMedium = MoveDown(srcMediaType);
-    if (objMeta->KeepSsdOnEvict()) {
-        // LAZY|KEEP_SSD：懒删除意图已兑现。只释放非 SSD 副本，SSD 副本原样保留，
-        // 不再向 SSD 搬运一份新副本；无 SSD 副本时全部释放，容器侧按 REMOVE 处理
-        MmcBlobFilterPtr memFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, MEDIA_SSD, NONE, true);
-        if (memFilter == nullptr) {
-            MMC_LOG_ERROR("Evict keep-ssd key=" << key << ", create filter failed");
-            TP_TRACE_END(TP_MMC_META_EVICT, MMC_MALLOC_FAILED);
-            return EvictResult::FAIL;
-        }
-        objMeta->SetKeepSsdOnEvict(false);
-        EvictResult res = EvictRemoveSrc(key, objMeta, memFilter, dstMedium);
-        MMC_LOG_DEBUG("Evict keep-ssd key=" << key << " from " << srcMediaType << ", free memory only, ssd kept");
-        TP_TRACE_END(TP_MMC_META_EVICT, MMC_OK);
-        return res;
-    }
-    MmcBlobFilterPtr srcFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, srcMediaType, READABLE);
-
-    std::vector<MmcMemBlobDesc> evictBlobs;
-    objMeta->GetBlobsDesc(evictBlobs, srcFilter);
-    if (evictBlobs.empty()) {
+    if (source->State() == ALLOCATED) {
         // ALLOCATED-only blobs (write not finished or WRITE_OK lost) cannot be evicted through the
         // READABLE path; skipping would block LRU eviction for every key.
         MMC_LOG_WARN("Evict ALLOCATED-only key=" << key << " from " << srcMediaType << ", remove unreadable blob");
         TP_TRACE_END(TP_MMC_META_EVICT, MMC_OK);
         return EvictRemoveSrc(key, objMeta, srcMediaType, dstMedium);
     }
-    MmcMetaMetricManager::GetInstance().IncrementEvictCounter(evictBlobs.front().rank_);
+    MmcBlobFilterPtr srcFilter = MmcMakeRef<MmcBlobFilter>(UINT32_MAX, srcMediaType, READABLE);
+    if (srcFilter == nullptr) {
+        MMC_LOG_ERROR("Evict skip key=" << key << " from " << srcMediaType << ", create filter failed");
+        TP_TRACE_END(TP_MMC_META_EVICT, MMC_MALLOC_FAILED);
+        return EvictResult::FAIL;
+    }
+    MmcMetaMetricManager::GetInstance().IncrementEvictCounter(source->Rank());
 
     uint64_t freeSize = globalAllocator_->GetFreeSpace(dstMedium);
     if (freeSize < objMeta->Size()) {
@@ -4404,12 +4705,7 @@ Result MmcMetaManager::RewarmBlob(const std::string &key, const MmcMemObjMetaPtr
         return ret;
     }
     auto rollback = [&](uint32_t rollbackRank) {
-        MmcBlobFilterPtr rbFilter = MmcMakeRef<MmcBlobFilter>(rollbackRank, dstMediaType, NONE);
-        auto blobs = objMeta->DetachBlobs(rbFilter);
-        guard.unlock();
-        objMeta->FinalizeBlobs(key, globalAllocator_, blobs, false);
-        guard.lock();
-        objMeta->NotifyReadable();
+        RollbackRewarmObject(key, objMeta, guard, rollbackRank, dstMediaType, globalAllocator_);
     };
 
     if (metaNetServer_.Get() == nullptr) {
@@ -4441,7 +4737,9 @@ Result MmcMetaManager::RewarmBlob(const std::string &key, const MmcMemObjMetaPtr
     objMeta->NotifyReadable();
     dstBlob = newBlob;
 
+    guard.unlock();
     RewarmFinalize(key, newBlob, dstMediaType, srcDesc.rank_);
+    guard.lock();
 
     return MMC_OK;
 }

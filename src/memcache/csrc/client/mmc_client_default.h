@@ -24,6 +24,7 @@
 #include "mmc_client_local_gva_blob_tracker.h"
 #include "mmc_ubs_io_proxy.h"
 #include "mmc_thread_pool.h"
+#include "mmcache.h"
 #include "mmc_msg_client_meta.h"
 #include "mmc_bandwidth_collector.h"
 
@@ -80,6 +81,26 @@ public:
     Result Remove(const char *key, uint32_t flags);
 
     Result BatchRemove(const std::vector<std::string> &keys, std::vector<Result> &remove_results, uint32_t flags);
+
+    /**
+     * @brief 为各 key 增加 soft pin 引用，重复 key 按输入顺序逐项处理。
+     * @param keys    [in] 按调用顺序排列的对象键，保留重复项
+     * @param results [out] 与输入键一一对应的操作状态
+     * @param ttlMs   [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return 批次状态码；逐键结果写入 results
+     */
+    Result SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results,
+                      uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
+    /**
+     * @brief 发送批量引用更新 RPC，同一批重试复用请求标识，并校验响应条数。
+     * @param op      [in] 增加或减少引用的操作类型
+     * @param keys    [in] 按调用顺序排列的对象键，保留重复项
+     * @param results [out] 与输入键一一对应的操作状态
+     * @param ttlMs   [in] soft pin TTL（毫秒），0 表示永久保护
+     * @return 成功返回 MMC_OK，客户端未初始化、通信失败或响应条数不符时返回错误码
+     */
+    Result BatchSoftPin(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
 
     Result RemoveAll(uint32_t flags);
 

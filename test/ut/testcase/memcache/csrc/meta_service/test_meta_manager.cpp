@@ -11,6 +11,7 @@
 */
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -18,9 +19,11 @@
 #include <utility>
 #include "gtest/gtest.h"
 #include "mmc_meta_manager.h"
+#include "mmc_meta_container_lru.cpp"
 #include "mmc_meta_mgr_proxy.h"
 #include "mmc_meta_service.h"
 #include "mmc_def.h"
+#include "mmc_config_const.h"
 #include "mmc_ref.h"
 
 using namespace testing;
@@ -62,6 +65,115 @@ protected:
     {
         return mgr->globalAllocator_;
     }
+    static constexpr uint32_t kPinRank = 0;
+    static constexpr uint32_t kHealthyRank = 1;
+    static constexpr size_t kRankBlocks = 4;
+    static constexpr uint32_t kTestShardCount = 4;
+    static constexpr size_t kCacheCapacity = 65536;
+    static constexpr uint64_t kFragmentAllocation = SIZE_32K * 2;
+    static void StartTestManager(MmcMetaManagerPtr &mgr, MetaLruType type = MetaLruType::LRU)
+    {
+        constexpr uint64_t ttlMs = 2000;
+        constexpr uint16_t high = 70, low = 60;
+        mgr = MmcMakeRef<MmcMetaManager>(ttlMs, high, low, MmcMetaExtConfig{}, 0, 0, kTestShardCount, type);
+        ASSERT_NE(mgr, nullptr);
+        ASSERT_EQ(mgr->Start(), MMC_OK);
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> mounted;
+        constexpr size_t capacity = kRankBlocks * SIZE_32K;
+        for (auto rank : {kPinRank, kHealthyRank}) {
+            ASSERT_EQ(mgr->Mount({rank, MEDIA_DRAM}, {rank * capacity, capacity}, mounted, false), MMC_OK);
+        }
+    }
+
+    static void WriteReadable(MmcMetaManagerPtr &mgr, const std::string &key, uint32_t rank = kPinRank)
+    {
+        const auto id = GenerateOperateId(rank);
+        const AllocOptions opts{SIZE_32K, 1, MEDIA_DRAM, {rank}, ALLOC_FORCE_BY_RANK};
+        MmcMemMetaDesc desc;
+        ASSERT_EQ(mgr->Alloc(key, opts, id, 0, desc), MMC_OK);
+        ASSERT_EQ(mgr->UpdateState(key, {rank, MEDIA_DRAM}, MMC_WRITE_OK, id), MMC_OK);
+    }
+
+    static void SetupFragmentedPinnedRank0(MmcMetaManagerPtr &mgr)
+    {
+        // Rank 0 contains [pinned, free, ordinary, free]. Release the gap synchronously.
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "healthy", kHealthyRank));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "pinned"));
+        const AllocOptions opts{SIZE_32K, 1, MEDIA_DRAM, {kPinRank}, ALLOC_FORCE_BY_RANK};
+        std::vector<MmcMemBlobPtr> gap;
+        ASSERT_EQ(GlobalAllocator(mgr)->Alloc(opts, gap), MMC_OK);
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "ordinary"));
+        GlobalAllocator(mgr)->Free(gap);
+        EXPECT_EQ(GlobalAllocator(mgr)->GetFragmentedRanks(MEDIA_DRAM, kFragmentAllocation),
+                  std::vector<uint32_t>{kPinRank});
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"pinned"}, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    }
+
+    static void ClassifyFirstKey(MmcMetaManagerPtr &mgr, GetByRankContext &context)
+    {
+        mgr->ClassifyAndGroupMetaKey(0, context);
+    }
+
+    static void SetPinCount(const MmcMemObjMetaPtr &object, uint32_t count)
+    {
+        std::lock_guard<std::mutex> guard(object->Mutex());
+        object->softPinTtlMs_.store(0, std::memory_order_relaxed);
+        object->softPinRefCount_.store(count, std::memory_order_relaxed);
+        object->softPinExpireAtMs_.store(count == 0 ? 0 : kInfiniteSoftPin, std::memory_order_release);
+    }
+    static void SetPinDeadline(const MmcMemObjMetaPtr &object, uint64_t deadline)
+    {
+        std::lock_guard<std::mutex> guard(object->Mutex());
+        object->softPinExpireAtMs_.store(deadline, std::memory_order_release);
+    }
+
+    static void ExpirePinWithoutSweep(MmcMetaManagerPtr &mgr, const std::string &key)
+    {
+        MmcMemObjMetaPtr obj;
+        ASSERT_EQ(MetaContainer(mgr)->Get(key, obj), MMC_OK);
+        SetPinDeadline(obj, SoftPinNowMs());
+        ASSERT_TRUE(obj->IsSoftPinExpired());
+    }
+
+    static std::vector<std::string> EvictByWatermark(MmcMetaManagerPtr &mgr, uint16_t low)
+    {
+        constexpr uint16_t high = 100;
+        std::vector<std::string> evicted;
+        MetaContainer(mgr)->MultiLevelElimination(std::vector<std::pair<uint16_t, uint16_t>>(MEDIA_NONE, {high, low}),
+                                                  {MEDIA_DRAM}, {high}, [&](const auto &key, const auto &, MediaType) {
+                                                      evicted.emplace_back(key);
+                                                      return EvictResult::REMOVE;
+                                                  });
+        return evicted;
+    }
+
+    static void ExpireOldestRequest(MmcMetaManagerPtr &mgr)
+    {
+        std::lock_guard<std::mutex> lock(mgr->softPinCacheMutex_);
+        auto oldest = mgr->softPinCacheOrder_.extract(mgr->softPinCacheOrder_.begin());
+        oldest.key() = 0;
+        mgr->softPinCacheOrder_.insert(std::move(oldest));
+    }
+    static void CheckSoftPinCache(MmcMetaManagerPtr &mgr, uint64_t shortId)
+    {
+        std::unordered_set<std::string> cold;
+        size_t target = 0;
+        EXPECT_FALSE(mgr->GetDefragColdKeys(MEDIA_DRAM, cold, target));
+        std::lock_guard<std::mutex> lock(mgr->softPinCacheMutex_);
+        ASSERT_EQ(mgr->softPinCacheOrder_.begin()->second, shortId);
+        EXPECT_EQ(mgr->softPinStoredResults_, mgr->softPinCache_.at(shortId).keyCount);
+        mgr->PruneSoftPinCacheLocked(mgr->softPinCacheOrder_.begin()->first);
+        EXPECT_EQ(mgr->softPinStoredResults_, 0U);
+        mgr->softPinStoredResults_ = MmcMetaManager::kSoftPinCacheMaxStoredResults;
+    }
+    static size_t RequestCount(MmcMetaManagerPtr &mgr)
+    {
+        std::lock_guard<std::mutex> lock(mgr->softPinCacheMutex_);
+        return mgr->softPinCache_.size();
+    }
+
     static auto &RewarmThreadPool(MmcRef<MmcMetaManager> &mgr)
     {
         return mgr->rewarmThreadPool_;
@@ -137,6 +249,15 @@ protected:
         }
         return blob;
     }
+    static Result ApplyDramRewarm(MmcMetaManagerPtr &mgr, const std::string &key, const MmcMemObjMetaPtr &object,
+                                  const MmcMemBlobPtr &ssd, const MmcMemBlobPtr &dram)
+    {
+        MmcMemMetaDesc meta;
+        std::unique_lock<std::mutex> guard(object->Mutex());
+        return mgr->ApplyRewarm(key, object, ssd, ssd->GetDesc(), dram, {kPinRank, 0, MEDIA_SSD, MEDIA_DRAM}, meta,
+                                false);
+    }
+
     static void RunQueuedRewarm(MmcMetaManagerPtr &mgr, const std::string &key, const MmcMemObjMetaPtr &object)
     {
         constexpr uint32_t rank = 0U;
@@ -1326,6 +1447,7 @@ TEST_F(TestMmcMetaManager, BatchExist)
     metaMng->Stop();
 }
 
+// 批量提升命中键后最冷键应变化，缺失键应返回逐键错误。
 TEST_F(TestMmcMetaManager, BatchPromote)
 {
     MmcLocation loc{0, MEDIA_DRAM};
@@ -1569,6 +1691,22 @@ TEST_F(TestMmcMetaManager, WatermarkEvictsSoleReplicaOnDrainingRankAfterLeaseEnd
         EXPECT_EQ(manager->ExistKey(key), MMC_UNMATCHED_KEY);
         manager->Stop();
     }
+}
+
+// Neither HBM-only nor already-removing DRAM can satisfy a DRAM eviction.
+TEST_F(TestMmcMetaManager, EvictCallbackSkipsAbsentAndRemovingSource)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    for (auto media : {MEDIA_HBM, MEDIA_DRAM}) {
+        auto obj = MmcMakeRef<MmcMemObjMeta>();
+        const auto state = media == MEDIA_DRAM ? REMOVING : READABLE;
+        std::unique_lock<std::mutex> guard(obj->Mutex());
+        ASSERT_EQ(obj->AddBlob(MmcMakeRef<MmcMemBlob>(kPinRank, 0, SIZE_32K, media, state, SIZE_32K)), MMC_OK);
+        guard.unlock();
+        EXPECT_EQ(EvictObject(mgr, "no_source", obj, MEDIA_DRAM), EvictResult::FAIL);
+    }
+    mgr->Stop();
 }
 
 // Abandoned writes remain reclaimable after their leases expire.
@@ -2122,8 +2260,8 @@ TEST_F(TestMmcMetaManager, LazyRemove_SsdOnlyKey_DegradesToFullRemove)
     metaMng->Stop();
 }
 
-// LAZY|KEEP_SSD 同时置位 — 内存层懒删除、SSD 副本保留：
-// 先只标记懒删除（内存仍可访问），淘汰时仅释放内存层，SSD 数据与元数据始终保留
+// LAZY|KEEP_SSD 同时置位 — 内存层对象按普通懒删除与默认淘汰逻辑处理：
+// 先只标记懒删除（内存仍可访问），后续淘汰走普通淘汰逻辑（仅释放本层内存，不删已有 SSD 副本）
 TEST_F(TestMmcMetaManager, RemoveBothFlags_DramSsdKey_MarksLazyAndKeepsSsd)
 {
     MmcLocation dramLoc{0, MEDIA_DRAM};
@@ -2169,17 +2307,15 @@ TEST_F(TestMmcMetaManager, RemoveBothFlags_DramSsdKey_MarksLazyAndKeepsSsd)
     EXPECT_EQ(spyCount.load(), 0u) << "SsdPreFree must not be triggered by the remove request";
     MmcMemObjMetaPtr markedMeta;
     ASSERT_EQ(TestMmcMetaManager::MetaContainer(metaMng)->Get(key, markedMeta), MMC_OK);
-    EXPECT_TRUE(markedMeta->KeepSsdOnEvict()) << "combined flags must mark keep-ssd-on-evict";
 
-    // 手动驱动一次淘汰：只释放内存层，SSD 副本保留（不搬运新副本、不删除原副本）
+    // 手动驱动一次淘汰：走普通淘汰逻辑，释放本层内存且保留已有 SSD 副本
     TestMmcMetaManager::EvictLeastRecentlyUsedDramOnce(metaMng);
     usleep(100000U);
 
     EXPECT_EQ(getDramUsed(), 0u) << "DRAM should be freed by eviction";
-    EXPECT_EQ(spyCount.load(), 0u) << "SSD blob must be kept when KEEP_SSD is set";
+    EXPECT_EQ(spyCount.load(), 0u) << "normal memory eviction must not free existing SSD blob";
     MmcMemObjMetaPtr evictedMeta;
     ASSERT_EQ(TestMmcMetaManager::MetaContainer(metaMng)->Get(key, evictedMeta), MMC_OK);
-    EXPECT_FALSE(evictedMeta->KeepSsdOnEvict()) << "keep-ssd intent is fulfilled once memory is evicted";
     // key 仍以 SSD-only 形式存在：后续普通删除成功并触发一次 SSD 释放
     ASSERT_EQ(metaMng->Remove(key), MMC_OK);
     usleep(100000U);
@@ -3727,6 +3863,965 @@ TEST_F(TestMmcMetaManager, StopWaitsForCoordinatorsAndIndependentDrainWorkers)
     stopped.get();
     EXPECT_EQ(entered.load(), METAMGR_POOL_BASE);
     EXPECT_FALSE(DrainThreadPool(mgr)->Enqueue([]() {}).valid());
+}
+
+// A failed write has only ALLOCATED replicas. Its normal removal path still succeeds.
+TEST_F(TestMmcMetaManager, SoftPinRejectsAllocatedOnlyAndAllowsWriteFailureCleanup)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    const AllocOptions opts{SIZE_32K, 1, MEDIA_DRAM, {kPinRank}, ALLOC_FORCE_BY_RANK};
+    const auto id = GenerateOperateId(kPinRank);
+    MmcMemMetaDesc desc;
+    ASSERT_EQ(mgr->Alloc("writing", opts, id, 0, desc), MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"missing", "writing"}, results), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OBJECT_NOT_EXISTS, MMC_UNMATCHED_STATE}));
+    EXPECT_EQ(mgr->UpdateState("writing", {kPinRank, MEDIA_DRAM}, MMC_WRITE_FAIL, id), MMC_OK);
+    MmcMemObjMetaPtr missing;
+    EXPECT_EQ(MetaContainer(mgr)->Get("writing", missing), MMC_UNMATCHED_KEY);
+    mgr->Stop();
+}
+
+// Exercise exact deadline and half-TTL boundaries with a synthetic monotonic clock.
+TEST_F(TestMmcMetaManager, SoftPinDeadlineAndMixedTtl)
+{
+    MmcMemObjMeta object;
+    constexpr uint64_t start = 1000, ttl = 100, shortTtl = ttl / 2;
+    std::lock_guard<std::mutex> guard(object.Mutex());
+    ASSERT_EQ(object.AddSoftPinRef(start, ttl), MMC_OK);
+    object.TouchSoftPin(start + shortTtl);
+    EXPECT_FALSE(object.IsSoftPinned(start + ttl));
+    object.TouchSoftPin(start + shortTtl + 1);
+    const auto renewed = start + shortTtl + 1 + ttl;
+    ASSERT_TRUE(object.IsSoftPinned(renewed - 1));
+    ASSERT_EQ(object.AddSoftPinRef(start + ttl, shortTtl), MMC_OK);
+    EXPECT_EQ(object.SoftPinRefCount(), 2U);
+    object.TouchSoftPin(renewed - 1);
+    const auto deadline = renewed - 1 + ttl;
+    EXPECT_TRUE(object.IsSoftPinned(deadline - 1));
+    object.TouchSoftPin(deadline);
+    ASSERT_TRUE(object.IsSoftPinExpired(deadline));
+    ASSERT_EQ(object.AddSoftPinRef(deadline, shortTtl), MMC_OK);
+    EXPECT_EQ(object.SoftPinRefCount(), 1U);
+    EXPECT_FALSE(object.DecSoftPinRef(deadline + shortTtl));
+    EXPECT_EQ(object.SoftPinRefCount(), 0U);
+
+    for (const auto firstTtl : {uint64_t{0}, ttl}) {
+        ASSERT_EQ(object.AddSoftPinRef(start, firstTtl), MMC_OK);
+        ASSERT_EQ(object.AddSoftPinRef(start, firstTtl == 0 ? ttl : 0), MMC_OK);
+        EXPECT_TRUE(object.IsSoftPinned(UINT64_MAX));
+        EXPECT_FALSE(object.ClearExpiredSoftPin(UINT64_MAX));
+        EXPECT_TRUE(object.DecSoftPinRef(UINT64_MAX));
+        EXPECT_TRUE(object.IsSoftPinned(UINT64_MAX));
+        EXPECT_TRUE(object.DecSoftPinRef(UINT64_MAX));
+    }
+    constexpr uint64_t oddTtl = 3;
+    ASSERT_EQ(object.AddSoftPinRef(start, oddTtl), MMC_OK);
+    object.TouchSoftPin(start + oddTtl - 1);
+    EXPECT_TRUE(object.IsSoftPinned(start + oddTtl));
+    ASSERT_EQ(object.AddSoftPinRef(UINT64_MAX - ttl, ttl), MMC_OK);
+    EXPECT_TRUE(object.IsSoftPinExpired(UINT64_MAX - 1));
+}
+
+TEST_F(TestMmcMetaManager, SoftPinPublicationSentinelsAndFiniteSaturation)
+{
+    constexpr auto infinite = std::numeric_limits<uint64_t>::max();
+    constexpr auto lastFinite = infinite - 1;
+    MmcMemObjMeta obj;
+    EXPECT_EQ(obj.SoftPinExpireAtMs(), 0U);
+    EXPECT_FALSE(obj.IsSoftPinned(0));
+    EXPECT_FALSE(obj.IsSoftPinExpired(infinite));
+
+    ASSERT_EQ(obj.AddSoftPinRef(0, 1), MMC_OK);
+    EXPECT_EQ(obj.SoftPinExpireAtMs(), 1U);
+    EXPECT_TRUE(obj.IsSoftPinned(0));
+    EXPECT_TRUE(obj.IsSoftPinExpired(1));
+    ASSERT_TRUE(obj.ClearExpiredSoftPin(1));
+
+    ASSERT_EQ(obj.AddSoftPinRef(0, 0), MMC_OK);
+    EXPECT_EQ(obj.SoftPinExpireAtMs(), infinite);
+    EXPECT_TRUE(obj.IsSoftPinned(infinite));
+    EXPECT_FALSE(obj.IsSoftPinExpired(infinite));
+    ASSERT_TRUE(obj.DecSoftPinRef(infinite));
+
+    ASSERT_EQ(obj.AddSoftPinRef(lastFinite - 20, 16), MMC_OK);
+    obj.TouchSoftPin(lastFinite - 6);
+    EXPECT_EQ(obj.SoftPinExpireAtMs(), lastFinite);
+    ASSERT_EQ(obj.AddSoftPinRef(lastFinite - 5, infinite), MMC_OK);
+    EXPECT_TRUE(obj.IsSoftPinned(lastFinite - 1));
+    EXPECT_TRUE(obj.IsSoftPinExpired(lastFinite));
+    EXPECT_FALSE(obj.IsSoftPinned(infinite));
+    ASSERT_TRUE(obj.ClearExpiredSoftPin(lastFinite));
+    obj.TouchSoftPin(lastFinite - 1);
+    EXPECT_EQ(obj.SoftPinExpireAtMs(), 0U);
+}
+
+// Either order of a short add and a touch must retain the longer deadline.
+// A concurrent decrease to zero must win over a touch using the old reference.
+TEST_F(TestMmcMetaManager, SoftPinTouchRacesWithAddAndClear)
+{
+    MmcMemObjMeta obj;
+    auto raceTouch = [&](uint64_t now, auto update) {
+        std::promise<void> ready;
+        std::atomic<bool> start{false};
+        std::thread reader([&] {
+            ready.set_value();
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            obj.TouchSoftPin(now);
+        });
+        ready.get_future().wait();
+        start.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(obj.Mutex());
+            update();
+        }
+        reader.join();
+    };
+
+    for (size_t i = 0; i < 32; ++i) {
+        ASSERT_EQ(obj.AddSoftPinRef(100, 100), MMC_OK);
+        raceTouch(175, [&] { EXPECT_EQ(obj.AddSoftPinRef(120, 10), MMC_OK); });
+        EXPECT_EQ(obj.SoftPinExpireAtMs(), 275U);
+        EXPECT_EQ(obj.SoftPinRefCount(), 2U);
+        ASSERT_TRUE(obj.DecSoftPinRef(180));
+        raceTouch(250, [&] { EXPECT_TRUE(obj.DecSoftPinRef(250)); });
+        ASSERT_EQ(obj.SoftPinExpireAtMs(), 0U);
+        ASSERT_EQ(obj.SoftPinRefCount(), 0U);
+    }
+}
+
+TEST_F(TestMmcMetaManager, SoftPinFinitePublicationNeverLooksPermanent)
+{
+    MmcMemObjMeta obj;
+    constexpr auto infinite = std::numeric_limits<uint64_t>::max();
+    std::atomic<bool> started{false}, done{false};
+    auto observe = std::async(std::launch::async, [&] {
+        bool sawPermanent = false;
+        do {
+            sawPermanent |= obj.IsSoftPinned(infinite);
+            started.store(true, std::memory_order_release);
+        } while (!done.load(std::memory_order_acquire));
+        return sawPermanent;
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    for (size_t i = 0; i < 4096; ++i) {
+        std::lock_guard<std::mutex> guard(obj.Mutex());
+        EXPECT_EQ(obj.AddSoftPinRef(10, 20), MMC_OK);
+        EXPECT_TRUE(obj.DecSoftPinRef(10));
+    }
+    done.store(true, std::memory_order_release);
+    EXPECT_FALSE(observe.get());
+}
+
+// On both LRUs, unswept pins must not hide a lazy key or survive KEEP_SSD and DRAM rewarm.
+TEST_F(TestMmcMetaManager, ExpiredPinLazyRemoveAndKeepSsd)
+{
+    const std::string key = "tiered";
+    const std::vector<std::string> cold{key, "ordinary"}, warm{"ordinary", key};
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "ordinary"));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+        const auto &container = MetaContainer(mgr);
+        MmcMemObjMetaPtr obj;
+        ASSERT_EQ(container->Get(key, obj), MMC_OK);
+        ASSERT_EQ(mgr->AddSsdBlob(key, {kPinRank, 0, SIZE_32K, MEDIA_SSD, READABLE, 0}), MMC_OK);
+        for (auto flag : {MMC_REMOVE_FLAG_LAZY, MMC_REMOVE_FLAG_KEEP_SSD}) {
+            std::vector<Result> results;
+            ASSERT_EQ(mgr->SoftPinAdd({key}, results), MMC_OK);
+            ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+            ASSERT_NO_FATAL_FAILURE(ExpirePinWithoutSweep(mgr, key));
+            ASSERT_EQ(mgr->Remove(key, flag), MMC_OK);
+            EXPECT_EQ(obj->SoftPinRefCount(), 0U);
+            if (flag == MMC_REMOVE_FLAG_LAZY)
+                EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, cold.size()), cold);
+        }
+        ASSERT_EQ(container->GetMediaType(key), MEDIA_NONE);
+        CoordinatorThreadPool(mgr)->Destroy(); // Drain the queued DRAM removal before rewarming.
+        std::unique_lock<std::mutex> guard(obj->Mutex());
+        ASSERT_EQ(obj->GetBlobType(), MEDIA_SSD);
+        const auto ssd = std::as_const(*obj.Get()).GetBlobs().front();
+        ASSERT_EQ(ssd->UpdateState(key, kPinRank, 0, MMC_READ_START), MMC_OK);
+        auto dram = AddRewarmTestBlob(mgr, key, obj, MEDIA_DRAM, ALLOCATED);
+        guard.unlock();
+        ASSERT_NE(dram, nullptr);
+        ASSERT_EQ(ApplyDramRewarm(mgr, key, obj, ssd, dram), MMC_OK);
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, warm.size()), warm);
+        mgr->Stop();
+    }
+}
+
+// A sweep restores only the expired key to ordinary watermark eviction, in either LRU.
+TEST_F(TestMmcMetaManager, SoftPinPeriodicExpiryAndWatermark)
+{
+    constexpr uint64_t ttlMs = 100;
+    constexpr uint16_t high = 100, low = 50;
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        const auto &container = MetaContainer(mgr);
+        std::vector<Result> results;
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "anchor"));
+        ASSERT_EQ(mgr->SoftPinAdd({"anchor"}, results, 0, 0), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "cold"));
+        ASSERT_EQ(mgr->SoftPinAdd({"cold"}, results, 0, ttlMs), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+        MmcMemObjMetaPtr cold;
+        ASSERT_EQ(container->Get("cold", cold), MMC_OK);
+        SetPinDeadline(cold, SoftPinNowMs());
+        ASSERT_FALSE(cold->IsSoftPinned());
+        ASSERT_EQ(mgr->ExpireSoftPins(), 1U);
+        ASSERT_EQ(mgr->ExpireSoftPins(), 0U);
+        EXPECT_EQ(cold->SoftPinRefCount(), 0U);
+        bool fallback = true;
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, 2, &fallback), std::vector<std::string>{"cold"});
+        EXPECT_FALSE(fallback);
+        std::vector<std::string> evicted;
+        container->MultiLevelElimination(std::vector<std::pair<uint16_t, uint16_t>>(MEDIA_NONE, {high, low}),
+                                         {MEDIA_DRAM}, {high}, [&](const auto &key, const auto &, MediaType) {
+                                             evicted.emplace_back(key);
+                                             return EvictResult::REMOVE;
+                                         });
+        EXPECT_EQ(evicted, std::vector<std::string>{"cold"});
+        EXPECT_EQ(container->GetKeyCount(), 1U);
+        mgr->Stop();
+    }
+}
+
+// Fallback examines one candidate per shard at count one. A larger window ranks expired pins before live pins.
+TEST_F(TestMmcMetaManager, SoftPinUnsweptExpiryPrecedesLiveFallback)
+{
+    const std::string cold = "cold";
+    // Sharded LRU uses the high bits of the hash. Choose anchors on both sides of the per-shard merge.
+    const auto shard = [](const std::string &key) {
+        constexpr uint64_t shardSpan = UINT64_MAX / kTestShardCount + 1;
+        return std::hash<std::string>{}(key) / shardSpan;
+    };
+    std::string sameShardAnchor, otherShardAnchor;
+    constexpr size_t keySearchLimit = 256;
+    for (size_t i = 0; i < keySearchLimit && (sameShardAnchor.empty() || otherShardAnchor.empty()); ++i) {
+        const auto key = "anchor_" + std::to_string(i);
+        if (shard(key) == shard(cold)) {
+            sameShardAnchor = key;
+        } else {
+            otherShardAnchor = key;
+        }
+    }
+    ASSERT_FALSE(sameShardAnchor.empty());
+    ASSERT_FALSE(otherShardAnchor.empty());
+    const std::vector<std::string> pins{sameShardAnchor, otherShardAnchor, cold};
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        const auto &container = MetaContainer(mgr);
+        for (const auto &key : pins) {
+            ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+        }
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd(pins, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>(pins.size(), MMC_OK));
+        ASSERT_NO_FATAL_FAILURE(ExpirePinWithoutSweep(mgr, cold));
+
+        std::atomic<size_t> pinChecks{0};
+        container->SetIsPinnedFunc([&pinChecks](const MmcMemObjMetaPtr &obj) {
+            pinChecks.fetch_add(1, std::memory_order_relaxed);
+            return obj->IsSoftPinned();
+        });
+        size_t firstLive = 0;
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, 1, nullptr, {kPinRank}, true, &firstLive),
+                  std::vector<std::string>{sameShardAnchor});
+        EXPECT_EQ(firstLive, 0U);
+        const size_t nonemptyShards = type == MetaLruType::LRU ? 1 : 2;
+        EXPECT_LE(pinChecks.load(), nonemptyShards);
+        container->SetIsPinnedFunc([](const MmcMemObjMetaPtr &obj) { return obj->IsSoftPinned(); });
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, pins.size(), nullptr, {kPinRank}, true, &firstLive),
+                  (std::vector<std::string>{cold, sameShardAnchor, otherShardAnchor}));
+        EXPECT_EQ(firstLive, 1U);
+        constexpr uint16_t low = 50; // Reclaim one of three objects.
+        EXPECT_EQ(EvictByWatermark(mgr, low), std::vector<std::string>{cold});
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, pins.size()),
+                  (std::vector<std::string>{sameShardAnchor, otherShardAnchor}));
+        mgr->Stop();
+    }
+}
+
+// When every pin has expired before the sweep, both lookup and watermark eviction can reach the full LRU.
+TEST_F(TestMmcMetaManager, SoftPinAllUnsweptExpiryRemainsEvictable)
+{
+    const std::vector<std::string> pins{"cold_first", "cold_second"};
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        for (const auto &key : pins) {
+            ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+        }
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd(pins, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>(pins.size(), MMC_OK));
+        for (const auto &key : pins) {
+            ASSERT_NO_FATAL_FAILURE(ExpirePinWithoutSweep(mgr, key));
+        }
+
+        EXPECT_EQ(MetaContainer(mgr)->GetEvictCandidateKeys(MEDIA_DRAM, pins.size()), pins);
+        EXPECT_EQ(EvictByWatermark(mgr, 0), pins);
+        EXPECT_EQ(MetaContainer(mgr)->GetKeyCount(), 0U);
+        mgr->Stop();
+    }
+}
+
+// SoftPinAdd restarts an expired pin at one. SoftPinDec restores ordinary membership even on UNMATCHED_STATE.
+// Hard remove succeeds immediately at the deadline without waiting for a sweep.
+TEST_F(TestMmcMetaManager, SoftPinExpiryDuringMutation)
+{
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "key"));
+        MmcMemObjMetaPtr obj;
+        ASSERT_EQ(MetaContainer(mgr)->Get("key", obj), MMC_OK);
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"key", "key"}, results), MMC_OK);
+        ASSERT_EQ(obj->SoftPinRefCount(), 2U);
+        SetPinDeadline(obj, SoftPinNowMs());
+        ASSERT_EQ(mgr->SoftPinAdd({"key"}, results), MMC_OK);
+        ASSERT_EQ(obj->SoftPinRefCount(), 1U);
+        SetPinDeadline(obj, SoftPinNowMs());
+        ASSERT_EQ(mgr->SoftPinDec({"key"}, results), MMC_OK);
+        EXPECT_EQ(results, std::vector<Result>{MMC_UNMATCHED_STATE});
+        EXPECT_EQ(obj->SoftPinRefCount(), 0U);
+        bool fallback = true;
+        EXPECT_EQ(MetaContainer(mgr)->GetEvictCandidateKeys(MEDIA_DRAM, 1, &fallback), std::vector<std::string>{"key"});
+        EXPECT_FALSE(fallback);
+        ASSERT_EQ(mgr->SoftPinAdd({"key"}, results), MMC_OK);
+        SetPinDeadline(obj, SoftPinNowMs());
+        EXPECT_EQ(mgr->Remove("key"), MMC_OK);
+        EXPECT_EQ(mgr->ExpireSoftPins(), 0U);
+        mgr->Stop();
+    }
+}
+
+// 两种 LRU 混合提升懒删除、有效和过期保护键时，应复活懒删除键、续期有效保护并恢复过期键的淘汰资格。
+TEST_F(TestMmcMetaManager, SoftPinBatchPromoteRestoresCandidates)
+{
+    for (auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        for (const auto &key : {"lazy", "live", "expired", "cold"}) {
+            ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+        }
+        auto &container = MetaContainer(mgr);
+        ASSERT_EQ(container->Demote("lazy"), MMC_OK);
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"live", "expired"}, results), MMC_OK);
+        ASSERT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+        MmcMemObjMetaPtr live, expired;
+        ASSERT_EQ(container->Get("live", live), MMC_OK);
+        ASSERT_EQ(container->Get("expired", expired), MMC_OK);
+        constexpr auto remainingMs = DEFAULT_SOFT_PIN_TTL_MS / 4;
+        const auto deadline = SoftPinNowMs() + remainingMs;
+        SetPinDeadline(live, deadline);
+        SetPinDeadline(expired, SoftPinNowMs());
+
+        ASSERT_EQ(mgr->BatchPromote({"expired", "live", "missing", "lazy", "live"}, results), MMC_OK);
+        EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK, MMC_UNMATCHED_KEY, MMC_OK, MMC_OK}));
+        EXPECT_GT(live->SoftPinExpireAtMs(), deadline);
+        EXPECT_EQ(live->SoftPinRefCount(), 1U);
+        EXPECT_EQ(expired->SoftPinRefCount(), 0U);
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, kRankBlocks),
+                  (std::vector<std::string>{"cold", "expired", "lazy"}));
+        mgr->Stop();
+    }
+}
+
+// 批量查询后旧对象已被清空并同名重建，复查应返回新对象的可读副本并续期其保护。
+TEST_F(TestMmcMetaManager, SoftPinBatchReadRenewsReplacement)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    const std::vector<std::string> keys{"replaced"};
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, keys.front()));
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    MmcMemObjMetaPtr fresh;
+    ASSERT_EQ(MetaContainer(mgr)->Get(keys.front(), fresh), MMC_OK);
+    constexpr auto remainingMs = DEFAULT_SOFT_PIN_TTL_MS / 4;
+    const auto deadline = SoftPinNowMs() + remainingMs;
+    SetPinDeadline(fresh, deadline);
+    std::vector<MmcMemMetaDesc> metas(keys.size());
+    GetByRankContext context(keys, GenerateOperateId(kPinRank), metas, {});
+    context.objs.front() = MmcMakeRef<MmcMemObjMeta>();
+    ClassifyFirstKey(mgr, context);
+    EXPECT_EQ(context.objs.front(), fresh);
+    EXPECT_EQ(metas.front().numBlobs_, 1U);
+    EXPECT_GT(fresh->SoftPinExpireAtMs(), deadline);
+    mgr->Stop();
+}
+
+// Single and batch access renew a live pin past its old deadline and clear an expired pin on access.
+TEST_F(TestMmcMetaManager, SoftPinHotGetExistAndBatchExist)
+{
+    for (const auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        std::vector<Result> results;
+        for (const std::string key : {"get", "exist", "batch"}) {
+            SCOPED_TRACE(key);
+            ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+            MmcMemObjMetaPtr obj;
+            ASSERT_EQ(MetaContainer(mgr)->Get(key, obj), MMC_OK);
+            ASSERT_EQ(mgr->SoftPinAdd({key}, results), MMC_OK);
+            ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+            auto access = [&] {
+                if (key == "get") {
+                    MmcMemMetaDesc desc;
+                    return mgr->Get(key, GenerateOperateId(kPinRank), nullptr, desc);
+                }
+                if (key == "exist") {
+                    return mgr->ExistKey(key);
+                }
+                return mgr->BatchExist({key}, results);
+            };
+            const auto originalDeadline = SoftPinNowMs() + DEFAULT_SOFT_PIN_TTL_MS / 4;
+            SetPinDeadline(obj, originalDeadline);
+            ASSERT_EQ(access(), MMC_OK);
+            EXPECT_TRUE(obj->IsSoftPinned(originalDeadline));
+            SetPinDeadline(obj, SoftPinNowMs());
+            ASSERT_EQ(access(), MMC_OK);
+            EXPECT_FALSE(obj->IsSoftPinned());
+            EXPECT_EQ(obj->SoftPinRefCount(), 0U);
+            bool fallback = true;
+            const auto keys = MetaContainer(mgr)->GetEvictCandidateKeys(MEDIA_DRAM, kRankBlocks, &fallback);
+            EXPECT_FALSE(fallback);
+            EXPECT_NE(std::find(keys.begin(), keys.end(), key), keys.end());
+        }
+        mgr->Stop();
+    }
+}
+
+// All remove flags preserve pinned replicas and eviction order. BatchRemove still processes ordinary keys.
+TEST_F(TestMmcMetaManager, SoftPinRefCountAndRemoveFlags)
+{
+    auto proxy = MmcMakeRef<MmcMetaMgrProxy>(MetaNetServerPtr{});
+    constexpr uint64_t ttlMs = 2000;
+    ASSERT_EQ(proxy->Start(ttlMs, 70, 60), MMC_OK);
+    auto mgr = proxy->GetMetaManager();
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> mounted;
+    ASSERT_EQ(mgr->Mount({kPinRank, MEDIA_DRAM}, {0, 16 * SIZE_32K}, mounted, false), MMC_OK);
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "key"));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "anchor"));
+    ASSERT_EQ(mgr->AddSsdBlob("key", {kPinRank, 0, SIZE_32K, MEDIA_SSD, READABLE, 0}), MMC_OK);
+    MmcMemObjMetaPtr obj;
+    ASSERT_EQ(MetaContainer(mgr)->Get("key", obj), MMC_OK);
+    const auto replicas = obj->GetBlobs();
+    ASSERT_EQ(replicas.size(), 2U);
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"key", "missing", "key"}, results), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OBJECT_NOT_EXISTS, MMC_OK}));
+    EXPECT_EQ(obj->SoftPinRefCount(), 2U);
+    ASSERT_EQ(mgr->SoftPinAdd({"anchor"}, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    auto pinnedOrder = [&] { return MetaContainer(mgr)->GetEvictCandidateKeys(MEDIA_DRAM, 2, nullptr, {}, true); };
+    const std::vector<std::string> expectedOrder{"key", "anchor"};
+    ASSERT_EQ(pinnedOrder(), expectedOrder);
+    EXPECT_EQ(mgr->Remove("key", ~uint32_t{0}), MMC_INVALID_PARAM);
+    const std::vector<uint32_t> flags{0, MMC_REMOVE_FLAG_LAZY, MMC_REMOVE_FLAG_KEEP_SSD,
+                                      MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD};
+    for (const auto flag : flags) {
+        SCOPED_TRACE(flag);
+        EXPECT_EQ(mgr->Remove("key", flag), MMC_OBJECT_SOFT_PINNED);
+        const auto ordinary = "ordinary_" + std::to_string(flag);
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, ordinary));
+        BatchRemoveResponse response;
+        ASSERT_EQ(proxy->BatchRemove(BatchRemoveRequest({"key", ordinary}, flag), response), MMC_OK);
+        EXPECT_EQ(response.results_, (std::vector<Result>{MMC_OBJECT_SOFT_PINNED, MMC_OK}));
+        MmcMemObjMetaPtr victim;
+        if (flag & MMC_REMOVE_FLAG_LAZY) {
+            ASSERT_EQ(MetaContainer(mgr)->Get(ordinary, victim), MMC_OK);
+            ASSERT_EQ(mgr->Remove(ordinary), MMC_OK);
+        } else {
+            EXPECT_EQ(MetaContainer(mgr)->Get(ordinary, victim), MMC_UNMATCHED_KEY);
+        }
+        EXPECT_EQ(pinnedOrder(), expectedOrder);
+        EXPECT_EQ(obj->GetBlobs(), replicas);
+        EXPECT_EQ(MetaContainer(mgr)->GetMediaType("key"), MEDIA_DRAM);
+        EXPECT_EQ(obj->SoftPinRefCount(), 2U);
+    }
+    ASSERT_EQ(mgr->SoftPinDec({"key"}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+    EXPECT_EQ(mgr->Remove("key"), MMC_OBJECT_SOFT_PINNED);
+    ASSERT_EQ(mgr->SoftPinDec({"key", "key", "missing"}, results), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_UNMATCHED_STATE, MMC_OBJECT_NOT_EXISTS}));
+    EXPECT_FALSE(obj->IsSoftPinned());
+    EXPECT_EQ(mgr->Remove("key"), MMC_OK);
+    mgr->Stop();
+}
+
+// A subsequent pin cancels lazy-remove priority (including LAZY|KEEP_SSD) and revives the key.
+TEST_F(TestMmcMetaManager, SoftPinAddRevivesLazyKeepSsd)
+{
+    for (auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "cold"));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "revived"));
+        MmcMemObjMetaPtr object;
+        auto &container = MetaContainer(mgr);
+        ASSERT_EQ(container->Get("revived", object), MMC_OK);
+        ASSERT_EQ(mgr->Remove("revived", MMC_REMOVE_FLAG_LAZY), MMC_OK);
+        ASSERT_EQ(mgr->Remove("revived", MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD), MMC_OK);
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, 2), (std::vector<std::string>{"revived", "cold"}));
+
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"revived"}, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+        ASSERT_EQ(mgr->SoftPinDec({"revived"}, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+        EXPECT_EQ(container->GetEvictCandidateKeys(MEDIA_DRAM, 2), (std::vector<std::string>{"cold", "revived"}));
+        EvictLeastRecentlyUsedDramOnce(mgr);
+        EXPECT_EQ(mgr->ExistKey("revived"), MMC_UNMATCHED_KEY);
+        mgr->Stop();
+    }
+}
+
+// Deliver a pin after TryLazyRemove's preliminary check and before the real LRU demotion acquires its locks.
+TEST_F(TestMmcMetaManager, SoftPinWinsDuringLazyKeepSsdRemove)
+{
+    using Lru = MmcMetaContainerLRU<std::string_view, MmcMemObjMetaPtr>;
+    struct PinBeforeDemote : Lru {
+        using Lru::Lru;
+        std::function<void()> pin;
+        Result DemoteIfMatch(const std::string_view &key, const MmcMemObjMetaPtr &expected) override
+        {
+            pin();
+            EXPECT_TRUE(expected->IsSoftPinned());
+            return Lru::DemoteIfMatch(key, expected);
+        }
+    };
+    auto mgr = MmcMakeRef<MmcMetaManager>(0, 70, 60);
+    auto container = MmcMakeRef<PinBeforeDemote>([](const auto &) { return MEDIA_DRAM; });
+    MetaContainer(mgr) = container.Get();
+    container->SetIsPinnedFunc([](const auto &obj) { return obj->IsSoftPinned(); });
+    auto object = MmcMakeRef<MmcMemObjMeta>();
+    object->SetKey("race");
+    ASSERT_EQ(object->AddBlob(MmcMakeRef<MmcMemBlob>(kPinRank, 0, SIZE_32K, MEDIA_DRAM, READABLE, SIZE_32K)), MMC_OK);
+    ASSERT_EQ(container->Insert(object->Key(), object), MMC_OK);
+    container->pin = [&] {
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"race"}, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    };
+    EXPECT_EQ(mgr->Remove("race", MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD), MMC_OBJECT_SOFT_PINNED);
+    EXPECT_EQ(object->SoftPinRefCount(), 1U);
+    EXPECT_EQ(container->GetMediaType("race"), MEDIA_DRAM);
+}
+
+// Saturation leaves the count intact. RemoveAll clears the container even at maximum count.
+TEST_F(TestMmcMetaManager, SoftPinOverflowAndRemoveAll)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "full"));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(mgr)->Get("full", object), MMC_OK);
+    ASSERT_EQ(MetaContainer(mgr)->UpdateIfMatch("full", object,
+                                                [](const auto &value) {
+                                                    SetPinCount(value, UINT32_MAX - 1);
+                                                    return MMC_OK;
+                                                }),
+              MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"full", "full"}, results), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_ERROR}));
+    EXPECT_EQ(object->SoftPinRefCount(), UINT32_MAX);
+    ASSERT_EQ(mgr->RemoveAll(), MMC_OK);
+    EXPECT_EQ(MetaContainer(mgr)->GetKeyCount(), 0U);
+    mgr->Stop();
+}
+
+// Check the live replica set as well as the LRU tier. An outstanding reference survives SSD parking.
+TEST_F(TestMmcMetaManager, SoftPinReadabilityAndDecOnSsd)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "tiered"));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(mgr)->Get("tiered", object), MMC_OK);
+    auto ssd = MmcMakeRef<MmcMemBlob>(kPinRank, 0, SIZE_32K, MEDIA_SSD, READABLE, 0);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"tiered"}, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    EXPECT_EQ(mgr->Remove("tiered", MMC_REMOVE_FLAG_KEEP_SSD), MMC_OBJECT_SOFT_PINNED);
+    const auto filter = MmcMakeRef<MmcBlobFilter>(kPinRank, MEDIA_DRAM, READABLE);
+    std::vector<MmcMemBlobPtr> removed;
+    {
+        std::lock_guard<std::mutex> lock(object->Mutex());
+        removed = object->DetachBlobs(filter);
+    }
+    ASSERT_EQ(removed.size(), 1U);
+    object->FinalizeBlobs("tiered", GlobalAllocator(mgr), removed, false);
+    ASSERT_EQ(mgr->SoftPinAdd({"tiered"}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_UNMATCHED_STATE});
+    ASSERT_EQ(MetaContainer(mgr)->RemoveFromLru("tiered", MEDIA_DRAM), MMC_OK);
+    ASSERT_EQ(mgr->SoftPinAdd({"tiered"}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_UNMATCHED_STATE});
+    ASSERT_EQ(mgr->SoftPinDec({"tiered"}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+    EXPECT_EQ(object->SoftPinRefCount(), 0U);
+    mgr->Stop();
+}
+
+// Rewarm must release the object mutex before InsertLru checks pin state under the container locks.
+TEST_F(TestMmcMetaManager, SoftPinRewarmUnlocksObjectAtLruInsertion)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    const std::string key = "rewarm_lock_order";
+    auto object = MmcMakeRef<MmcMemObjMeta>();
+    object->SetKey(key);
+    auto ssd = MmcMakeRef<MmcMemBlob>(kPinRank, 0, SIZE_32K, MEDIA_SSD, READABLE, 0);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+    ASSERT_EQ(MetaContainer(mgr)->Insert(object->Key(), object), MMC_OK);
+    ASSERT_EQ(ssd->UpdateState(key, kPinRank, 0, MMC_READ_START), MMC_OK);
+    auto dram = AddRewarmTestBlob(mgr, key, object, MEDIA_DRAM, ALLOCATED);
+    ASSERT_NE(dram, nullptr);
+
+    bool checked = false;
+    MetaContainer(mgr)->SetIsPinnedFunc([&checked](const MmcMemObjMetaPtr &current) {
+        checked = true;
+        // Probe from a different thread so a regression fails without relocking a mutex owned by this thread.
+        EXPECT_TRUE(std::async(std::launch::async, [current] {
+                        std::unique_lock<std::mutex> lock(current->Mutex(), std::try_to_lock);
+                        return lock.owns_lock();
+                    }).get());
+        return current->IsSoftPinned();
+    });
+    EXPECT_EQ(ApplyDramRewarm(mgr, key, object, ssd, dram), MMC_OK);
+    EXPECT_TRUE(checked);
+    EXPECT_EQ(MetaContainer(mgr)->GetMediaType(key), MEDIA_DRAM);
+    mgr->Stop();
+}
+
+// Removing the last SSD replica of a pinned object must free the key for a new allocation.
+TEST_F(TestMmcMetaManager, SoftPinLastSsdRemovalAllowsKeyReuse)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    const std::string key = "pinned_ssd";
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(mgr)->Get(key, object), MMC_OK);
+    auto ssd = MmcMakeRef<MmcMemBlob>(kPinRank, 0, SIZE_32K, MEDIA_SSD, READABLE, 0);
+    ASSERT_EQ(object->AddBlob(ssd), MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({key}, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    ASSERT_EQ(ForceEvictForFragmentation(mgr, MEDIA_DRAM, {kPinRank}, kFragmentAllocation), 1U);
+    ASSERT_EQ(object->NumBlobs(), 1U);
+    ASSERT_EQ(object->SoftPinRefCount(), 1U);
+
+    EXPECT_EQ(mgr->RemoveSsdBlob(key, kPinRank), MMC_OK);
+    EXPECT_EQ(object->NumBlobs(), 0U);
+    MmcMemObjMetaPtr found;
+    EXPECT_EQ(MetaContainer(mgr)->Get(key, found), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(mgr->ExistKey(key), MMC_UNMATCHED_KEY);
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+    mgr->Stop();
+}
+
+// Drain uses ordinary replicas on draining and destination ranks before pinned fallback, even with colder off-rank keys.
+TEST_F(TestMmcMetaManager, SoftPinDrainPrefersUnpinnedTargetsBeforeFallback)
+{
+    constexpr uint32_t drainingRank = 2;
+    constexpr uint64_t capacity = kRankBlocks * SIZE_32K;
+    for (auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        std::vector<std::pair<std::string, MmcMemBlobDesc>> mounted;
+        ASSERT_EQ(mgr->Mount({drainingRank, MEDIA_DRAM}, {drainingRank * capacity, capacity}, mounted, false), MMC_OK);
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "unrelated", kHealthyRank));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "pinned", kPinRank));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "source", drainingRank));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "destination", kPinRank));
+        std::vector<Result> results;
+        ASSERT_EQ(mgr->SoftPinAdd({"pinned"}, results), MMC_OK);
+        ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+        GlobalAllocator(mgr)->StartDraining({drainingRank});
+
+        const auto first = EvictDramForDrain(mgr, SIZE_32K);
+        EXPECT_EQ(first.bytes, SIZE_32K);
+        EXPECT_EQ(mgr->ExistKey("source"), MMC_UNMATCHED_KEY);
+        EXPECT_EQ(mgr->ExistKey("pinned"), MMC_OK);
+
+        const auto rest = EvictDramForDrain(mgr, 2 * SIZE_32K);
+        EXPECT_EQ(rest.bytes, 2 * SIZE_32K);
+        EXPECT_EQ(rest.keys, 2U);
+        EXPECT_EQ(mgr->ExistKey("destination"), MMC_UNMATCHED_KEY);
+        EXPECT_EQ(mgr->ExistKey("pinned"), MMC_UNMATCHED_KEY);
+        EXPECT_EQ(mgr->ExistKey("unrelated"), MMC_OK);
+        mgr->Stop();
+    }
+}
+
+// Release a hotter unpinned target first, then require the pinned target's read lease to end.
+TEST_F(TestMmcMetaManager, SoftPinFragmentedRankPrefersUnpinnedAndHonorsLease)
+{
+    for (auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        ASSERT_NO_FATAL_FAILURE(SetupFragmentedPinnedRank0(mgr));
+        auto release = [&] { return ForceEvictForFragmentation(mgr, MEDIA_DRAM, {kPinRank}, kFragmentAllocation); };
+        GlobalAllocator(mgr)->StartDraining({kPinRank});
+        EXPECT_EQ(release(), 0U);
+        GlobalAllocator(mgr)->StopDraining({kPinRank});
+        EXPECT_EQ(release(), 1U);
+        EXPECT_EQ(mgr->ExistKey("ordinary"), MMC_UNMATCHED_KEY);
+        EXPECT_EQ(mgr->ExistKey("pinned"), MMC_OK);
+        const auto id = GenerateOperateId(kPinRank);
+        MemObjQueryInfo info;
+        ASSERT_EQ(mgr->AddLease("pinned", id, 0, info), MMC_OK);
+        EXPECT_EQ(release(), 0U);
+        ASSERT_EQ(mgr->RemoveLease("pinned", id), MMC_OK);
+        EXPECT_EQ(release(), 1U);
+        EXPECT_EQ(mgr->ExistKey("pinned"), MMC_UNMATCHED_KEY);
+        EXPECT_EQ(mgr->ExistKey("healthy"), MMC_OK);
+        mgr->Stop();
+    }
+}
+
+// 非法批次不占缓存。统一结果压缩，全 Pin 跳过整理，短窗口先回收，配额耗尽时拒绝新批次但允许重放。
+TEST_F(TestMmcMetaManager, SoftPinCacheWindowsAndDefrag)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    const std::string key(BatchSoftPinRequest::MAX_KEY_LEN, 'k');
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, key));
+    constexpr uint64_t longId = 1, shortId = 2, nextId = 3;
+    constexpr uint32_t retryMs = 2000;
+    std::vector<Result> results;
+    EXPECT_EQ(mgr->SoftPinAdd({key, key + "x"}, results, longId), MMC_INVALID_PARAM);
+    EXPECT_EQ(RequestCount(mgr), 0U);
+    ASSERT_EQ(mgr->SoftPinAdd({key, key}, results, longId), MMC_OK);
+    ASSERT_EQ(mgr->SoftPinAdd({key, "missing"}, results, shortId, 0, retryMs), MMC_OK);
+    ASSERT_NO_FATAL_FAILURE(CheckSoftPinCache(mgr, shortId));
+    EXPECT_EQ(mgr->SoftPinDec({key, "missing"}, results, nextId), MMC_EXCEED_CAPACITY);
+    ASSERT_EQ(mgr->SoftPinAdd({key, key}, results, longId), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+    mgr->Stop();
+}
+
+// A full cache preserves live replays and rejects new mutations until an entry expires.
+TEST_F(TestMmcMetaManager, SoftPinIdempotencyCacheContract)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "a"));
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(mgr)->Get("a", object), MMC_OK);
+    constexpr uint64_t id = 1;
+    const std::vector<std::string> keys{"a", "later"};
+    const std::vector<Result> original{MMC_OK, MMC_OBJECT_NOT_EXISTS};
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, id), MMC_OK);
+    EXPECT_EQ(results, original);
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "later"));
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, id), MMC_OK);
+    EXPECT_EQ(results, original);
+    EXPECT_EQ(mgr->SoftPinAdd(keys, results, id, 0), MMC_INVALID_PARAM);
+    EXPECT_EQ(mgr->SoftPinDec(keys, results, id), MMC_INVALID_PARAM);
+    EXPECT_EQ(mgr->SoftPinAdd({"a"}, results, id), MMC_INVALID_PARAM);
+    EXPECT_EQ(mgr->SoftPinAdd({"later", "a"}, results, id), MMC_INVALID_PARAM);
+    EXPECT_EQ(object->SoftPinRefCount(), 1U);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(mgr->SoftPinAdd({"a"}, results, 0), MMC_OK);
+        EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+    }
+    EXPECT_EQ(RequestCount(mgr), 1U);
+    EXPECT_EQ(object->SoftPinRefCount(), 3U);
+    ExpireOldestRequest(mgr);
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, id), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+    EXPECT_EQ(object->SoftPinRefCount(), 4U);
+
+    constexpr uint64_t second = id + 1;
+    ASSERT_EQ(mgr->SoftPinDec({"a"}, results, second), MMC_OK);
+    ASSERT_EQ(mgr->SoftPinDec({"a"}, results, second), MMC_OK);
+    EXPECT_EQ(object->SoftPinRefCount(), 3U);
+    // Empty payloads exercise real admission cheaply; the first ID is still resident at exact capacity.
+    for (uint64_t request = second + 1; request <= kCacheCapacity; ++request) {
+        ASSERT_EQ(mgr->SoftPinAdd({}, results, request), MMC_OK);
+    }
+    ASSERT_EQ(RequestCount(mgr), kCacheCapacity);
+    constexpr uint64_t next = kCacheCapacity + 1;
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, next), MMC_EXCEED_CAPACITY);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_EXCEED_CAPACITY, MMC_EXCEED_CAPACITY}));
+    EXPECT_EQ(object->SoftPinRefCount(), 3U);
+
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, id), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+    EXPECT_EQ(object->SoftPinRefCount(), 3U);
+
+    ExpireOldestRequest(mgr);
+    ASSERT_EQ(mgr->SoftPinAdd(keys, results, next), MMC_OK);
+    EXPECT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+    EXPECT_EQ(object->SoftPinRefCount(), 4U);
+    ASSERT_EQ(mgr->SoftPinDec({"a"}, results, second), MMC_OK);
+    EXPECT_EQ(object->SoftPinRefCount(), 4U);
+    EXPECT_EQ(RequestCount(mgr), kCacheCapacity);
+    mgr->Stop();
+}
+
+// Simultaneous deliveries of one request produce one reference and the same per-key results for every caller.
+TEST_F(TestMmcMetaManager, SoftPinConcurrentReplay)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "key"));
+    constexpr size_t workers = 8;
+    constexpr uint64_t id = 42;
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    std::vector<std::future<std::vector<Result>>> calls;
+    for (size_t i = 0; i < workers; ++i) {
+        calls.emplace_back(std::async(std::launch::async, [&, ready] {
+            ready.wait();
+            std::vector<Result> results;
+            EXPECT_EQ(mgr->SoftPinAdd({"key"}, results, id), MMC_OK);
+            return results;
+        }));
+    }
+    start.set_value();
+    for (auto &call : calls)
+        EXPECT_EQ(call.get(), std::vector<Result>{MMC_OK});
+    MmcMemObjMetaPtr object;
+    ASSERT_EQ(MetaContainer(mgr)->Get("key", object), MMC_OK);
+    EXPECT_EQ(object->SoftPinRefCount(), 1U);
+    mgr->Stop();
+}
+
+// A concurrent hard remove and add have just two outcomes: a missing key, or a retained, pinned key.
+TEST_F(TestMmcMetaManager, SoftPinRacesHardRemove)
+{
+    for (auto type : {MetaLruType::LRU, MetaLruType::SHARDED_LRU}) {
+        MmcMetaManagerPtr mgr;
+        ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, type));
+        ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "race"));
+        std::promise<void> begin;
+        auto ready = begin.get_future().share();
+        auto remove = std::async(std::launch::async, [&] {
+            ready.wait();
+            return mgr->Remove("race");
+        });
+        auto pin = std::async(std::launch::async, [&] {
+            ready.wait();
+            std::vector<Result> results;
+            EXPECT_EQ(mgr->SoftPinAdd({"race"}, results), MMC_OK);
+            return results;
+        });
+        begin.set_value();
+        const Result removeResult = remove.get();
+        const auto results = pin.get();
+        ASSERT_EQ(results.size(), 1U);
+        MmcMemObjMetaPtr value;
+        if (removeResult == MMC_OK) {
+            EXPECT_TRUE(results.front() == MMC_OBJECT_NOT_EXISTS || results.front() == MMC_UNMATCHED_KEY);
+            EXPECT_EQ(MetaContainer(mgr)->Get("race", value), MMC_UNMATCHED_KEY);
+        } else {
+            EXPECT_EQ(removeResult, MMC_OBJECT_SOFT_PINNED);
+            EXPECT_EQ(results.front(), MMC_OK);
+            ASSERT_EQ(MetaContainer(mgr)->Get("race", value), MMC_OK);
+            EXPECT_EQ(value->SoftPinRefCount(), 1U);
+        }
+        mgr->Stop();
+    }
+}
+
+// Replaying an old add after key recreation returns the original result without pinning the replacement.
+TEST_F(TestMmcMetaManager, SoftPinReplayDoesNotModifyReplacement)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "reused"));
+    constexpr uint64_t addId = 101, decId = 102;
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"reused"}, results, addId), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    ASSERT_EQ(mgr->SoftPinDec({"reused"}, results, decId), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    ASSERT_EQ(mgr->Remove("reused"), MMC_OK);
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "reused", kHealthyRank));
+    MmcMemObjMetaPtr replacement;
+    ASSERT_EQ(MetaContainer(mgr)->Get("reused", replacement), MMC_OK);
+    ASSERT_EQ(mgr->SoftPinAdd({"reused"}, results, addId), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+    EXPECT_EQ(replacement->SoftPinRefCount(), 0U);
+    ASSERT_EQ(mgr->SoftPinDec({"reused"}, results, decId), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+    EXPECT_EQ(mgr->Remove("reused"), MMC_OK);
+    mgr->Stop();
+}
+
+// Dead-rank drain via MmcRankBlobIndex + EraseIfEmptyBatch must clean soft-pinned empty metas and keep index balanced.
+TEST_F(TestMmcMetaManager, DeadRankDrainCleansSoftPinnedKeyAndRejectsUnavailablePin)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, MetaLruType::SHARDED_LRU));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "dead_pinned", kPinRank));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "healthy_pinned", kHealthyRank));
+
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"dead_pinned", "healthy_pinned"}, results), MMC_OK);
+    ASSERT_EQ(results, (std::vector<Result>{MMC_OK, MMC_OK}));
+
+    // Unmount dead rank: drain must remove dead_pinned despite SoftPin and keep healthy_pinned intact.
+    ASSERT_EQ(mgr->Unmount(MmcLocation{kPinRank, MEDIA_DRAM}, true), MMC_OK);
+    EXPECT_EQ(mgr->ExistKey("dead_pinned"), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(mgr->ExistKey("healthy_pinned"), MMC_OK);
+    const auto audit = mgr->AuditRankBlobIndex();
+    EXPECT_EQ(audit.first, 1U);
+    EXPECT_EQ(audit.second, 1U);
+
+    // Pinning a key whose only memory replica is on an unavailable rank is rejected.
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "unavailable_key", kHealthyRank));
+    GlobalAllocator(mgr)->MarkUnavailable(kHealthyRank);
+    ASSERT_EQ(mgr->SoftPinAdd({"unavailable_key"}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_UNMATCHED_STATE});
+    GlobalAllocator(mgr)->ClearUnavailable(kHealthyRank);
+    mgr->Stop();
+}
+
+// Standby fast reset (EraseAllForReset) must clear softPinCache_ so a re-elected leader does not replay stale results.
+TEST_F(TestMmcMetaManager, SoftPinEraseAllForResetClearsRequestIdCache)
+{
+    MmcMetaManagerPtr mgr;
+    ASSERT_NO_FATAL_FAILURE(StartTestManager(mgr, MetaLruType::SHARDED_LRU));
+    ASSERT_NO_FATAL_FAILURE(WriteReadable(mgr, "reset_key", kHealthyRank));
+
+    constexpr uint64_t reqId = 77901;
+    std::vector<Result> results;
+    ASSERT_EQ(mgr->SoftPinAdd({"reset_key"}, results, reqId), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+
+    ASSERT_EQ(mgr->EraseAllForReset(), MMC_OK);
+    EXPECT_EQ(mgr->ExistKey("reset_key"), MMC_UNMATCHED_KEY);
+
+    // Same requestId after reset must execute fresh (object gone -> MMC_OBJECT_NOT_EXISTS), not replay cached MMC_OK.
+    ASSERT_EQ(mgr->SoftPinAdd({"reset_key"}, results, reqId), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OBJECT_NOT_EXISTS});
+    mgr->Stop();
 }
 
 // 验证多 loc Mount 的重建去重：HBM/DRAM/SSD 三介质 desc 经单次 RebuildMeta 重建后，每 (key, desc) 恰好 1 个 blob

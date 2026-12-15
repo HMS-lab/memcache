@@ -61,6 +61,7 @@ nav:
           - Client性能指标看板: user_guide/monitoring/MemCache Client 性能指标看板.md
   - 开发者指南:
       - 设计文档:
+          - 对象级SoftPin: developer_guide/design_documents/对象级SoftPin设计文档.md
           - KvEvent: developer_guide/design_documents/KvEvent设计文档.md
           - 定时碎片整理和强制淘汰: developer_guide/design_documents/定时碎片整理和强制淘汰设计文档.md
           - 数据迁移（Drain）: developer_guide/design_documents/数据迁移（drain）功能设计文档.md

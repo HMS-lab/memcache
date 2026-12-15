@@ -29,7 +29,7 @@ namespace mmc {
 
 constexpr int MAX_LAYER_NUM = 255;   // 分层场景：传统神经网络模型
 constexpr int MAX_BUFFER_NUM = 8192; // 多 buffer 场景：支持稀疏数据、分段存储等
-constexpr int MAX_KEY_LEN = 256;
+constexpr int MAX_KEY_LEN = BatchSoftPinRequest::MAX_KEY_LEN;
 constexpr uint64_t MMC_DEVICE_VA_START = 0x100000000000UL; // NPU上的地址空间起始: 16T
 constexpr uint64_t MMC_DEVICE_VA_SIZE = 0x80000000000UL;   // NPU上的地址空间范围: 8T
 
@@ -324,6 +324,41 @@ std::vector<int> MmcacheStore::BatchRemove(const std::vector<std::string> &keys,
 
     delete[] c_keys;
     return results;
+}
+
+/**
+ * @brief 将客户端的批量 RPC 状态转换为 Store 的逐键结果，整批失败时为每个 key 返回相同错误码。
+ * @param keys  [in] 按调用顺序排列的对象键，保留重复项
+ * @param op    [in] 增加或减少引用的操作类型
+ * @param ttlMs [in] soft pin TTL（毫秒），0 表示永久保护
+ * @return 与输入一一对应的状态码；空输入返回空列表
+ */
+static std::vector<int> ApplySoftPin(const std::vector<std::string> &keys, SoftPinOp op,
+                                     uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS)
+{
+    if (keys.empty())
+        return {};
+    if (!BatchSoftPinRequest::ValidKeys(keys))
+        return std::vector<int>(keys.size(), MMC_INVALID_PARAM);
+    auto *client = MmcClientDefault::GetInstance();
+    if (client == nullptr)
+        return std::vector<int>(keys.size(), MMC_CLIENT_NOT_INIT);
+    std::vector<Result> results;
+    const Result ret =
+        op == SOFT_PIN_ADD ? client->SoftPinAdd(keys, results, ttlMs) : client->BatchSoftPin(op, keys, results, ttlMs);
+    if (ret != MMC_OK)
+        return std::vector<int>(keys.size(), ret);
+    return std::vector<int>(results.begin(), results.end());
+}
+
+std::vector<int> MmcacheStore::SoftPinAdd(const std::vector<std::string> &keys, uint64_t ttlMs)
+{
+    return ApplySoftPin(keys, SOFT_PIN_ADD, ttlMs);
+}
+
+std::vector<int> MmcacheStore::SoftPinDec(const std::vector<std::string> &keys)
+{
+    return ApplySoftPin(keys, SOFT_PIN_DEC, 0);
 }
 
 int MmcacheStore::RemoveAll()

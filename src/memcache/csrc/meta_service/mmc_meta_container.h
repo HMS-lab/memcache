@@ -88,14 +88,26 @@ public:
     virtual void GetAllKeys(std::vector<OwnedKey> &keys) = 0;
     virtual size_t GetKeyCount() = 0;
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
-    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
+    /**
+     * @brief 在指定内存介质上获取有限的普通或回退候选，回退窗口内优先选择已过期引用。
+     * @param mediaType       [in] 目标介质类型
+     * @param count           [in] 请求的最大候选数
+     * @param allowPinned     [out] 可选输出，报告本次是否进入 pin fallback
+     * @param targetRanks     [in] 候选副本的目标 rank 集合
+     * @param pinnedOnly      [in] 是否仅从 pin fallback 集合选取候选
+     * @param firstLivePinned [out] 可选输出，首个允许淘汰有效 pin 的下标，无此类候选时等于结果长度
+     * @return 按本轮选择顺序排列的 key，数量最多为 count
+     */
+    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count, bool *allowPinned = nullptr,
+                                                        const std::vector<uint32_t> &targetRanks = {},
+                                                        bool pinnedOnly = false, size_t *firstLivePinned = nullptr) = 0;
     virtual Result Promote(const Key &key) = 0;
     // 批量提升冷热：一次持锁处理一批 key，替代逐 key Promote 的 O(N) 次锁申请/释放。
     // exist/查询等批量场景（如 batch_is_exist）先收集命中 key，再统一调用本接口。
     // PromoteEntry 携带输出槽：value 回填命中的对象、result 回填逐 key 状态（命中 = MMC_OK、
     // 缺失 = MMC_UNMATCHED_KEY），调用方按需置 null 跳过；一次 PromoteEntries 同时完成「查 + 提升」，
     // 把逐 key Get 的 O(N) 次读锁也降为 O(1)，并省掉二次 map 查找。key 为视图类型（std::string_view）时
-    // 指向 Value 内部稳定存储，仅在本调用期间使用。
+    // 由调用方保证底层字符串在本次同步调用期间有效。
     struct PromoteEntry {
         Key key;
         Value *value = nullptr;
@@ -116,14 +128,17 @@ public:
         return MMC_OK;
     }
     virtual Result Demote(const Key &key) = 0;
-    // 身份校验版本：调用方持有 Get 得到的 Value 时使用。仅当容器内 key 仍映射到 expected 时才更新 LRU，
-    // 避免 Get 之后 key 被并发删除并同名重建时，把旧对象的懒删除/停泊状态误加到新对象上（ABA）
+    /**
+     * @brief 复核 key 仍指向预期对象后执行懒删除降级，拒绝降级仍受保护的对象。
+     * @param key      [in] 要操作的对象键
+     * @param expected [in] 调用方此前取得的对象，用于复核 key 仍映射到同一实例
+     * @return 成功返回 MMC_OK，身份或保护状态冲突时返回对应错误码
+     */
     virtual Result DemoteIfMatch(const Key &key, const Value &expected) = 0;
     virtual MediaType GetMediaType(const Key &key) = 0;
     virtual Result InsertLru(const Key &key, MediaType type) = 0;
     virtual Result InsertLruIfMatch(const Key &key, const Value &expected, MediaType type) = 0;
     virtual Result RemoveFromLru(const Key &key, MediaType type) = 0;
-
     virtual void MultiLevelElimination(const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarks,
                                        const std::vector<MediaType> &needEvictList,
                                        const std::vector<uint16_t> &nowMemoryThresholds,
@@ -175,6 +190,55 @@ public:
         mutator(value);
         return MMC_OK;
     }
+
+    /**
+     * @brief 提供保护状态判定回调的安装入口，默认实现忽略该回调。
+     * @param isPinnedFunc [in] 判断对象当前是否受保护的回调
+     */
+    virtual void SetIsPinnedFunc(std::function<bool(const Value &)> isPinnedFunc)
+    {
+        (void)isPinnedFunc;
+    }
+    /**
+     * @brief 持有 metaLock_ 读锁和 lruLock_ 写锁时校验 expected，再执行 updateFunc 并更新 pinnedList_ 和 nonPinnedLruLists_。成功时可将对象移至 MRU 端。
+     * @param key                [in] 要操作的对象键
+     * @param expected           [in] 调用方此前取得的对象，用于复核 key 仍映射到同一实例
+     * @param updateFunc         [in] 在身份复核通过后更新对象并返回状态码的回调
+     * @param requireInMemoryLru [in] 是否要求对象仍挂在内存 LRU 上
+     * @param promoteLru         [in] 更新成功时是否将对象提升到热端
+     * @return 身份或介质不匹配时返回错误码，否则返回更新回调的结果
+     */
+    virtual Result UpdateIfMatch(const Key &key, const Value &expected,
+                                 const std::function<Result(const Value &)> &updateFunc,
+                                 bool requireInMemoryLru = false, bool promoteLru = false) = 0;
+
+    /**
+     * @brief 提供基于回调的过期巡检扩展点，默认实现跳过巡检。
+     * @param isExpiredFunc    [in] 判断对象是否已到期的回调
+     * @param clearExpiredFunc [in] 复核并清理过期引用的回调，清理成功返回 true
+     * @param maxBatch         [in] 本轮最多收集或清理的过期键数
+     * @param maxScan          [in] 本轮最多检查的 pinnedList_ 节点数
+     * @return 实际清理数，默认返回 0
+     */
+    virtual size_t ExpirePinned(const std::function<bool(const Value &)> &isExpiredFunc,
+                                const std::function<bool(const Value &)> &clearExpiredFunc, size_t maxBatch = 4096,
+                                size_t maxScan = 4096)
+    {
+        (void)isExpiredFunc;
+        (void)clearExpiredFunc;
+        (void)maxBatch;
+        (void)maxScan;
+        return 0;
+    }
+
+    /**
+     * @brief 在扫描和清理预算内复核过期引用，清除保护并恢复仍在内存 LRU 中的普通候选资格。
+     * @param nowMs    [in] 单调时钟的当前毫秒数
+     * @param maxBatch [in] 本轮最多收集或清理的过期键数
+     * @param maxScan  [in] 本轮最多检查的 pinnedList_ 节点数
+     * @return 本轮实际清理的过期对象数
+     */
+    virtual size_t ExpirePinned(uint64_t nowMs, size_t maxBatch = 4096, size_t maxScan = 4096) = 0;
 };
 
 template<typename Key, typename Value>

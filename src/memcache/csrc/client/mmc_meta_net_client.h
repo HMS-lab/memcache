@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <type_traits>
 
 #include "mmc_types.h"
 #include "mmc_local_common.h"
@@ -32,6 +33,7 @@ constexpr int FIRST_RETRY = 1;
 constexpr int RETRY_LOG_INTERVAL = 10;
 
 struct MetaReplicateRequest;
+struct BatchSoftPinRequest;
 using ClientRetryHandler = std::function<int32_t(void)>;
 using ClientReplicateHandler = std::function<Result(const MetaReplicateRequest &, std::vector<Result> &)>;
 using ClientBlobCopyHandler =
@@ -157,7 +159,9 @@ public:
         Result ret = MMC_ERROR;
         MMC_ASSERT_LOG_AND_RETURN(engine_.Get() != nullptr, "engine_.Get() is nullptr", ret);
 
-        auto start = std::chrono::high_resolution_clock::now();
+        constexpr bool softPin = std::is_same_v<REQ, BatchSoftPinRequest>;
+        using Clock = std::conditional_t<softPin, std::chrono::steady_clock, std::chrono::high_resolution_clock>;
+        auto start = Clock::now();
         // 预计算超时时间点（开始时间 + 超时毫秒数）
         const auto timeoutTime = start + std::chrono::milliseconds(timeoutInMilliSecond);
         int retryCount = 0; // 记录重试次数
@@ -166,9 +170,13 @@ public:
             if (ret != MMC_LINK_NOT_FOUND && ret != MMC_TIMEOUT) {
                 break;
             }
+            // 零预算严格只投递一次，不能受墙钟回拨影响而重发已可能执行的请求。
+            if (timeoutInMilliSecond <= 0) {
+                break;
+            }
 
             // 检查是否已超时（避免无效休眠）
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = Clock::now();
             if (now >= timeoutTime) {
                 break;
             }
@@ -181,9 +189,10 @@ public:
             if (retryCount == FIRST_RETRY || retryCount % RETRY_LOG_INTERVAL == 0) {
                 MMC_LOG_DEBUG("SyncCall retry " << retryCount << ", ret=" << ret);
             }
-        } while (true);
+            // SoftPin 的重放窗口依赖发起重试的截止时间，休眠后必须复核。
+        } while (!softPin || Clock::now() < timeoutTime);
 
-        auto now = std::chrono::high_resolution_clock::now();
+        auto now = Clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
         MMC_RETURN_ERROR(ret,
                          "SyncCall failed, retry " << retryCount << ", and last for " << duration << " milliseconds");
