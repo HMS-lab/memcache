@@ -77,7 +77,7 @@ process count to refresh the list.
 
 | Panel | Meaning |
 |---|---|
-| Submission timeline and latest submissions | One accepted synthetic Put/Get batch or one replay model request. The client records wall-clock time and logical size. Synthetic size is keys × blob size. Replay size is full prompt pages × model page bytes, including hits. |
+| Input Prompt KV Cache Size (SGLang) and latest submissions | One accepted synthetic Put/Get batch or one replay model request. The client records wall-clock time and logical size. Synthetic size is keys × blob size. Replay size is full prompt pages × model page bytes, including cached prefixes and excluding decode output. |
 | Written | Simulated bytes acknowledged by successful write updates. Each successful object counts even in a partially failed batch. Reads, warmup, skipped objects and aborted transfers contribute zero. The benchmark copies no payload. |
 | Current conversations | For `reply-traces`, each active conversation shows its one-based JSONL record number and completed decodes / total requests. Idle gaps keep the conversation active. |
 | Conversations done / total | A conversation finishes at the last decode. Queued writes can still be draining. Each client visits the entire file, so the overview counts one visit per client per record. |

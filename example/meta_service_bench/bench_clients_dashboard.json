@@ -1046,7 +1046,7 @@
     {
       "type": "timeseries",
       "id": 17,
-      "title": "Submission timeline",
+      "title": "Input Prompt KV Cache Size (SGLang)",
       "gridPos": {
         "x": 0,
         "y": 25,
@@ -1101,7 +1101,7 @@
           "placement": "bottom"
         }
       },
-      "description": "Each point uses the actual submission time and logical size. Repeated observations of the same point are collapsed. Zoom in to sample the 16 slots more frequently. Bursts can be missed.",
+      "description": "Each replay point shows the KV size of all complete input prompt pages at submission, including cached prefixes and excluding decode output. For synthetic workloads, each point shows one Put/Get batch. Repeated observations of the same point are collapsed. Zoom in to sample the 16 slots more frequently. Bursts can be missed.",
       "maxDataPoints": 240,
       "transformations": [
         {
