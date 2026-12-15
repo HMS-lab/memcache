@@ -49,6 +49,7 @@ struct TraceReplayConfig {
     std::optional<int> maxIdleGapMs = kDefaultTraceIdleCapMs;
     size_t maxActiveTraces = kDefaultActiveTraces;
     uint32_t shuffleSeed = 0;
+    bool sharePrefixes = true;
 };
 
 struct TraceRequest {
@@ -100,7 +101,8 @@ inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &opt
     for (auto item = values.begin(); item != values.end(); ++item) {
         const auto &key = item.key();
         if (key != "batch_size" && key != "read_delay_ms" && key != "write_delay_ms" && key != "models" &&
-            key != "max_idle_gap_ms" && key != "max_active_traces" && key != "shuffle_seed") {
+            key != "max_idle_gap_ms" && key != "max_active_traces" && key != "shuffle_seed" &&
+            key != "share_prefixes") {
             throw std::runtime_error("unknown trace option " + key);
         }
     }
@@ -112,6 +114,10 @@ inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &opt
                                  " pages (two MMC keys per GQA page)");
     }
     cfg.batchPages = pages;
+    if (values.contains("share_prefixes") && !values.at("share_prefixes").is_boolean()) {
+        throw std::runtime_error("share_prefixes must be true or false");
+    }
+    cfg.sharePrefixes = values.value("share_prefixes", true);
     const auto delay = [&](const char *name) {
         const auto ms = TraceUnsigned(values.at(name), name);
         if (ms > std::numeric_limits<int>::max()) {

@@ -957,6 +957,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     }
     if (!cfg.trace.path.empty()) {
         std::cout << "Replayed model requests: " << replayedRequests << "\n"
+                  << "Trace prefixes shared across clients: " << (cfg.trace.sharePrefixes ? "true" : "false") << "\n"
                   << "Trace page size: " << bench::kTracePageTokens << " tokens, " << bench::kTraceKeysPerPage
                   << " MMC keys per page\n"
                   << "Trace page bytes by model: " << nlohmann::json(cfg.trace.modelPageBytes).dump() << "\n"
@@ -1450,7 +1451,8 @@ class TraceCacheClient {
 public:
     TraceCacheClient(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats, uint32_t rank,
                      std::atomic<uint32_t> *depth)
-        : transport_(transport), cfg_(cfg), stats_(stats), rank_(rank), depth_(depth)
+        : transport_(transport), cfg_(cfg), stats_(stats), rank_(rank), depth_(depth),
+          rankSuffix_(cfg.trace.sharePrefixes ? "" : ":client:" + std::to_string(rank))
     {}
 
     TraceBatch BeginRead(const TracePages &pages, size_t offset)
@@ -1615,7 +1617,7 @@ private:
         std::vector<std::string> keys;
         keys.reserve(count * bench::kTraceKeysPerPage);
         for (size_t i = offset; i < offset + count; ++i) {
-            const auto key = pages.prefix + std::to_string(pages.ids[i]);
+            const auto key = pages.prefix + std::to_string(pages.ids[i]) + rankSuffix_;
             keys.push_back(key + "_k");
             keys.push_back(key + "_v");
         }
@@ -1667,6 +1669,7 @@ private:
     ThreadStats &stats_;
     uint32_t rank_;
     std::atomic<uint32_t> *depth_;
+    const std::string rankSuffix_;
     bench::CompletionQueue queue_;
 };
 
@@ -2801,6 +2804,7 @@ int main(int argc, char *argv[])
                   << "  Gap cap:      " << (cfg.trace.maxIdleGapMs ?
                       std::to_string(*cfg.trace.maxIdleGapMs) + " ms" : "uncapped") << "\n"
                   << "  Shuffle seed:  " << cfg.trace.shuffleSeed << "\n"
+                  << "  Share prefixes: " << (cfg.trace.sharePrefixes ? "true" : "false") << "\n"
                   << "  Page size:    " << bench::kTracePageTokens << " tokens\n"
                   << "  Batch limit:  " << cfg.trace.batchPages << " pages\n"
                   << "  L3/proc:      " << cfg.capacityMB << " MB (mock DRAM)\n"

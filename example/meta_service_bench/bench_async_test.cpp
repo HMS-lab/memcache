@@ -307,6 +307,55 @@ void RunTraceBatchBoundaryTest()
     }
 }
 
+// The same page has identical read and write keys, shared by default and distinct per rank when isolated.
+void RunTracePrefixSharingTest()
+{
+    constexpr uint64_t pageBytes = 8192;
+    constexpr uint32_t firstRank = 0;
+    constexpr uint32_t secondRank = 15;
+    const TracePages pages{"trace:0:", {1}, pageBytes};
+    bench::AsyncTransport transport;
+    auto stats = std::make_unique<ThreadStats>();
+    std::vector<std::string> probe;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
+        BatchIsExistRequest request;
+        Check(opcode == ML_BATCH_IS_EXIST_REQ && DecodeResponse(bytes, request));
+        const bool reading = probe.empty();
+        if (reading) {
+            probe = request.keys_;
+        } else {
+            Check(request.keys_ == probe);
+        }
+        NetMsgPacker reply;
+        const auto result = reading ? MMC_UNMATCHED_KEY : MMC_OK;
+        BatchIsExistResponse(std::vector<Result>(request.keys_.size(), result)).Serialize(reply);
+        bench::AsyncTransportTest::Reply(transport, seq, reply.String());
+        return MMC_OK;
+    });
+    for (bool shared : {true, false}) {
+        BenchConfig config;
+        nlohmann::json options;
+        options["models"]["test"] = {
+            {"model_type", "GQA"}, {"kv_bytes_per_token", pageBytes / bench::kTracePageTokens}};
+        if (!shared) {
+            options["share_prefixes"] = false;
+        }
+        bench::ConfigureTraceOptions(config.trace, options.dump(), MAX_BATCH_OP_COUNT);
+        Check(config.trace.sharePrefixes == shared);
+        for (auto rank : {firstRank, secondRank}) {
+            TraceCacheClient client(transport, config, *stats, rank, nullptr);
+            probe.clear();
+            const auto read = client.BeginRead(pages, 0);
+            Check(read.stop && read.pages == 0 && client.FinishRead(read));
+            const auto base = shared ? "trace:0:1" : "trace:0:1:client:" + std::to_string(rank);
+            Check(probe == std::vector<std::string>{base + "_k", base + "_v"});
+            auto write = client.BeginWrite(pages, 0);
+            Check(write.ok && write.update.keys_.empty());
+            client.FinishWrite(write, true);
+        }
+    }
+}
+
 // A drained client keeps its totals but leaves the active count. Each worker contributes once to the snapshot.
 void RunClientSnapshotTest()
 {
@@ -626,6 +675,7 @@ int main()
     RunTraceReaderTest();
     RunTraceOrderTest();
     RunTraceBatchBoundaryTest();
+    RunTracePrefixSharingTest();
     RunClientSnapshotTest();
     RunTracePartialAllocTest();
     RunTracePrefixRaceTest();

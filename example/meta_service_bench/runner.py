@@ -181,9 +181,11 @@ def validate_trace_workload(workload, location):
     validate_fields(
         workload, {"mode", "traces_file", "models"}, location,
         optional=("batch_size", "read_delay_ms", "write_delay_ms", "max_active_traces", "max_idle_gap_ms",
-                  "shuffle_seed"),
+                  "shuffle_seed", "share_prefixes"),
     )
     validate_string(workload["traces_file"], f"{location}.traces_file")
+    if "share_prefixes" in workload and not isinstance(workload["share_prefixes"], bool):
+        raise ValueError(f"{location}.share_prefixes must be true or false")
     if "batch_size" in workload:
         validate_int(workload["batch_size"], 1, MAX_TRACE_BATCH_PAGES, f"{location}.batch_size (logical pages)")
     for field in ("read_delay_ms", "write_delay_ms"):
@@ -616,6 +618,8 @@ def parse_report(output):
         results["batch_size_pages"], results["max_mmc_keys_per_batch"] = map(int, match.groups())
     if match := re.search(r"^Replayed model requests: (\d+)$", output, re.MULTILINE):
         results["replayed_requests"] = int(match.group(1))
+    if match := re.search(r"^Trace prefixes shared across clients: (true|false)$", output, re.MULTILINE):
+        results["share_prefixes"] = match.group(1) == "true"
     if worker_stats := parse_net_worker_stats(output):
         results["meta_net_worker_stats"] = worker_stats
     if match := META_RSS_CHANGE_RE.search(output):

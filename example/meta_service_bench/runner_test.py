@@ -147,7 +147,26 @@ class TraceReplayConfigTest(unittest.TestCase):
         self.assertEqual(options["max_active_traces"], 8)
         self.assertEqual(options["max_idle_gap_ms"], 5000)
         self.assertEqual(options["shuffle_seed"], 0)
+        self.assertNotIn("share_prefixes", options)
         self.assertNotIn("store_decode_output", options)
+
+    # Forward both boolean modes to the native client, including false from the 16-client example.
+    def test_trace_prefix_sharing(self):
+        import yaml
+
+        with mock.patch.object(RUNNER, "yaml", yaml):
+            example = Path(__file__).with_name("config.trace.16clients.example.yml").read_text(encoding="utf-8")
+            cfg = RUNNER.load_config(example)
+        values = cfg["iterations"]["isolated_clients"]
+        self.assertEqual(values["processes"], 16)
+        self.assertIs(values["workload"]["share_prefixes"], False)
+        for shared in (False, True):
+            values["workload"]["share_prefixes"] = shared
+            iteration = RUNNER.parse_iterations(cfg["iterations"])["isolated_clients"]
+            args = SimpleNamespace(**iteration, perf=False, perf_target="meta")
+            command = RUNNER.build_command({"bench": cfg["bench"]["candidate"]}, args)
+            options = json.loads(command[command.index("--trace-options") + 1])
+            self.assertIs(options["share_prefixes"], shared)
 
     # Reject synthetic workload settings, missing model sizes, and unsupported replay options with field names.
     def test_trace_validation_errors(self):
@@ -163,6 +182,9 @@ class TraceReplayConfigTest(unittest.TestCase):
             ({"max_active_traces": 0}, "max_active_traces"),
             ({"max_idle_gap_ms": -1}, "max_idle_gap_ms"),
             ({"shuffle_seed": 1 << 32}, "shuffle_seed"),
+            ({"share_prefixes": "false"}, "share_prefixes"),
+            ({"share_prefixes": 0}, "share_prefixes"),
+            ({"share_prefixes": None}, "share_prefixes"),
             ({"store_decode_output": True}, "store_decode_output"),
         ):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
@@ -193,6 +215,7 @@ class TraceReplayConfigTest(unittest.TestCase):
             "Get pages: hits=4 misses=3 errors=1\n"
             "Written bytes: 12288\n"
             "Replayed model requests: 2\n"
+            "Trace prefixes shared across clients: false\n"
             "Trace page size: 64 tokens, 2 MMC keys per page\n"
             'Trace page bytes by model: {"small":8192,"large":16777216}\n'
             "Trace batch limit: 128 pages, 256 MMC keys\n"
@@ -202,6 +225,7 @@ class TraceReplayConfigTest(unittest.TestCase):
         self.assertEqual(result["rpc_exists_avg_us"], 3.2)
         self.assertEqual(result["written_bytes"], 12288)
         self.assertEqual(result["replayed_requests"], 2)
+        self.assertIs(result["share_prefixes"], False)
         self.assertEqual(result["read_pages"], {"hits": 4, "misses": 3, "errors": 1})
         self.assertEqual(result["page_size_tokens"], 64)
         self.assertEqual(result["mmc_keys_per_page"], 2)
