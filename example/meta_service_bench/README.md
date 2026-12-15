@@ -107,11 +107,13 @@ before launch. Each client seeks to a record and parses it when admitting that s
 - Set `workload.mode: reply-traces` and provide `workload.traces_file`. The loader accepts records with
   `block_size: 64` and `hash_id_scope: local`. A full page corresponds to 64 input tokens. Some records
   also include an ID for their final partial page. Replay looks up and stores full prompt pages.
-  Keys encode the complete prefix within a trace and model.
+  Keys encode the complete prefix within a trace and model. Replay inserts the same fixed
+  64-character hexadecimal mock SHA-256 as the synthetic benchmark into every key, giving
+  `trace:<session>:<mock_sha256>:<prefix_id>_k` and the corresponding `_v` key.
   [SemiAnalysis dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-with-subagents-052726-256k)
 - `workload.share_prefixes` defaults to `true`. Clients replaying the same session can reuse
   each other's pages. Set it to `false` to append the client rank to each page identifier before
-  the K/V suffix, for example `trace:0:1:client:3_k` and `trace:0:1:client:3_v`. Repeated requests
+  the K/V suffix, for example `trace:0:<mock_sha256>:1:client:3_k`. Repeated requests
   on the same client can still hit. All clients share the L3 capacity and eviction policy in either
   mode. The final report and runner metrics record the effective `share_prefixes` setting.
   [The 16-client example](config.trace.16clients.example.yml) isolates prefixes and uses 128 GiB

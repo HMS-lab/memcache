@@ -307,13 +307,13 @@ void RunTraceBatchBoundaryTest()
     }
 }
 
-// The same page has identical read and write keys, shared by default and distinct per rank when isolated.
+// Both components carry the mock hash on reads and writes, with a rank suffix only in isolated mode.
 void RunTracePrefixSharingTest()
 {
     constexpr uint64_t pageBytes = 8192;
     constexpr uint32_t firstRank = 0;
     constexpr uint32_t secondRank = 15;
-    const TracePages pages{"trace:0:", {1}, pageBytes};
+    const TracePages pages{TraceKeyPrefix(0), {1}, pageBytes};
     bench::AsyncTransport transport;
     auto stats = std::make_unique<ThreadStats>();
     std::vector<std::string> probe;
@@ -347,7 +347,8 @@ void RunTracePrefixSharingTest()
             probe.clear();
             const auto read = client.BeginRead(pages, 0);
             Check(read.stop && read.pages == 0 && client.FinishRead(read));
-            const auto base = shared ? "trace:0:1" : "trace:0:1:client:" + std::to_string(rank);
+            const auto base = std::string("trace:0:") + kKeyHexSegment + ":1" +
+                              (shared ? "" : ":client:" + std::to_string(rank));
             Check(probe == std::vector<std::string>{base + "_k", base + "_v"});
             auto write = client.BeginWrite(pages, 0);
             Check(write.ok && write.update.keys_.empty());
@@ -420,13 +421,14 @@ void RunTracePartialAllocTest()
     constexpr uint64_t pageBytes = 8192;
     TraceCacheClient client(transport, config, *stats, clientRank, nullptr);
     std::vector<BlobActionResult> actions;
+    const auto prefix = TraceKeyPrefix(0);
+    const std::vector<std::string> keys{prefix + "1_k", prefix + "1_v"};
     bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
         NetMsgPacker reply;
         if (opcode == ML_BATCH_IS_EXIST_REQ) {
             BatchIsExistResponse({MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY}).Serialize(reply);
         } else if (opcode == ML_BATCH_ALLOC_REQ) {
             BatchAllocRequest request;
-            const std::vector<std::string> keys{"trace:0:1_k", "trace:0:1_v"};
             Check(DecodeResponse(bytes, request) && request.keys_ == keys);
             BatchAllocResponse response;
             response.results_ = {MMC_OK, MMC_ERROR};
@@ -437,7 +439,7 @@ void RunTracePartialAllocTest()
         } else {
             BatchUpdateRequest update;
             Check(opcode == ML_BATCH_UPDATE_REQ && DecodeResponse(bytes, update));
-            Check(update.keys_ == std::vector<std::string>{"trace:0:1_k"} && update.actionResults_.size() == 1);
+            Check(update.keys_ == std::vector<std::string>{keys.front()} && update.actionResults_.size() == 1);
             actions.push_back(update.actionResults_.front());
             BatchUpdateResponse response;
             response.results_ = {MMC_OK};
@@ -449,7 +451,7 @@ void RunTracePartialAllocTest()
     bench::WorkerMetrics metrics;
     stats->metrics = &metrics;
     TraceWriteQueue writes;
-    writes.Enqueue({"trace:0:", {1}, pageBytes}, 0);
+    writes.Enqueue({prefix, {1}, pageBytes}, 0);
     writes.Advance(client, 0);
     Check(writes.HoldsLeases());
     writes.Advance(client, 0);
@@ -659,7 +661,7 @@ void RunConcurrentTraceReplayTest()
     Check(stats->successCount[kOpPut] == traceCount * pagesPerTrace);
     const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
     for (size_t i = 0; i < order.size(); ++i) {
-        const auto prefix = "trace:" + std::to_string(order[i]) + ":";
+        const auto prefix = TraceKeyPrefix(order[i]);
         Check(started[i] == prefix + "1_k");
         Check(writeProbes[i * pagesPerTrace] == prefix + "1_k");
         Check(writeProbes[i * pagesPerTrace + 1] == prefix + "2_k");

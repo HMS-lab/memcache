@@ -1045,8 +1045,10 @@ public:
     CreateStream(int threadIndex, std::chrono::steady_clock::time_point workloadStart) const = 0;
 };
 
-// Fixed SHA-256-shaped text shared by all legacy keys.
+// Fixed mock SHA-256 shared by synthetic and replay keys.
 constexpr char kKeyHexSegment[] = "2e3f71ee82c2e0f4c0e5dbe107b92d368cc34dc724c15dee5862abec4d25f437";
+constexpr size_t kSha256HexLength = 64;
+static_assert(sizeof(kKeyHexSegment) - 1 == kSha256HexLength);
 
 class LegacyWorkloadStream final : public WorkloadStream {
 public:
@@ -1740,10 +1742,15 @@ private:
     TraceClock::time_point readyAt_ = TraceClock::time_point::max();
 };
 
+std::string TraceKeyPrefix(size_t traceIndex)
+{
+    return "trace:" + std::to_string(traceIndex) + ":" + kKeyHexSegment + ":";
+}
+
 class TraceSession {
 public:
     TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests, ReplayProgress *progress = nullptr)
-        : keyPrefix_("trace:" + std::to_string(traceIndex) + ":"), requests_(std::move(requests)),
+        : keyPrefix_(TraceKeyPrefix(traceIndex)), requests_(std::move(requests)),
           traceIndex_(traceIndex), progress_(progress)
     {
         if (progress_ != nullptr) {
