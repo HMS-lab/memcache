@@ -420,7 +420,7 @@ class SchedulingTest(unittest.TestCase):
 
 
 class LatencyReportTest(unittest.TestCase):
-    # Post one region with exact client timestamps and the full quoted command after the run ends.
+    # Close startup at the ready barrier and post the separate measured region only after the benchmark exits.
     def test_multiline_grafana_annotation_preserves_full_command(self):
         binary = "/workspace/candidate & debug/build/bench_meta_service"
         cfg = {
@@ -435,24 +435,31 @@ class LatencyReportTest(unittest.TestCase):
         )
 
         def run(*args, **_kwargs):
-            request.assert_not_called()
+            request.assert_called_once()
             on_profile = args[2]
             on_profile(b"R 123")
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(request.call_args.args[1:3], ("PATCH", "/api/annotations/42"))
             on_profile(b"D")
-            request.assert_not_called()
+            self.assertEqual(request.call_count, 2)
             return 0, output
 
         with (
             mock.patch.object(RUNNER, "build_command", return_value=[binary, "-p", "2"]),
             mock.patch.object(RUNNER, "read_git_commit", return_value=(git_commit, "Optimize <lookup>")),
             mock.patch.object(RUNNER, "run", side_effect=run),
-            mock.patch.object(RUNNER, "grafana_request", return_value={"id": 42}) as request,
+            mock.patch.object(RUNNER.time, "time_ns", side_effect=[1699999970000000000, 1700000000100000000]),
+            mock.patch.object(RUNNER, "grafana_request", side_effect=[{"id": 42}, {}, {"id": 43}]) as request,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(RUNNER.run_workload(cfg, SimpleNamespace(), None, "candidate", "read-heavy", 2, 3), 0)
 
-        request.assert_called_once()
-        create = request.call_args.args
+        startup, close, create = (call.args for call in request.call_args_list)
+        self.assertEqual(startup[1:3], ("POST", "/api/annotations"))
+        self.assertEqual(startup[3], {
+            **create[3], "time": 1699999970000, "timeEnd": 1699999970000, "text": "Startup<br>\n" + create[3]["text"],
+        })
+        self.assertEqual(close[1:], ("PATCH", "/api/annotations/42", {"timeEnd": 1700000000100}))
         self.assertEqual(create[1:3], ("POST", "/api/annotations"))
         self.assertEqual(create[3]["time"], 1700000000123)
         self.assertEqual(create[3]["timeEnd"], 1700000000789)
@@ -467,6 +474,37 @@ class LatencyReportTest(unittest.TestCase):
             "Optimize &lt;lookup&gt;",
             "cmd: '/workspace/candidate &amp; debug/build/bench_meta_service' -p 2",
         ])
+
+    # If the benchmark exits during setup, close startup once and skip the missing workload.
+    def test_grafana_failed_startup(self):
+        cfg = {"bench": {"cwd": "."}, "grafana": {"enabled": True}}
+        with (
+            mock.patch.object(RUNNER, "build_command", return_value=["bench"]),
+            mock.patch.object(RUNNER, "read_git_commit", return_value=(None, None)),
+            mock.patch.object(RUNNER, "run", return_value=(1, "Benchmark failed.")),
+            mock.patch.object(RUNNER, "grafana_request", side_effect=[{"id": 42}, {}]) as request,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(RUNNER.run_workload(cfg, SimpleNamespace(), None, "test", "mixed", 1, 1), 1)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args.args[1:3], ("PATCH", "/api/annotations/42"))
+
+    # A missing curl executable during startup closure must still allow the workload to start and drain.
+    def test_grafana_unavailable_at_start_barrier(self):
+        cfg = {"grafana": {"enabled": True, "url": "http://localhost"}}
+        profile = RUNNER.WorkloadProfile(cfg, "perf.data", startup_annotation_id=42)
+        with (
+            mock.patch.object(RUNNER.subprocess, "run", side_effect=FileNotFoundError("curl")) as curl,
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            profile.on_event(b"R 123")
+            profile.on_event(b"D")
+            profile.close()
+        curl.assert_called_once()
+        self.assertIn("--max-time", curl.call_args.args[0])
+        self.assertIn("Grafana call failed", errors.getvalue())
+        self.assertIsNotNone(profile.duration_s)
 
     # Older binaries use both profile barriers to exclude startup and teardown from the annotation.
     def test_grafana_uses_barriers_for_older_binary(self):

@@ -401,16 +401,22 @@ See [config.example.yml](config.example.yml) for a legacy baseline, fully warmed
 partially warmed mixed Zipf, and cold write-only Zipf. Flat legacy iterations remain accepted.
 Use the nested `legacy` iteration when comparing with binaries that predate the selector.
 
-When Grafana annotations are enabled, the runner posts a single region after each benchmark returns.
-The region spans the earliest measured client start through the last client finish, including the
-final write drain. The benchmark reports both bounds as Unix milliseconds in `Workload window (Unix ms)`.
-Trace indexing, registration, warmup, client teardown, reporting and the inter-run pause fall outside
-the region. The annotation appears after the run and includes the build name, workload, run number,
-commit hash, commit title and command with the executable's full path.
+When Grafana annotations are enabled, each launch has two annotations. Both include the build name,
+workload, run number, commit hash, commit title and command with the executable's full path.
+
+- **Startup** appears when the runner launches a benchmark after any inter-run pause. It covers trace
+  indexing, registration, warmup and profiler setup. The runner closes the annotation just before
+  sending the start signal. If setup fails, it closes the annotation during cleanup.
+- **Measured workload** appears after the benchmark returns. It spans the earliest measured client
+  start through the last client finish, including the final write drain. The benchmark reports both
+  bounds as Unix milliseconds in `Workload window (Unix ms)`. The Grafana request to close startup
+  and the coordinator's final setup can leave a short gap before the measured region begins.
+
+Each Grafana request has a five-second timeout. The runner warns on request failures and continues.
 
 Older binaries without this report line use the runner's profiling barriers, which include some
 coordinator overhead. The runner logs when it uses this approximation. If neither source provides
-a complete window, the runner skips the annotation.
+a complete window, the runner skips the measured workload annotation.
 
 The final report shows the mean and population standard deviation across MetaService workers in each pool
 (`net_pool<N>` for MemCache async requests and `AccWrk:<N>` for TCP transport). The coordinator takes

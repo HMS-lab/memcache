@@ -55,6 +55,7 @@ MAX_ACTIVE_TRACES = 64
 MAX_PROCESSES = 32
 MAX_NUMA_NODE = 1023
 BENCHMARK_PAUSE_SECONDS = 60
+GRAFANA_TIMEOUT_SECONDS = 5
 WORKLOAD_OPTIONS = {
     "completion_mode": ("poll", "wait"),
     "numa_mem": ("bind", "preferred", "none"),
@@ -935,9 +936,10 @@ def stop_offcpu(offcpu_handle):
 class WorkloadProfile:
     """Synchronize runner-owned collection with the native client's two barriers."""
 
-    def __init__(self, cfg, perf_data):
+    def __init__(self, cfg, perf_data, startup_annotation_id=None):
         self.cfg = cfg
         self.perf_data = perf_data
+        self.startup_annotation_id = startup_annotation_id
         self.offcpu = None
         self.started_at = None
         self.start = None
@@ -951,6 +953,8 @@ class WorkloadProfile:
             self.offcpu = start_offcpu(self.cfg, self.perf_data, target_pids)
             if tool_enabled(self.cfg, "offcpu") and self.offcpu is None:
                 raise RuntimeError("off-CPU collection could not start")
+            # The runner sends START as soon as this callback returns.
+            self.close_startup_annotation()
             self.started_at = datetime.now(timezone.utc)
             self.start = time.monotonic()
         elif message == b"D" and self.started_at is not None and self.duration_s is None:
@@ -960,8 +964,19 @@ class WorkloadProfile:
         else:
             raise RuntimeError(f"unexpected profile control message: {message!r}")
 
+    def close_startup_annotation(self):
+        annotation_id = self.startup_annotation_id
+        if annotation_id is None:
+            return
+        self.startup_annotation_id = None
+        payload = {"timeEnd": time.time_ns() // 1_000_000}
+        if grafana_request(self.cfg, "PATCH", f"/api/annotations/{annotation_id}", payload) is not None:
+            print(f"Grafana startup annotation {annotation_id} closed", flush=True)
+
     def close(self):
         stop_offcpu(self.offcpu)
+        # A failed launch or warmup may never reach the startup barrier.
+        self.close_startup_annotation()
 
 
 def finish_offcpu(cfg, args, offcpu_handle, started_at, duration_s):
@@ -998,7 +1013,8 @@ def grafana_request(cfg, method, path, payload):
         print("Warning: no Grafana url in the config, annotation not sent", file=sys.stderr)
         return None
 
-    command = ["curl", "-sS", "--noproxy", "*", "-X", method, "-w", "\n%{http_code}",
+    command = ["curl", "-sS", "--max-time", str(GRAFANA_TIMEOUT_SECONDS), "--noproxy", "*",
+               "-X", method, "-w", "\n%{http_code}",
                "-H", "Content-Type: application/json"]
     if token:
         command += ["-H", f"Authorization: Bearer {token}"]
@@ -1006,8 +1022,12 @@ def grafana_request(cfg, method, path, payload):
         command += ["-u", f"{grafana['user']}:{grafana.get('password', '')}"]
     command += ["--data", "@-", f"{url.rstrip('/')}{path}"]
 
-    result = subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True,
-                            errors="replace")
+    try:
+        result = subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True,
+                                errors="replace")
+    except OSError as error:
+        print(f"Warning: Grafana call failed: {error}", file=sys.stderr)
+        return None
     if result.returncode != 0:
         print(f"Warning: Grafana call failed: {result.stderr.strip()}", file=sys.stderr)
         return None
@@ -1020,6 +1040,17 @@ def grafana_request(cfg, method, path, payload):
         return json.loads(body)
     except ValueError:
         return {}
+
+
+def grafana_create_annotation(cfg, text, start_ms, end_ms):
+    grafana = cfg["grafana"]
+    payload = {"time": start_ms, "timeEnd": end_ms, "tags": list(grafana.get("tags", [])), "text": text}
+    if dashboard := (grafana.get("dashboard_uuid") or grafana.get("dashboard_uid")):
+        payload["dashboardUID"] = dashboard
+    if grafana.get("panel_id"):
+        payload["panelId"] = int(grafana["panel_id"])
+    body = grafana_request(cfg, "POST", "/api/annotations", payload)
+    return body.get("id") if body is not None else None
 
 
 def grafana_workload_annotation(cfg, text, output, profile):
@@ -1041,16 +1072,9 @@ def grafana_workload_annotation(cfg, text, output, profile):
     if end_ms < start_ms:
         print("Warning: workload end precedes start, skipping Grafana annotation", file=sys.stderr)
         return
-    grafana = cfg["grafana"]
-    payload = {"time": start_ms, "timeEnd": end_ms, "tags": list(grafana.get("tags", [])), "text": text}
-    if dashboard := (grafana.get("dashboard_uuid") or grafana.get("dashboard_uid")):
-        payload["dashboardUID"] = dashboard
-    if grafana.get("panel_id"):
-        payload["panelId"] = int(grafana["panel_id"])
-
-    body = grafana_request(cfg, "POST", "/api/annotations", payload)
-    if body is not None:
-        print(f"Grafana workload annotation {body.get('id')} created", flush=True)
+    annotation_id = grafana_create_annotation(cfg, text, start_ms, end_ms)
+    if annotation_id is not None:
+        print(f"Grafana workload annotation {annotation_id} created", flush=True)
 
 
 def connect_mongo(url):
@@ -1106,7 +1130,13 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
     )
     annotation_text = "<br>\n".join(html.escape(line, quote=False) for line in annotation_lines)
     perf_data = os.path.join(cwd, "perf.data")
-    profile = WorkloadProfile(cfg, perf_data)
+    startup_id = None
+    if tool_enabled(cfg, "grafana"):
+        now_ms = time.time_ns() // 1_000_000
+        startup_id = grafana_create_annotation(cfg, f"Startup<br>\n{annotation_text}", now_ms, now_ms)
+        if startup_id is not None:
+            print(f"Grafana startup annotation {startup_id} opened", flush=True)
+    profile = WorkloadProfile(cfg, perf_data, startup_id)
 
     started_at = datetime.now(timezone.utc)
     start = time.monotonic()
