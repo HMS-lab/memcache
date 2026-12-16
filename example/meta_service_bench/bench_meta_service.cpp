@@ -119,7 +119,7 @@ constexpr int kDefaultThreadCount = 4;
 constexpr int kDefaultOpsPerThread = 5000;
 constexpr int kDefaultKeySpaceSize = 20000;
 constexpr int kDefaultWarmupKeyCount = 5000;
-constexpr auto kWarmupReportInterval = std::chrono::seconds(5);
+constexpr auto kProgressReportInterval = std::chrono::seconds(5);
 constexpr uint64_t kDefaultBlobSize = SIZE_32K;
 constexpr int kDefaultPutPercent = 50;
 constexpr int kDefaultMinBatch = 1;
@@ -1060,7 +1060,7 @@ Result WarmupKeys(MetaNetClient &client, const BenchConfig &cfg, uint32_t rank, 
 
     const auto total = static_cast<size_t>(end - start);
     TermLog("[client %u] Warmup progress: 0/%zu keys written\n", rank, total);
-    auto nextReport = Clock::now() + kWarmupReportInterval;
+    auto nextReport = Clock::now() + kProgressReportInterval;
     for (auto index = start; index < end; ++index) {
         const auto &key = keyAt(index);
         const auto result = DoPut(client, key, rank, cfg.blobSize);
@@ -1072,7 +1072,7 @@ Result WarmupKeys(MetaNetClient &client, const BenchConfig &cfg, uint32_t rank, 
         const auto now = Clock::now();
         if (written < total && now >= nextReport) {
             TermLog("[client %u] Warmup progress: %zu/%zu keys written\n", rank, written, total);
-            nextReport = now + kWarmupReportInterval;
+            nextReport = now + kProgressReportInterval;
         }
     }
     TermLog("[client %u] Warmup complete: %zu/%zu keys written\n", rank, total, total);
@@ -1906,12 +1906,12 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
         TermLog("[client %u] Cannot open traces file %s\n", rank, cfg.trace.path.c_str());
         return false;
     }
-    auto nextWarmupReport = TraceClock::time_point::max();
+    const char *phaseName = phase == TracePhase::WARMUP ? "Warmup" : "Replay";
+    auto nextReport = TraceClock::now() + kProgressReportInterval;
     auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
     if (phase == TracePhase::WARMUP) {
         // IndexTraces validates the limit. The measured pass starts over with the same full shuffle.
         order.resize(cfg.trace.warmupTraces);
-        nextWarmupReport = TraceClock::now() + kWarmupReportInterval;
     }
 
     TraceCacheClient cache(transport, cfg, stats, rank, depth);
@@ -1933,14 +1933,15 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
         if (nextEvent == TraceClock::time_point::max()) {
             return gStopSignal == 0 && !transport.Failed() && nextTrace == order.size();
         }
-        const auto wakeAt = std::min(nextEvent, nextWarmupReport);
+        const auto wakeAt = std::min(nextEvent, nextReport);
         if (!WaitTraceDelay(wakeAt - TraceClock::now())) {
             break;
         }
-        if (phase == TracePhase::WARMUP && TraceClock::now() >= nextWarmupReport) {
-            TermLog("[client %u] Warmup progress: %zu/%zu traces replayed (%llu requests)\n", rank,
-                    nextTrace - active.size(), order.size(), static_cast<unsigned long long>(stats.replayedRequests));
-            nextWarmupReport = TraceClock::now() + kWarmupReportInterval;
+        const auto now = TraceClock::now();
+        if (now >= nextReport) {
+            TermLog("[client %u] %s progress: %zu/%zu traces replayed\n", rank, phaseName,
+                    nextTrace - active.size(), order.size());
+            nextReport = now + kProgressReportInterval;
         }
         if (wakeAt < nextEvent) {
             continue;
@@ -2424,6 +2425,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
         TermLog("[client %d] Startup barrier aborted\n", clientIndex);
         return 1;
     }
+    if (replay) {
+        TermLog("[client %d] Replay progress: 0/%zu traces replayed\n", clientIndex, cfg.trace.offsets.size());
+    }
     auto &result = shared.clients[clientIndex];
     double durationSec;
     {
@@ -2454,6 +2458,10 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
         result.workloadStartUs = startUs;
         result.workloadEndUs = endUs;
         durationSec = (endUs - startUs) / static_cast<double>(kMicroSecPerSec);
+    }
+    if (replay) {
+        TermLog("[client %d] Replay complete: %zu/%zu traces replayed, writes drained\n", clientIndex,
+                cfg.trace.offsets.size(), cfg.trace.offsets.size());
     }
 
     // The duration above excludes this wait. Keep rank resources and callbacks alive for slower clients.

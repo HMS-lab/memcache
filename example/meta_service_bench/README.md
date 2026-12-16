@@ -276,9 +276,9 @@ and [pyroscope.ebpf configuration](https://grafana.com/docs/alloy/latest/referen
 ./build/example/meta_service_bench/bench_meta_service -p 2 -t 4 -q 16 -b 32,32 --completion-mode poll
 ```
 
-The CLI reports warmup progress for each client at startup, roughly every five seconds during longer warmups,
-and at completion. Synthetic workloads report keys written. Trace replay reports sessions and requests replayed,
-and marks warmup complete after pending writes drain.
+The CLI reports each client's progress at the start, roughly every five seconds, and at completion. Synthetic warmup
+reports keys written. Trace warmup and measured replay report traces replayed and mark completion after pending writes
+drain.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
