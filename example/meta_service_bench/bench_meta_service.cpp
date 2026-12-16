@@ -119,6 +119,7 @@ constexpr int kDefaultThreadCount = 4;
 constexpr int kDefaultOpsPerThread = 5000;
 constexpr int kDefaultKeySpaceSize = 20000;
 constexpr int kDefaultWarmupKeyCount = 5000;
+constexpr auto kWarmupReportInterval = std::chrono::seconds(5);
 constexpr uint64_t kDefaultBlobSize = SIZE_32K;
 constexpr int kDefaultPutPercent = 50;
 constexpr int kDefaultMinBatch = 1;
@@ -1046,6 +1047,38 @@ Result DoPut(MetaNetClient &client, const std::string &key, uint32_t rank, uint6
     return ret == MMC_OK ? updateResp.ret_ : ret;
 }
 
+template<typename KeyAt>
+Result WarmupKeys(MetaNetClient &client, const BenchConfig &cfg, uint32_t rank, KeyAt keyAt)
+{
+    using Clock = std::chrono::steady_clock;
+    const int64_t keyCount = cfg.warmupKeyCount;
+    const int64_t start = rank * keyCount / cfg.processCount;
+    const int64_t end = (rank + 1) * keyCount / cfg.processCount;
+    if (start == end) {
+        return MMC_OK;
+    }
+
+    const auto total = static_cast<size_t>(end - start);
+    TermLog("[client %u] Warmup progress: 0/%zu keys written\n", rank, total);
+    auto nextReport = Clock::now() + kWarmupReportInterval;
+    for (auto index = start; index < end; ++index) {
+        const auto &key = keyAt(index);
+        const auto result = DoPut(client, key, rank, cfg.blobSize);
+        if (result != MMC_OK) {
+            TermLog("[client %u] Warmup Put failed for %s: %d\n", rank, key.c_str(), result);
+            return result;
+        }
+        const auto written = static_cast<size_t>(index + 1 - start);
+        const auto now = Clock::now();
+        if (written < total && now >= nextReport) {
+            TermLog("[client %u] Warmup progress: %zu/%zu keys written\n", rank, written, total);
+            nextReport = now + kWarmupReportInterval;
+        }
+    }
+    TermLog("[client %u] Warmup complete: %zu/%zu keys written\n", rank, total, total);
+    return MMC_OK;
+}
+
 struct WorkloadOperation {
     bool put;
     std::vector<std::string> keys;
@@ -1137,18 +1170,9 @@ public:
 
     Result Warmup(MetaNetClient &client) override
     {
-        const int64_t keyCount = cfg_.warmupKeyCount;
-        const int64_t start = rank_ * keyCount / cfg_.processCount;
-        const int64_t end = (rank_ + 1) * keyCount / cfg_.processCount;
-        for (int64_t index = start; index < end; ++index) {
-            const auto &key = readKeys_[static_cast<size_t>(index)];
-            Result result = DoPut(client, key, rank_, cfg_.blobSize);
-            if (result != MMC_OK) {
-                TermLog("[client %u] Warmup Put failed for %s: %d\n", rank_, key.c_str(), result);
-                return result;
-            }
-        }
-        return MMC_OK;
+        return WarmupKeys(client, cfg_, rank_, [this](int64_t index) -> const std::string & {
+            return readKeys_[static_cast<size_t>(index)];
+        });
     }
 
     std::unique_ptr<WorkloadStream> CreateStream(int threadIndex,
@@ -1212,18 +1236,7 @@ public:
 
     Result Warmup(MetaNetClient &client) override
     {
-        const int64_t count = cfg_.warmupKeyCount;
-        const auto start = rank_ * count / cfg_.processCount;
-        const auto end = (rank_ + 1) * count / cfg_.processCount;
-        for (auto index = start; index < end; ++index) {
-            const auto key = MakeRandomKey(index);
-            const auto result = DoPut(client, key, rank_, cfg_.blobSize);
-            if (result != MMC_OK) {
-                TermLog("[client %u] Warmup Put failed for %s: %d\n", rank_, key.c_str(), result);
-                return result;
-            }
-        }
-        return MMC_OK;
+        return WarmupKeys(client, cfg_, rank_, MakeRandomKey);
     }
 
     std::unique_ptr<WorkloadStream> CreateStream(int, std::chrono::steady_clock::time_point workloadStart) const override
@@ -1893,10 +1906,12 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
         TermLog("[client %u] Cannot open traces file %s\n", rank, cfg.trace.path.c_str());
         return false;
     }
+    auto nextWarmupReport = TraceClock::time_point::max();
     auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
     if (phase == TracePhase::WARMUP) {
         // IndexTraces validates the limit. The measured pass starts over with the same full shuffle.
         order.resize(cfg.trace.warmupTraces);
+        nextWarmupReport = TraceClock::now() + kWarmupReportInterval;
     }
 
     TraceCacheClient cache(transport, cfg, stats, rank, depth);
@@ -1918,8 +1933,17 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
         if (nextEvent == TraceClock::time_point::max()) {
             return gStopSignal == 0 && !transport.Failed() && nextTrace == order.size();
         }
-        if (!WaitTraceDelay(nextEvent - TraceClock::now())) {
+        const auto wakeAt = std::min(nextEvent, nextWarmupReport);
+        if (!WaitTraceDelay(wakeAt - TraceClock::now())) {
             break;
+        }
+        if (phase == TracePhase::WARMUP && TraceClock::now() >= nextWarmupReport) {
+            TermLog("[client %u] Warmup progress: %zu/%zu traces replayed (%llu requests)\n", rank,
+                    nextTrace - active.size(), order.size(), static_cast<unsigned long long>(stats.replayedRequests));
+            nextWarmupReport = TraceClock::now() + kWarmupReportInterval;
+        }
+        if (wakeAt < nextEvent) {
+            continue;
         }
         // Prioritize an overdue lease release even when an earlier session event is also ready.
         if (writes.NextEvent() <= nextSession || (writes.HoldsLeases() && writes.NextEvent() <= TraceClock::now())) {
@@ -1946,7 +1970,7 @@ bool RunTraceWarmup(bench::AsyncTransport &transport, const BenchConfig &cfg, ui
     if (cfg.trace.warmupTraces == 0) {
         return true;
     }
-    TermLog("[client %u] Warming up with %zu traces\n", rank, cfg.trace.warmupTraces);
+    TermLog("[client %u] Warmup progress: 0/%zu traces replayed\n", rank, cfg.trace.warmupTraces);
     try {
         // Keep warmup metrics separate and their latency histograms off the stack.
         auto warmup = std::make_unique<ThreadStats>();
@@ -1968,7 +1992,8 @@ bool RunTraceWarmup(bench::AsyncTransport &transport, const BenchConfig &cfg, ui
         TermLog("[client %u] Trace warmup failed: %s\n", rank, error.what());
         return false;
     }
-    TermLog("[client %u] Trace warmup complete, waiting for measured replay\n", rank);
+    TermLog("[client %u] Warmup complete: %zu/%zu traces replayed, writes drained\n", rank,
+            cfg.trace.warmupTraces, cfg.trace.warmupTraces);
     return true;
 }
 
