@@ -370,6 +370,11 @@ The runner executes `bench.rerun` rounds. Each round visits the workloads in `it
 each workload against all builds in `bench` order before moving to the next workload. Stdout marks each
 round's beginning and end and shows the build, workload, and round number before each benchmark.
 
+The runner pauses for 60 seconds between consecutive benchmarks, including across builds and reruns.
+It previews the next build, workload and round, then counts down in place once per second in a terminal.
+Redirected output shows a compact countdown. The pause falls outside benchmark timing and Grafana
+annotations. The first benchmark starts immediately and the runner exits without a final pause.
+
 Set an optional top-level `tag`, for example `tag: "metadata-baseline"`, to label every MongoDB
 result from the config with the same nonempty string across all builds, workloads, and reruns.
 The runner writes `tag` as the first application field in each tagged document. Omit the setting

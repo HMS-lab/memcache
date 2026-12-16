@@ -302,23 +302,45 @@ while True:
 
 
 class SchedulingTest(unittest.TestCase):
-    # Every repeat must finish the full matrix with the same tag, even if a benchmark exits unsuccessfully.
+    # Pause once between consecutive launches, including build, workload and rerun changes after failed runs.
     def test_main_runs_repeats_before_iterations_and_builds(self):
         targets = {"baseline": {}, "candidate": {}}
         iterations = {"read-heavy": {}, "mixed": {}}
-        cfg = {"tag": "matrix-run", "bench": targets, "iterations": iterations}
+        cfg = {"tag": "matrix-run", "bench": targets, "iterations": iterations, "grafana": {"enabled": True}}
         exit_codes = [0, 3, 0, 0, 0, 0, 5, 0]
+        launches = []
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def launch(*_args):
+            launches.append(clock.monotonic())
+            return exit_codes[len(launches) - 1]
+
+        clock.sleep.side_effect = advance
         with (
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             mock.patch.object(sys, "argv", ["runner.py", "--config", __file__]),
             mock.patch.object(RUNNER, "load_config", return_value=cfg),
             mock.patch.object(RUNNER, "parse_targets", return_value=(targets, 2)),
             mock.patch.object(RUNNER, "parse_iterations", return_value=iterations),
-            mock.patch.object(RUNNER, "run_workload", side_effect=exit_codes) as run_workload,
+            mock.patch.object(RUNNER, "time", clock),
+            mock.patch.object(RUNNER, "grafana_request") as grafana,
+            mock.patch.object(RUNNER, "run_workload", side_effect=launch) as run_workload,
         ):
             with self.assertRaises(SystemExit) as exit_status:
                 RUNNER.main()
         self.assertEqual(exit_status.exception.code, 3)
+        self.assertEqual(launches, [60 * i for i in range(len(exit_codes))])
+        self.assertEqual(clock.monotonic(), launches[-1])
+        grafana.assert_not_called()
+        previews = [line for line in stdout.getvalue().splitlines() if line.startswith("Next benchmark")]
+        self.assertEqual(previews, [
+            f"Next benchmark in 60s | memcache: {target} | workload: {workload} | {run}/{total}"
+            for target, workload, run, total in (call.args[3:] for call in run_workload.call_args_list[1:])
+        ])
         self.assertEqual([call.args[0]["tag"] for call in run_workload.call_args_list], [cfg["tag"]] * len(exit_codes))
         self.assertEqual([call.args[3:] for call in run_workload.call_args_list], [
             ("baseline", "read-heavy", 1, 2),
@@ -344,6 +366,22 @@ class SchedulingTest(unittest.TestCase):
             "memcache: candidate | workload: mixed | 2/2",
             "End rerun 2/2",
         ])
+
+    # Refresh the terminal each second while the stdout log gets a single preview without carriage returns.
+    def test_interactive_countdown_with_log(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+        log = io.StringIO()
+        with (
+            contextlib.redirect_stdout(RUNNER.StdoutTee(terminal, log)),
+            mock.patch.object(RUNNER, "time") as clock,
+        ):
+            clock.monotonic.side_effect = [0, *range(60)]
+            RUNNER.pause_before_benchmark("next run")
+        self.assertEqual(log.getvalue().strip(), "Next benchmark in 60s | next run")
+        ticks = terminal.getvalue().rstrip().split("\r")[1:]
+        self.assertEqual(ticks, [f"Starting in {i:2d}s" for i in range(60, 0, -1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 60)
 
     # Save the live benchmark output and markers to a new file when the start timestamp collides.
     def test_stdout_log_matches_terminal_and_preserves_existing_file(self):

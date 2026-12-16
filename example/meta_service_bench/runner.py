@@ -54,6 +54,7 @@ MAX_KV_TOKEN_BYTES = ((1 << 64) - 1) // 64
 MAX_ACTIVE_TRACES = 64
 MAX_PROCESSES = 32
 MAX_NUMA_NODE = 1023
+BENCHMARK_PAUSE_SECONDS = 60
 WORKLOAD_OPTIONS = {
     "completion_mode": ("poll", "wait"),
     "numa_mem": ("bind", "preferred", "none"),
@@ -1189,6 +1190,24 @@ def open_stdout_log(path, started_at):
             suffix = f"-{attempt}"
 
 
+def pause_before_benchmark(label):
+    """Keep the break outside benchmark timing and Grafana annotations."""
+    print(f"\nNext benchmark in {BENCHMARK_PAUSE_SECONDS}s | {label}", flush=True)
+    console = sys.stdout.stdout if isinstance(sys.stdout, StdoutTee) else sys.stdout
+    interactive = console.isatty()
+    deadline = time.monotonic() + BENCHMARK_PAUSE_SECONDS
+    for remaining in range(BENCHMARK_PAUSE_SECONDS, 0, -1):
+        delay = deadline - time.monotonic() - (remaining - 1)
+        if delay <= 0:
+            continue
+        if interactive:
+            print(f"\rStarting in {remaining:2d}s", end="", file=console, flush=True)
+        elif remaining % 10 == 0 or remaining <= 5:
+            print(f"{remaining}s", end=" ", flush=True)
+        time.sleep(delay)
+    print(file=console if interactive else sys.stdout, flush=True)
+
+
 def main():
     started_at = datetime.now(timezone.utc)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -1217,6 +1236,7 @@ def main():
             client = None
 
         final_exit_code = 0
+        first_benchmark = True
         for run_number in range(1, rerun + 1):
             progress = f"{run_number}/{rerun}"
             print(f"\n=================== Begin rerun {progress} ===================", flush=True)
@@ -1224,6 +1244,9 @@ def main():
                 args = SimpleNamespace(**values, **vars(profiling))
                 for target_name, target in targets.items():
                     label = f"memcache: {target_name} | workload: {iteration_name} | {progress}"
+                    if not first_benchmark:
+                        pause_before_benchmark(label)
+                    first_benchmark = False
                     print(f"\n=========== {label} ===========", flush=True)
                     exit_code = run_workload(
                         {**cfg, "bench": target}, args, client, target_name, iteration_name, run_number, rerun,
