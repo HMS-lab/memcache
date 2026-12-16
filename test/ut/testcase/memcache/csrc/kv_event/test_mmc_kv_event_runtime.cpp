@@ -23,6 +23,14 @@
 #include "kv_event/mmc_kv_event_publisher.h"
 #include "mmc_types.h"
 
+#ifdef MMC_ENABLE_KV_EVENTS
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include "kv_event/mmc_kv_event_runtime.h"
+#include "kv_event/mmc_kv_event_zmq_transport.h"
+#endif
+
 using namespace ock::mmc;
 using namespace ock::mmc::kv_event;
 
@@ -87,6 +95,70 @@ KvEventConfig MakeConfig()
 }
 
 } // namespace
+
+#ifdef MMC_ENABLE_KV_EVENTS
+// 本机链路本地地址省略作用域时可直接绑定；已指定的作用域保持有效，不覆盖显式错误的索引。
+TEST(MmcKvEventZmqTest, BindLinkLocalIpv6)
+{
+    ifaddrs *interfaces = nullptr;
+    ASSERT_EQ(getifaddrs(&interfaces), 0);
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> guard(interfaces, freeifaddrs);
+    for (auto *ifa = interfaces; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET6 || !(ifa->ifa_flags & IFF_UP)) {
+            continue;
+        }
+        const auto *addr = reinterpret_cast<const sockaddr_in6 *>(ifa->ifa_addr);
+        if (!IN6_IS_ADDR_LINKLOCAL(&addr->sin6_addr)) {
+            continue;
+        }
+        char ip[INET6_ADDRSTRLEN]{};
+        ASSERT_NE(inet_ntop(AF_INET6, &addr->sin6_addr, ip, sizeof(ip)), nullptr);
+        const std::string prefix = std::string("tcp://[") + ip;
+        auto config = MakeConfig();
+        config.bindEndpoint = prefix + "]:*";
+        EXPECT_NE(MakeZmqPubTransport(config), nullptr);
+        EXPECT_EQ(config.bindEndpoint, prefix + "]:*");
+        config.bindEndpoint = prefix + "%" + std::to_string(if_nametoindex(ifa->ifa_name)) + "]:*";
+        EXPECT_NE(MakeZmqPubTransport(config), nullptr);
+        config.bindEndpoint = prefix + "%0]:*";
+        EXPECT_EQ(MakeZmqPubTransport(config), nullptr);
+        return;
+    }
+    GTEST_SKIP() << "No local link-local IPv6 address available";
+}
+
+// 非本机的链路本地地址不得回退到任意网卡或通配地址。
+TEST(MmcKvEventZmqTest, RejectNonLocalLinkLocalIpv6)
+{
+    auto config = MakeConfig();
+    config.bindEndpoint = "tcp://[fe80::ffff:ffff:ffff:fffe]:*";
+    EXPECT_EQ(MakeZmqPubTransport(config), nullptr);
+}
+
+// 非 IPv4 地址缺少方括号时，启动流程正常返回且 KV Events 保持禁用。
+TEST(MmcKvEventZmqTest, DisablePublisherForInvalidTcpHost)
+{
+    for (const auto *endpoint : {"tcp://::1:*", "tcp://fe80::1%eth0:*", "tcp://[::1:*", "tcp://::1]:*",
+                                 "tcp://localhost:*", "tcp://*:*", "tcp://[localhost]:*"}) {
+        auto config = MakeConfig();
+        config.bindEndpoint = endpoint;
+        MmcKvEventRuntime runtime;
+        runtime.Start(config, false);
+        EXPECT_FALSE(runtime.Enabled()) << endpoint;
+    }
+}
+
+// 进程内传输、IPv4 和带方括号的普通 IPv6 地址均可绑定。
+TEST(MmcKvEventZmqTest, BindOtherEndpoints)
+{
+    auto config = MakeConfig();
+    EXPECT_NE(MakeZmqPubTransport(config), nullptr);
+    config.bindEndpoint = "tcp://127.0.0.1:*";
+    EXPECT_NE(MakeZmqPubTransport(config), nullptr);
+    config.bindEndpoint = "tcp://[::1]:*";
+    EXPECT_NE(MakeZmqPubTransport(config), nullptr);
+}
+#endif
 
 TEST(MmcKvEventRuntimeConversionTest, ConvertsMetaObserverEvents)
 {
