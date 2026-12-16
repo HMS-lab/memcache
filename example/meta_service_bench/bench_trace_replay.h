@@ -48,6 +48,7 @@ struct TraceReplayConfig {
     int writeDelayMs = kDefaultTraceTransferMs;
     std::optional<int> maxIdleGapMs = kDefaultTraceIdleCapMs;
     size_t maxActiveTraces = kDefaultActiveTraces;
+    size_t warmupTraces = 0;
     uint32_t shuffleSeed = 0;
     bool sharePrefixes = true;
 };
@@ -102,7 +103,7 @@ inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &opt
         const auto &key = item.key();
         if (key != "batch_size" && key != "read_delay_ms" && key != "write_delay_ms" && key != "models" &&
             key != "max_idle_gap_ms" && key != "max_active_traces" && key != "shuffle_seed" &&
-            key != "share_prefixes") {
+            key != "share_prefixes" && key != "warmup_traces") {
             throw std::runtime_error("unknown trace option " + key);
         }
     }
@@ -118,24 +119,27 @@ inline void ConfigureTraceOptions(TraceReplayConfig &cfg, const std::string &opt
         throw std::runtime_error("share_prefixes must be true or false");
     }
     cfg.sharePrefixes = values.value("share_prefixes", true);
-    const auto delay = [&](const char *name) {
-        const auto ms = TraceUnsigned(values.at(name), name);
-        if (ms > std::numeric_limits<int>::max()) {
+    const auto nonnegativeInt = [&](const char *name) {
+        const auto value = TraceUnsigned(values.at(name), name);
+        if (value > std::numeric_limits<int>::max()) {
             throw std::runtime_error(std::string(name) + " is too large");
         }
-        return static_cast<int>(ms);
+        return static_cast<int>(value);
     };
+    if (values.contains("warmup_traces")) {
+        cfg.warmupTraces = nonnegativeInt("warmup_traces");
+    }
     if (values.contains("read_delay_ms")) {
-        cfg.readDelayMs = delay("read_delay_ms");
+        cfg.readDelayMs = nonnegativeInt("read_delay_ms");
     }
     if (values.contains("write_delay_ms")) {
-        cfg.writeDelayMs = delay("write_delay_ms");
+        cfg.writeDelayMs = nonnegativeInt("write_delay_ms");
     }
     if (values.contains("max_idle_gap_ms")) {
         if (values.at("max_idle_gap_ms").is_null()) {
             cfg.maxIdleGapMs.reset();
         } else {
-            cfg.maxIdleGapMs = delay("max_idle_gap_ms");
+            cfg.maxIdleGapMs = nonnegativeInt("max_idle_gap_ms");
         }
     }
     if (values.contains("max_active_traces")) {
@@ -216,6 +220,11 @@ inline void IndexTraces(TraceReplayConfig &cfg, uint64_t storageBytes)
     }
     if (file.bad() || cfg.offsets.empty()) {
         throw std::runtime_error("no readable JSONL traces in " + cfg.path);
+    }
+    if (cfg.warmupTraces > cfg.offsets.size()) {
+        throw std::runtime_error("workload.warmup_traces (" + std::to_string(cfg.warmupTraces) +
+                                 ") exceeds the number of traces in " + cfg.path + " (" +
+                                 std::to_string(cfg.offsets.size()) + ")");
     }
 }
 

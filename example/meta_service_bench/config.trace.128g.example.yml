@@ -18,6 +18,7 @@ iterations:
     numa_mem: none
     workload:
       mode: reply-traces
+      warmup_traces: 0 # Extra sessions per client before measurement, with separate keys
       traces_file: /home/chen_baihua/ai_traces/semianalysis-infrencex-052726-256k.jsonl
       batch_size: 128 # Logical pages of 64 tokens each, up to 256 MMC keys (K and V)
       read_delay_ms: 500

@@ -7,7 +7,7 @@ Processes appear as `bench_coord` (coordinator), `meta_service` (server), and `b
 (`top -c`). Linux short process names are limited to 15 visible characters; the command-line title
 retains the full name when the original argument storage has enough space.
 
-Each client process retains its `MetaNetClient` connection for registration, warmup, and server callbacks. A separate MemFabric connection submits measured requests asynchronously. Its handshake uses an invalid rank so it does not replace the registered connection. Request messages carry the registered rank where required.
+Each client process retains its `MetaNetClient` connection for registration, synthetic warmup, and server callbacks. A separate MemFabric connection submits trace warmup and measured requests asynchronously. Its handshake uses an invalid rank so it does not replace the registered connection. Request messages carry the registered rank where required.
 
 All processes finish registration, validated warmup, and async connection setup before the coordinator releases the startup barrier. Once a process drains its workload, it stops its timer and waits at the teardown barrier with its clients connected. Clients disconnect only after every process has drained its requests, including dependent Updates. Both barriers are outside workload measurement. Setup errors, failed warmup, or a client exiting before a barrier completes abort the run and release waiting peers.
 
@@ -97,8 +97,8 @@ to the benchmark's HTTP server. Measure the effect on the target host before com
 
 From the benchmark directory, set the binary and trace paths in [config.trace.example.yml](config.trace.example.yml)
 and run `python3 runner.py --config config.trace.example.yml`. Relative `traces_file` paths resolve from the
-runner's working directory. Each JSONL record is a session. Every client process visits the full
-file once, admitting sessions in a shuffled order derived from `shuffle_seed` and the client rank.
+runner's working directory. Each JSONL record is a session. During measurement every client visits
+the full file once, admitting sessions in a shuffled order derived from `shuffle_seed` and the client rank.
 One workload thread advances multiple active sessions while others wait for transfer, prefill,
 decode, or an idle gap. Within each session, it flattens subagent groups and serves requests in
 timestamp order, with one request in progress per session. The coordinator indexes file offsets
@@ -111,6 +111,16 @@ before launch. Each client seeks to a record and parses it when admitting that s
   64-character hexadecimal mock SHA-256 as the synthetic benchmark into every key, giving
   `trace:<session>:<mock_sha256>:<prefix_id>_k` and the corresponding `_v` key.
   [SemiAnalysis dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-with-subagents-052726-256k)
+- `workload.warmup_traces` sets the number of extra sessions **per client** before measurement.
+  It defaults to `0` and cannot exceed the number of JSONL records. For example, with
+  `warmup_traces: 3` and 16 clients, each client replays the first three sessions in its own shuffle
+  using the same concurrency, timing, batching and prefix sharing settings as measured replay.
+  Each client drains its writes and waits for all clients to finish warmup. Measurement then
+  restarts at the beginning of each client's shuffle, including those three sessions.
+  Warmup keys start with `warmup:trace:` and measured keys start with `trace:`. Warmup objects
+  occupy L3 until evicted and cannot produce measured hits. Client metrics, latency samples,
+  profiling and the coordinator's MetaService deltas exclude trace warmup. Live MetaService
+  counters include warmup traffic. The report and runner record the per-client warmup count.
 - `workload.share_prefixes` defaults to `true`. Clients replaying the same session can reuse
   each other's pages. Set it to `false` to append the client rank to each page identifier before
   the K/V suffix, for example `trace:0:<mock_sha256>:1:client:3_k`. Repeated requests

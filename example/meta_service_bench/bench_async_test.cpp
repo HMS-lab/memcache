@@ -582,7 +582,47 @@ void RunTracePrefixRaceTest()
     Check(opcodes == expected && stats->successCount[kOpPut] == 1);
 }
 
-// Both conversations appear at admission and finish decode independently. Their FIFO writes add exactly four pages.
+// Validate the trace count before launch and reject warmup RPC errors even when the transport stays connected.
+void RunTraceWarmupValidationTest()
+{
+    const int fd = memfd_create("trace-warmup-test", MFD_CLOEXEC);
+    Check(fd >= 0);
+    const std::string row = R"({"models":["test"],"block_size":64,"hash_id_scope":"local",)"
+        R"("requests":[{"t":0,"model":"test","in":64,"out":0,"hash_ids":[1],"api_time":0}]})";
+    Check(write(fd, row.data(), row.size()) == static_cast<ssize_t>(row.size()));
+
+    BenchConfig config;
+    bench::AsyncTransport transport;
+    constexpr uint32_t clientRank = 0;
+    constexpr uint64_t pageBytes = 8192;
+    constexpr size_t traceCount = 1;
+    Check(config.trace.warmupTraces == 0 && RunTraceWarmup(transport, config, clientRank));
+    config.trace.path = "/proc/self/fd/" + std::to_string(fd);
+    bench::ConfigureTraceOptions(config.trace,
+        R"({"warmup_traces":1,"models":{"test":{"model_type":"GQA","kv_bytes_per_token":128}}})",
+        MAX_BATCH_OP_COUNT);
+    Check(config.trace.warmupTraces == traceCount);
+    auto invalid = config.trace;
+    invalid.warmupTraces = traceCount + 1;
+    bool rejected = false;
+    try {
+        bench::IndexTraces(invalid, pageBytes);
+    } catch (const std::runtime_error &error) {
+        rejected = std::string(error.what()).find("warmup_traces") != std::string::npos;
+    }
+    Check(rejected);
+    bench::IndexTraces(config.trace, pageBytes);
+    bool attempted = false;
+    bench::AsyncTransportTest::SetSend(transport, [&](uint32_t, int16_t opcode, const std::string &) {
+        Check(opcode == ML_BATCH_IS_EXIST_REQ);
+        attempted = true;
+        return MMC_ERROR;
+    });
+    Check(!RunTraceWarmup(transport, config, clientRank) && attempted);
+    close(fd);
+}
+
+// Drain one warmup session under separate keys, then measure both concurrent sessions and their four FIFO writes.
 void RunConcurrentTraceReplayTest()
 {
     const int fd = memfd_create("trace-replay-test", MFD_CLOEXEC);
@@ -594,12 +634,14 @@ void RunConcurrentTraceReplayTest()
 
     BenchConfig config;
     constexpr size_t traceCount = 2;
+    constexpr size_t warmupCount = 1;
     constexpr size_t pagesPerTrace = 2;
     constexpr uint32_t clientRank = 0;
     constexpr uint64_t pageBytes = 8192;
     config.trace.path = "/proc/self/fd/" + std::to_string(fd);
     config.trace.batchPages = 1;
     config.trace.maxActiveTraces = traceCount;
+    config.trace.warmupTraces = warmupCount;
     config.trace.writeDelayMs = 0;
     config.trace.modelPageBytes.emplace("test", pageBytes);
     bench::IndexTraces(config.trace, pageBytes);
@@ -609,6 +651,7 @@ void RunConcurrentTraceReplayTest()
     std::vector<std::string> started;
     std::vector<std::string> writeProbes;
     std::vector<std::string> leased;
+    bool warming = true;
     auto stats = std::make_unique<ThreadStats>();
     bench::AsyncTransport transport;
     bench::AsyncTransportTest::SetSend(transport, [&](uint32_t seq, int16_t opcode, const std::string &bytes) {
@@ -617,14 +660,14 @@ void RunConcurrentTraceReplayTest()
             BatchIsExistRequest request;
             Check(leased.empty());
             Check(DecodeResponse(bytes, request) && request.keys_.size() == bench::kTraceKeysPerPage);
-            if (started.empty()) {
+            if (!warming && started.empty()) {
                 std::ostringstream snapshot;
                 AppendReplayMetrics(snapshot, "client=\"0\"", progress, traceCount);
                 const auto text = snapshot.str();
                 Check(text.find("memcache_bench_conversations_active{client=\"0\"} 2\n") != std::string::npos);
                 Check(text.find("field=\"requests\"} 1\n") != std::string::npos);
             }
-            auto &probes = started.size() < traceCount ? started : writeProbes;
+            auto &probes = started.size() < (warming ? warmupCount : traceCount) ? started : writeProbes;
             probes.push_back(request.keys_.front());
             BatchIsExistResponse({MMC_UNMATCHED_KEY, MMC_UNMATCHED_KEY}).Serialize(reply);
         } else if (opcode == ML_BATCH_ALLOC_REQ) {
@@ -651,6 +694,15 @@ void RunConcurrentTraceReplayTest()
         return MMC_OK;
     });
     stats->metrics = &metrics;
+    const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
+    Check(RunTraceWarmup(transport, config, clientRank));
+    const auto warmupPrefix = "warmup:" + TraceKeyPrefix(order.front());
+    Check(started == std::vector<std::string>{warmupPrefix + "1_k"});
+    Check(writeProbes == std::vector<std::string>{warmupPrefix + "1_k", warmupPrefix + "2_k"});
+    Check(leased.empty() && progress.completed.load() == 0 && metrics.writtenBytes.load() == 0);
+    warming = false;
+    started.clear();
+    writeProbes.clear();
     Check(RunTraceReplay(transport, config, *stats, clientRank, nullptr, &progress));
     Check(progress.completed.load() == traceCount && metrics.submitted.load() == traceCount);
     Check(metrics.writtenBytes.load() == traceCount * pagesPerTrace * pageBytes);
@@ -659,7 +711,6 @@ void RunConcurrentTraceReplayTest()
     Check(leased.empty() && writeProbes.size() == traceCount * pagesPerTrace);
     Check(stats->readKeys.misses == traceCount * pagesPerTrace);
     Check(stats->successCount[kOpPut] == traceCount * pagesPerTrace);
-    const auto order = bench::TraceOrder(traceCount, config.trace.shuffleSeed, clientRank);
     for (size_t i = 0; i < order.size(); ++i) {
         const auto prefix = TraceKeyPrefix(order[i]);
         Check(started[i] == prefix + "1_k");
@@ -681,6 +732,7 @@ int main()
     RunClientSnapshotTest();
     RunTracePartialAllocTest();
     RunTracePrefixRaceTest();
+    RunTraceWarmupValidationTest();
     RunConcurrentTraceReplayTest();
     constexpr int testOperations = 8;
     constexpr int testDepth = 4;

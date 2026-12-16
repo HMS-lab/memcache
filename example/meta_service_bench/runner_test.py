@@ -145,10 +145,25 @@ class TraceReplayConfigTest(unittest.TestCase):
         self.assertEqual(options["batch_size"], 128)
         self.assertEqual(options["models"]["claude-opus-4-7"]["kv_bytes_per_token"], 262144)
         self.assertEqual(options["max_active_traces"], 8)
+        self.assertEqual(options["warmup_traces"], 0)
         self.assertEqual(options["max_idle_gap_ms"], 5000)
         self.assertEqual(options["shuffle_seed"], 0)
         self.assertNotIn("share_prefixes", options)
         self.assertNotIn("store_decode_output", options)
+
+    # Forward an explicit session count while keeping older trace configs valid and the synthetic flag absent.
+    def test_trace_warmup_command(self):
+        workload = self.values["workload"]
+        workload.pop("warmup_traces")
+        for count in (None, 3):
+            if count is not None:
+                workload["warmup_traces"] = count
+            iteration = RUNNER.parse_iterations({"trace": self.values})["trace"]
+            args = SimpleNamespace(**iteration, perf=False, perf_target="meta")
+            command = RUNNER.build_command({"bench": {"binary": "bench"}}, args)
+            self.assertNotIn("-w", command)
+            options = json.loads(command[command.index("--trace-options") + 1])
+            self.assertEqual(options.get("warmup_traces"), count)
 
     # Forward both boolean modes to the native client, including false from the 16-client example.
     def test_trace_prefix_sharing(self):
@@ -180,6 +195,10 @@ class TraceReplayConfigTest(unittest.TestCase):
             ({"batch_size": 0}, "batch_size"),
             ({"batch_size": 8193}, "batch_size"),
             ({"max_active_traces": 0}, "max_active_traces"),
+            ({"warmup_traces": -1}, "warmup_traces"),
+            ({"warmup_traces": True}, "warmup_traces"),
+            ({"warmup_traces": 1.5}, "warmup_traces"),
+            ({"warmup_traces": None}, "warmup_traces"),
             ({"max_idle_gap_ms": -1}, "max_idle_gap_ms"),
             ({"shuffle_seed": 1 << 32}, "shuffle_seed"),
             ({"share_prefixes": "false"}, "share_prefixes"),
@@ -205,7 +224,7 @@ class TraceReplayConfigTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 RUNNER.parse_iterations({"trace": {**self.values, "workload": {**workload, "max_idle_gap_ms": cap}}})
 
-    # Preserve committed bytes independently of replay page counts, model requests and EXISTS statistics.
+    # Keep the per-client warmup count separate from measured bytes, pages, requests and EXISTS statistics.
     def test_trace_report_metrics(self):
         report = (
             "Benchmark report:\n"
@@ -215,6 +234,7 @@ class TraceReplayConfigTest(unittest.TestCase):
             "Get pages: hits=4 misses=3 errors=1\n"
             "Written bytes: 12288\n"
             "Replayed model requests: 2\n"
+            "Warmup traces per client: 3\n"
             "Trace prefixes shared across clients: false\n"
             "Trace page size: 64 tokens, 2 MMC keys per page\n"
             'Trace page bytes by model: {"small":8192,"large":16777216}\n'
@@ -225,6 +245,7 @@ class TraceReplayConfigTest(unittest.TestCase):
         self.assertEqual(result["rpc_exists_avg_us"], 3.2)
         self.assertEqual(result["written_bytes"], 12288)
         self.assertEqual(result["replayed_requests"], 2)
+        self.assertEqual(result["warmup_traces"], 3)
         self.assertIs(result["share_prefixes"], False)
         self.assertEqual(result["read_pages"], {"hits": 4, "misses": 3, "errors": 1})
         self.assertEqual(result["page_size_tokens"], 64)

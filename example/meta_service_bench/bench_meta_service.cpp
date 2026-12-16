@@ -721,13 +721,16 @@ class MetricsSampler {
 public:
     explicit MetricsSampler(int intervalMs) : intervalMs_(intervalMs) {}
 
-    void Start()
+    void Start(bool sampleBeforeRelease = false)
     {
         if (intervalMs_ <= 0) {
             return;
         }
+        if (sampleBeforeRelease) {
+            SampleOnce();
+        }
         running_.store(true, std::memory_order_relaxed);
-        worker_ = std::thread([this]() { Run(); });
+        worker_ = std::thread([this, sampleBeforeRelease]() { Run(sampleBeforeRelease); });
     }
 
     void Stop()
@@ -833,10 +836,13 @@ private:
         return !values.empty();
     }
 
-    void Run()
+    void Run(bool alreadySampled)
     {
         while (running_.load(std::memory_order_relaxed)) {
-            SampleOnce();
+            if (!alreadySampled) {
+                SampleOnce();
+            }
+            alreadySampled = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs_));
         }
     }
@@ -957,6 +963,7 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     }
     if (!cfg.trace.path.empty()) {
         std::cout << "Replayed model requests: " << replayedRequests << "\n"
+                  << "Warmup traces per client: " << cfg.trace.warmupTraces << "\n"
                   << "Trace prefixes shared across clients: " << (cfg.trace.sharePrefixes ? "true" : "false") << "\n"
                   << "Trace page size: " << bench::kTracePageTokens << " tokens, " << bench::kTraceKeysPerPage
                   << " MMC keys per page\n"
@@ -1742,15 +1749,19 @@ private:
     TraceClock::time_point readyAt_ = TraceClock::time_point::max();
 };
 
-std::string TraceKeyPrefix(size_t traceIndex)
+enum class TracePhase { WARMUP, MEASURED };
+
+std::string TraceKeyPrefix(size_t traceIndex, TracePhase phase = TracePhase::MEASURED)
 {
-    return "trace:" + std::to_string(traceIndex) + ":" + kKeyHexSegment + ":";
+    const auto prefix = phase == TracePhase::WARMUP ? "warmup:trace:" : "trace:";
+    return prefix + std::to_string(traceIndex) + ":" + kKeyHexSegment + ":";
 }
 
 class TraceSession {
 public:
-    TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests, ReplayProgress *progress = nullptr)
-        : keyPrefix_(TraceKeyPrefix(traceIndex)), requests_(std::move(requests)),
+    TraceSession(size_t traceIndex, std::vector<bench::TraceRequest> requests, ReplayProgress *progress,
+                 TracePhase phase = TracePhase::MEASURED)
+        : keyPrefix_(TraceKeyPrefix(traceIndex, phase)), requests_(std::move(requests)),
           traceIndex_(traceIndex), progress_(progress)
     {
         if (progress_ != nullptr) {
@@ -1858,14 +1869,18 @@ private:
 };
 
 bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, ThreadStats &stats, uint32_t rank,
-                    std::atomic<uint32_t> *depth, ReplayProgress *progress = nullptr)
+                    std::atomic<uint32_t> *depth, ReplayProgress *progress, TracePhase phase = TracePhase::MEASURED)
 {
     std::ifstream file(cfg.trace.path, std::ios::binary);
     if (!file) {
         TermLog("[client %u] Cannot open traces file %s\n", rank, cfg.trace.path.c_str());
         return false;
     }
-    const auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
+    auto order = bench::TraceOrder(cfg.trace.offsets.size(), cfg.trace.shuffleSeed, rank);
+    if (phase == TracePhase::WARMUP) {
+        // IndexTraces validates the limit. The measured pass starts over with the same full shuffle.
+        order.resize(cfg.trace.warmupTraces);
+    }
 
     TraceCacheClient cache(transport, cfg, stats, rank, depth);
     TraceWriteQueue writes;
@@ -1878,7 +1893,7 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
             while (nextTrace < order.size() && active.size() < cfg.trace.maxActiveTraces && gStopSignal == 0) {
                 const auto index = order[nextTrace++];
                 auto requests = bench::ReadTrace(file, cfg.trace, index);
-                active.emplace(TraceClock::now(), TraceSession(index, std::move(requests), progress));
+                active.emplace(TraceClock::now(), TraceSession(index, std::move(requests), progress, phase));
             }
         }
         const auto nextSession = active.empty() ? TraceClock::time_point::max() : active.begin()->first;
@@ -1907,6 +1922,37 @@ bool RunTraceReplay(bench::AsyncTransport &transport, const BenchConfig &cfg, Th
         }
     }
     return false;
+}
+
+bool RunTraceWarmup(bench::AsyncTransport &transport, const BenchConfig &cfg, uint32_t rank)
+{
+    if (cfg.trace.warmupTraces == 0) {
+        return true;
+    }
+    TermLog("[client %u] Warming up with %zu traces\n", rank, cfg.trace.warmupTraces);
+    try {
+        // Leave the shared worker metrics, queue depth, conversation slots and measured samples untouched.
+        ThreadStats warmup;
+        if (!RunTraceReplay(transport, cfg, warmup, rank, nullptr, nullptr, TracePhase::WARMUP)) {
+            TermLog("[client %u] Trace warmup interrupted or transport failed\n", rank);
+            return false;
+        }
+        for (int i = 0; i < kOpTypeCount; ++i) {
+            if (warmup.failureCount[i] != 0) {
+                TermLog("[client %u] Trace warmup failed during %s\n", rank, bench::kOperationNames[i]);
+                return false;
+            }
+        }
+        if (warmup.readKeys.requested != warmup.readKeys.hits + warmup.readKeys.misses) {
+            TermLog("[client %u] Trace warmup failed to read prompt pages\n", rank);
+            return false;
+        }
+    } catch (const std::exception &error) {
+        TermLog("[client %u] Trace warmup failed: %s\n", rank, error.what());
+        return false;
+    }
+    TermLog("[client %u] Trace warmup complete, waiting for measured replay\n", rank);
+    return true;
 }
 
 // Preserve the original interface for in-process tests. Production clients prepare keys before START.
@@ -2328,6 +2374,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
     TermLog("[client %d] Queue depth/thread=%d, mode=%s, maximum logical concurrency=%llu\n", clientIndex,
         cfg.queueDepth, cfg.waitCompletions ? "wait" : "poll",
         static_cast<unsigned long long>(cfg.processCount) * cfg.threadCount * cfg.queueDepth);
+    if (replay && !RunTraceWarmup(transport, cfg, rank)) {
+        return 1;
+    }
     // Start the timed workload only after every process has finished warmup.
     if (!bench::WaitForBarrier(barrierFd, bench::BarrierMessage::READY, bench::BarrierMessage::START)) {
         TermLog("[client %d] Startup barrier aborted\n", clientIndex);
@@ -2807,6 +2856,7 @@ int main(int argc, char *argv[])
     if (!cfg.trace.path.empty()) {
         std::cout << "  Traces file:  " << cfg.trace.path << "\n"
                   << "  Traces/proc:  " << cfg.trace.offsets.size() << "\n"
+                  << "  Warmup traces/proc: " << cfg.trace.warmupTraces << "\n"
                   << "  Active traces: " << cfg.trace.maxActiveTraces << " per process\n"
                   << "  Gap cap:      " << (cfg.trace.maxIdleGapMs ?
                       std::to_string(*cfg.trace.maxIdleGapMs) + " ms" : "uncapped") << "\n"
@@ -2857,7 +2907,9 @@ int main(int argc, char *argv[])
         std::cout << std::endl;
     }
     MetricsSampler metricsSampler(cfg.metricsIntervalMs);
-    metricsSampler.Start();
+    if (cfg.trace.warmupTraces == 0) {
+        metricsSampler.Start();
+    }
 
     pid_t perfPid = -1;
 
@@ -2921,6 +2973,10 @@ int main(int argc, char *argv[])
             return false;
         }
         // Every client has finished warmup and transport setup and is waiting for START.
+        if (cfg.trace.warmupTraces != 0) {
+            // Include the warmed cache occupancy in the baseline, excluding warmup RPCs from deltas.
+            metricsSampler.Start(true);
+        }
         std::vector<pid_t> targets = clientPids;
         if (cfg.perfTarget == PerfTarget::kMeta) {
             targets = {metaPid};

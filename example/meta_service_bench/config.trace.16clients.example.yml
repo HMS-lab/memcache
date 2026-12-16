@@ -17,6 +17,7 @@ iterations:
     numa_mem: none
     workload:
       mode: reply-traces
+      warmup_traces: 0 # Extra sessions per client before measurement, with separate keys
       traces_file: /home/chen_baihua/ai_traces/semianalysis-infrencex-052726-256k.jsonl
       share_prefixes: false
       max_active_traces: 10 # Per client
