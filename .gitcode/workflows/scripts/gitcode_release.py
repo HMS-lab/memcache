@@ -235,7 +235,7 @@ def render_changes(entries):
 def render_direct_commits(direct, repo):
     if not direct:
         return []
-    lines = ["", "## Other Commits", "", "以下提交未确认关联 PR，覆盖范围尚未确认：", ""]
+    lines = ["", "## Other Commits", "", "The following commits have no confirmed PR association. Coverage is uncertain.", ""]
     for sha, subject in direct:
         lines.append(bullet(f"[{sha[:8]}](https://gitcode.com/{repo}/commit/{sha}) — {safe_title(subject)}"))
     return lines
@@ -245,7 +245,7 @@ def render_notes(repo, base_tag, tag, prs, direct, newcomers, release_date):
     entries = change_entries(prs)
     lines = [f"# memcache {tag} - {release_date}", ""]
     if direct:
-        lines.extend(["自动生成草稿：存在未确认关联 PR 的提交，覆盖范围尚未确认。", ""])
+        lines.extend(["Generated draft. Some commits have no confirmed PR association, so coverage is uncertain.", ""])
     lines.extend(
         [
             "## Installation",

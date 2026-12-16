@@ -25,13 +25,6 @@ namespace mmc {
 
 static constexpr int MAX_CONF_ITEM_COUNT = 100;
 
-void StringToUpper(std::string &str)
-{
-    for (char &c : str) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    }
-}
-
 Configuration::~Configuration()
 {
     for (auto validator : mValueValidator) {
@@ -42,6 +35,74 @@ Configuration::~Configuration()
     }
     mValueValidator.clear();
     mValueConverter.clear();
+}
+
+bool Configuration::ApplyTlsSettings(const local_config &config)
+{
+    bool res = true;
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_ENABLE.first, config.tls_enable);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CA_PATH.first, config.tls_ca_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CRL_PATH.first, config.tls_ca_crl_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CERT_PATH.first, config.tls_cert_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_KEY_PATH.first, config.tls_key_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_KEY_PASS_PATH.first, config.tls_key_pass_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_PACKAGE_PATH.first, config.tls_package_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_DECRYPTER_PATH.first, config.tls_decrypter_path);
+
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_ENABLE.first, config.config_store_tls_enable);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CA_PATH.first, config.config_store_tls_ca_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CRL_PATH.first, config.config_store_tls_ca_crl_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CERT_PATH.first, config.config_store_tls_cert_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_KEY_PATH.first, config.config_store_tls_key_path);
+    res &=
+        SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_KEY_PASS_PATH.first, config.config_store_tls_key_pass_path);
+    res &=
+        SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_PACKAGE_PATH.first, config.config_store_tls_package_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_DECRYPTER_PATH.first,
+                                  config.config_store_tls_decrypter_path);
+
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_ENABLE.first, config.hcom_tls_enable);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CA_PATH.first, config.hcom_tls_ca_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CRL_PATH.first, config.hcom_tls_ca_crl_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CERT_PATH.first, config.hcom_tls_cert_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_KEY_PATH.first, config.hcom_tls_key_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_KEY_PASS_PATH.first, config.hcom_tls_key_pass_path);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_DECRYPTER_PATH.first, config.hcom_tls_decrypter_path);
+    return res;
+}
+
+bool Configuration::ApplyClientSettings(const local_config &config)
+{
+    bool res = true;
+    res &=
+        SetWithTypeAutoConvert(ConfConstant::OKC_MMC_CLIENT_RETRY_MILLISECONDS.first, config.client_retry_milliseconds);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_TIMEOUT_SECONDS.first, config.client_timeout_seconds);
+    res &=
+        SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_READ_THREAD_POOL_SIZE.first, config.read_thread_pool_size);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_WRITE_THREAD_POOL_SIZE.first,
+                                  config.write_thread_pool_size);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_AGGREGATE_IO.first, config.aggregate_io);
+    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_AGGREGATE_NUM.first, config.aggregate_num);
+    return res;
+}
+
+bool Configuration::ApplyLogSettings(const local_config &config)
+{
+    using namespace ConfConstant;
+    bool res = SetWithTypeAutoConvert(OCK_MMC_LOG_LEVEL.first, config.log_level);
+    if (config.log_path[0] != '\0') {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_PATH.first, config.log_path);
+    }
+    if (config.log_output_target[0] != '\0') {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_OUTPUT_TARGET.first, config.log_output_target);
+    }
+    if (config.log_rotation_file_size != 0) {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, config.log_rotation_file_size);
+    }
+    if (config.log_rotation_file_count != 0) {
+        res &= SetWithTypeAutoConvert(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, config.log_rotation_file_count);
+    }
+    return res;
 }
 
 bool Configuration::Setup(const local_config *config)
@@ -70,7 +131,7 @@ bool Configuration::Setup(const local_config *config)
     const std::string deploymentMode(config->deployment_mode,
                                      strnlen(config->deployment_mode, sizeof(config->deployment_mode)));
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE.first, deploymentMode);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_LOG_LEVEL.first, config->log_level);
+    res &= ApplyLogSettings(*config);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE.first, config->world_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL.first, config->protocol);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL.first, config->hcom_url);
@@ -78,44 +139,9 @@ bool Configuration::Setup(const local_config *config)
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_HBM_SIZE.first, config->hbm_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first, config->max_dram_size);
     res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE.first, config->max_hbm_size);
-    res &= SetWithTypeAutoConvert(ConfConstant::OKC_MMC_CLIENT_RETRY_MILLISECONDS.first,
-                                  config->client_retry_milliseconds);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_TIMEOUT_SECONDS.first, config->client_timeout_seconds);
-    res &=
-        SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_READ_THREAD_POOL_SIZE.first, config->read_thread_pool_size);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_WRITE_THREAD_POOL_SIZE.first,
-                                  config->write_thread_pool_size);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_AGGREGATE_IO.first, config->aggregate_io);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CLIENT_AGGREGATE_NUM.first, config->aggregate_num);
+    res &= ApplyClientSettings(*config);
 
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_ENABLE.first, config->tls_enable);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CA_PATH.first, config->tls_ca_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CRL_PATH.first, config->tls_ca_crl_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_CERT_PATH.first, config->tls_cert_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_KEY_PATH.first, config->tls_key_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_KEY_PASS_PATH.first, config->tls_key_pass_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_PACKAGE_PATH.first, config->tls_package_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_TLS_DECRYPTER_PATH.first, config->tls_decrypter_path);
-
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_ENABLE.first, config->config_store_tls_enable);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CA_PATH.first, config->config_store_tls_ca_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CRL_PATH.first, config->config_store_tls_ca_crl_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_CERT_PATH.first, config->config_store_tls_cert_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_KEY_PATH.first, config->config_store_tls_key_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_KEY_PASS_PATH.first,
-                                  config->config_store_tls_key_pass_path);
-    res &=
-        SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_PACKAGE_PATH.first, config->config_store_tls_package_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_CS_TLS_DECRYPTER_PATH.first,
-                                  config->config_store_tls_decrypter_path);
-
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_ENABLE.first, config->hcom_tls_enable);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CA_PATH.first, config->hcom_tls_ca_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CRL_PATH.first, config->hcom_tls_ca_crl_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_CERT_PATH.first, config->hcom_tls_cert_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_KEY_PATH.first, config->hcom_tls_key_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_KEY_PASS_PATH.first, config->hcom_tls_key_pass_path);
-    res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_HCOM_TLS_DECRYPTER_PATH.first, config->hcom_tls_decrypter_path);
+    res &= ApplyTlsSettings(*config);
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_DYNAMIC_CONFIG_ENABLE.first, config->dynamic_config_enable);
     res &= SetWithTypeAutoConvert(ConfConstant::OCK_MMC_DYNAMIC_CONFIG_INTERVAL.first, config->dynamic_config_interval);
     if (res) {
@@ -124,6 +150,25 @@ bool Configuration::Setup(const local_config *config)
         WarnIfMetaServiceUrlLoopback();
     }
     return res;
+}
+
+void Configuration::LogLoadedSettings(KVParser &kvParser, uint32_t size)
+{
+    MMC_LOG_INFO("Loaded " << size << " config items:");
+    for (uint32_t i = 0; i < size; i++) {
+        std::string key;
+        std::string value;
+        kvParser.GetI(i, key, value);
+        // Peer settings are registered, validated and logged with sensitive values masked.
+        // Skip parsing and logging third-party keys such as ubsio.* to protect secrets.
+        if (IsExternalConf(key)) {
+            continue;
+        }
+        if (IsSensitiveConf(key)) {
+            value = "******";
+        }
+        MMC_LOG_INFO("  " << key << " = " << value);
+    }
 }
 
 bool Configuration::LoadFromFile(const std::string &filePath)
@@ -161,21 +206,7 @@ bool Configuration::LoadFromFile(const std::string &filePath)
         return false;
     }
 
-    MMC_LOG_INFO("Loaded " << size << " config items:");
-    for (uint32_t i = 0; i < size; i++) {
-        std::string key;
-        std::string value;
-        kvParser->GetI(i, key, value);
-        // Both components register and validate both sets of settings. Mask sensitive values before logging.
-        // Leave third-party settings such as ubsio.* to their own component and skip them here.
-        if (IsExternalConf(key)) {
-            continue;
-        }
-        if (IsSensitiveConf(key)) {
-            value = "******";
-        }
-        MMC_LOG_INFO("  " << key << " = " << value);
-    }
+    LogLoadedSettings(*kvParser, size);
 
     SAFE_DELETE(kvParser);
 
@@ -316,6 +347,34 @@ bool Configuration::SetWithTypeAutoConvert(const std::string &key, const T &valu
     return SetWithTypeAutoConvert(key, strValue);
 }
 
+bool Configuration::SetNumericValue(ConfValueType valueType, const std::string &key, const std::string &value)
+{
+    if (valueType == ConfValueType::VINT) {
+        long tmp = 0;
+        if (!OckStol(value, tmp) || tmp > INT32_MAX || tmp < INT32_MIN) {
+            std::cerr << "<" << key << "> was empty or in wrong type, it should be a int number." << std::endl;
+            return false;
+        }
+        mIntItems[key] = static_cast<int32_t>(tmp);
+    } else if (valueType == ConfValueType::VFLOAT) {
+        float tmp = 0.0;
+        if (!OckStof(value, tmp)) {
+            std::cerr << "<" << key << "> was empty or in wrong type, it should be a float number." << std::endl;
+            return false;
+        }
+        mFloatItems[key] = tmp;
+    } else if (valueType == ConfValueType::VUINT64) {
+        uint64_t tmp = 0;
+        if (!OckStoULL(value, tmp)) {
+            std::cerr << "<" << key << "> was empty or in wrong type, it should be a unsigned long long number."
+                      << std::endl;
+            return false;
+        }
+        mUInt64Items[key] = tmp;
+    }
+    return true;
+}
+
 bool Configuration::SetWithTypeAutoConvert(const std::string &key, const std::string &value)
 {
     GUARD(&mLock, mLock);
@@ -337,41 +396,29 @@ bool Configuration::SetWithTypeAutoConvert(const std::string &key, const std::st
     // initialized configuration as the fixed baseline for hot-reload checks.
     mAllItems[key] = value;
     ConfValueType valueType = iter->second;
-    if (valueType == ConfValueType::VINT) {
-        long tmp = 0;
-        if (!OckStol(value, tmp) || tmp > INT32_MAX || tmp < INT32_MIN) {
-            std::cerr << "<" << key << "> was empty or in wrong type, it should be a int number." << std::endl;
-            return false;
-        }
-        mIntItems[key] = static_cast<int32_t>(tmp);
-    } else if (valueType == ConfValueType::VFLOAT) {
-        float tmp = 0.0;
-        if (!OckStof(value, tmp)) {
-            std::cerr << "<" << key << "> was empty or in wrong type, it should be a float number." << std::endl;
-            return false;
-        }
-        mFloatItems[key] = tmp;
-    } else if (valueType == ConfValueType::VSTRING) {
-        if (mStrItems.count(key) > 0) {
-            return SetWithStrAutoConvert(key, value);
-        }
-    } else if (valueType == ConfValueType::VBOOL) {
-        bool b = false;
-        if (!IsBool(value, b)) {
-            std::cerr << "<" << key << "> should represent a bool value." << std::endl;
-            return false;
-        }
-        mBoolItems[key] = b;
-    } else if (valueType == ConfValueType::VUINT64) {
-        uint64_t tmp = 0;
-        if (!OckStoULL(value, tmp)) {
-            std::cerr << "<" << key << "> was empty or in wrong type, it should be a unsigned long long number."
-                      << std::endl;
-            return false;
-        }
-        mUInt64Items[key] = tmp;
+    if (valueType == ConfValueType::VSTRING) {
+        return mStrItems.count(key) == 0 || SetWithStrAutoConvert(key, value);
     }
+    if (valueType != ConfValueType::VBOOL) {
+        return SetNumericValue(valueType, key, value);
+    }
+
+    bool b = false;
+    if (!IsBool(value, b)) {
+        std::cerr << "<" << key << "> should represent a bool value." << std::endl;
+        return false;
+    }
+    mBoolItems[key] = b;
     return true;
+}
+
+static bool IsMemorySizeKey(const std::string &key)
+{
+    return key == ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first ||
+           key == ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first ||
+           key == ConfConstant::OKC_MMC_LOCAL_SERVICE_HBM_SIZE.first ||
+           key == ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE.first ||
+           key == ConfConstant::OCK_MMC_CLIENT_BATCH_CHUNK_SIZE.first;
 }
 
 bool Configuration::SetWithStrAutoConvert(const std::string &key, const std::string &value)
@@ -381,11 +428,7 @@ bool Configuration::SetWithStrAutoConvert(const std::string &key, const std::str
         return false;
     }
     std::string tempValue = value;
-    if (key == ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first ||
-        key == ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first ||
-        key == ConfConstant::OKC_MMC_LOCAL_SERVICE_HBM_SIZE.first ||
-        key == ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE.first ||
-        key == ConfConstant::OCK_MMC_CLIENT_BATCH_CHUNK_SIZE.first) {
+    if (IsMemorySizeKey(key)) {
         auto memSize = ParseMemSize(tempValue);
         if (memSize == UINT64_MAX) {
             std::cerr << "Memory size value (" << tempValue << ") is invalid." << std::endl
@@ -447,6 +490,17 @@ void Configuration::RegisterCommonConfs()
         0);
     AddStrConf(OCK_MMC_META_SERVICE_CONFIG_STORE_URL, VNoCheck::Create(), 0);
     AddStrConf(OCK_MMC_LOG_LEVEL, VStrEnum::Create(OCK_MMC_LOG_LEVEL.first, LOG_LEVEL_ENUM_STR), 0);
+    AddStrConf(OCK_MMC_LOG_PATH, VStrLength::Create(OCK_MMC_LOG_PATH.first, PATH_MAX_LEN), 0);
+    AddIntConf(
+        OCK_MMC_LOG_ROTATION_FILE_SIZE,
+        VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, MIN_LOG_ROTATION_FILE_SIZE, MAX_LOG_ROTATION_FILE_SIZE),
+        0);
+    AddIntConf(OCK_MMC_LOG_ROTATION_FILE_COUNT,
+               VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, MIN_LOG_ROTATION_FILE_COUNT,
+                                 MAX_LOG_ROTATION_FILE_COUNT),
+               0);
+    AddStrConf(OCK_MMC_LOG_OUTPUT_TARGET, VStrEnum::Create(OCK_MMC_LOG_OUTPUT_TARGET.first, LOG_OUTPUT_TARGET_ENUM_STR),
+               0);
 
     AddBoolConf(OCK_MMC_TLS_ENABLE, VStrEnum::Create(OCK_MMC_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
     AddStrConf(OCK_MMC_TLS_CA_PATH, VStrLength::Create(OCK_MMC_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
@@ -478,32 +532,46 @@ void Configuration::RegisterCommonConfs()
     AddExternalConfPrefix("ubsio.");
 }
 
-void Configuration::RegisterMetaServiceConfs(bool owner)
+void Configuration::RegisterMetricsTlsConfs()
 {
     using namespace ConfConstant;
-    // MetaService does not currently have mandatory configurations, owner pre-set for subsequent additions
-    (void)owner;
-    AddStrConf(OCK_MMC_META_SERVICE_HTTP_URL, VUrlPort::Create(OCK_MMC_META_SERVICE_HTTP_URL.first), 0);
-    AddUInt64Conf(
-        OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS,
-        VUInt64Range::Create(OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
-        0);
-    AddUInt64Conf(
-        OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS,
-        VUInt64Range::Create(OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
-        0);
-    AddBoolConf(OCK_MMC_META_HA_ENABLE, VStrEnum::Create(OCK_MMC_META_HA_ENABLE.first, BOOL_ENUM_STR), 0);
-    AddStrConf(OCK_MMC_LOG_PATH, VStrLength::Create(OCK_MMC_LOG_PATH.first, PATH_MAX_LEN), 0);
-    AddIntConf(
-        OCK_MMC_LOG_ROTATION_FILE_SIZE,
-        VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_SIZE.first, MIN_LOG_ROTATION_FILE_SIZE, MAX_LOG_ROTATION_FILE_SIZE),
-        0);
-    AddIntConf(OCK_MMC_LOG_ROTATION_FILE_COUNT,
-               VIntRange::Create(OCK_MMC_LOG_ROTATION_FILE_COUNT.first, MIN_LOG_ROTATION_FILE_COUNT,
-                                 MAX_LOG_ROTATION_FILE_COUNT),
+    AddBoolConf(OCK_MMC_METRICS_TLS_ENABLE, VStrEnum::Create(OCK_MMC_METRICS_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
+    AddStrConf(OCK_MMC_METRICS_TLS_CA_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_METRICS_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN),
                0);
-    AddStrConf(OCK_MMC_LOG_OUTPUT_TARGET, VStrEnum::Create(OCK_MMC_LOG_OUTPUT_TARGET.first, LOG_OUTPUT_TARGET_ENUM_STR),
+    AddStrConf(OCK_MMC_METRICS_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN),
                0);
+    AddStrConf(OCK_MMC_METRICS_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN),
+               0);
+    AddStrConf(OCK_MMC_METRICS_TLS_KEY_PASS_PATH,
+               VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_METRICS_TLS_PACKAGE_PATH,
+               VStrLength::Create(OCK_MMC_METRICS_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_METRICS_TLS_DECRYPTER_PATH,
+               VStrLength::Create(OCK_MMC_METRICS_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
+}
+
+void Configuration::RegisterKvEventConfs()
+{
+    using namespace ConfConstant;
+    AddBoolConf(OCK_MMC_KV_EVENTS_ENABLE, VStrEnum::Create(OCK_MMC_KV_EVENTS_ENABLE.first, BOOL_ENUM_STR), 0);
+    AddIntConf(OCK_MMC_KV_EVENTS_TRANSPORT,
+               VIntRange::Create(OCK_MMC_KV_EVENTS_TRANSPORT.first, 0, KV_EVENT_TRANSPORT_TYPE_COUNT - 1), 0);
+    AddStrConf(OCK_MMC_KV_EVENTS_ENDPOINT, VUrlPort::Create(OCK_MMC_KV_EVENTS_ENDPOINT.first), 0);
+    AddStrConf(OCK_MMC_KV_EVENTS_MODEL_NAME, VNoCheck::Create(), 0);
+    AddStrConf(OCK_MMC_KV_EVENTS_TENANT_ID, VNoCheck::Create(), 0);
+    AddIntConf(OCK_MMC_KV_EVENTS_BLOCK_SIZE, VNoCheck::Create(), 0);
+    AddIntConf(OCK_MMC_KV_EVENTS_QUEUE_CAPACITY, VNoCheck::Create(), 0);
+    AddBoolConf(OCK_MMC_KV_EVENTS_HASH_AS_INT, VStrEnum::Create(OCK_MMC_KV_EVENTS_HASH_AS_INT.first, BOOL_ENUM_STR), 0);
+    AddBoolConf(OCK_MMC_ZMQ_ENABLE_CURVE, VStrEnum::Create(OCK_MMC_ZMQ_ENABLE_CURVE.first, BOOL_ENUM_STR), 0);
+    AddStrConf(OCK_MMC_ZMQ_PUBLIC_KEY, VStrLength::Create(OCK_MMC_ZMQ_PUBLIC_KEY.first, CURVE_KEY_Z85_LEN), 0);
+    AddStrConf(OCK_MMC_ZMQ_SECRET_KEY, VStrLength::Create(OCK_MMC_ZMQ_SECRET_KEY.first, CURVE_KEY_Z85_LEN),
+               CONF_SENSITIVE);
+}
+
+void Configuration::RegisterEvictionConfs()
+{
+    using namespace ConfConstant;
     AddIntConf(OKC_MMC_EVICT_THRESHOLD_HIGH,
                VIntRange::Create(OKC_MMC_EVICT_THRESHOLD_HIGH.first, MIN_EVICT_THRESHOLD, MAX_EVICT_THRESHOLD), 0);
     AddIntConf(OKC_MMC_EVICT_THRESHOLD_LOW,
@@ -541,34 +609,41 @@ void Configuration::RegisterMetaServiceConfs(bool owner)
                VIntRange::Create(OKC_MMC_EVICT_YIELD_DURATION_US.first, MIN_EVICT_YIELD_DURATION_US,
                                  MAX_EVICT_YIELD_DURATION_US),
                0);
+}
 
-    AddBoolConf(OCK_MMC_KV_EVENTS_ENABLE, VStrEnum::Create(OCK_MMC_KV_EVENTS_ENABLE.first, BOOL_ENUM_STR), 0);
-    AddIntConf(OCK_MMC_KV_EVENTS_TRANSPORT,
-               VIntRange::Create(OCK_MMC_KV_EVENTS_TRANSPORT.first, 0, KV_EVENT_TRANSPORT_TYPE_COUNT - 1), 0);
-    AddStrConf(OCK_MMC_KV_EVENTS_ENDPOINT, VUrlPort::Create(OCK_MMC_KV_EVENTS_ENDPOINT.first), 0);
-    AddStrConf(OCK_MMC_KV_EVENTS_MODEL_NAME, VNoCheck::Create(), 0);
-    AddStrConf(OCK_MMC_KV_EVENTS_TENANT_ID, VNoCheck::Create(), 0);
-    AddIntConf(OCK_MMC_KV_EVENTS_BLOCK_SIZE, VNoCheck::Create(), 0);
-    AddIntConf(OCK_MMC_KV_EVENTS_QUEUE_CAPACITY, VNoCheck::Create(), 0);
-    AddBoolConf(OCK_MMC_KV_EVENTS_HASH_AS_INT, VStrEnum::Create(OCK_MMC_KV_EVENTS_HASH_AS_INT.first, BOOL_ENUM_STR), 0);
-    AddBoolConf(OCK_MMC_ZMQ_ENABLE_CURVE, VStrEnum::Create(OCK_MMC_ZMQ_ENABLE_CURVE.first, BOOL_ENUM_STR), 0);
-    AddStrConf(OCK_MMC_ZMQ_PUBLIC_KEY, VStrLength::Create(OCK_MMC_ZMQ_PUBLIC_KEY.first, CURVE_KEY_Z85_LEN), 0);
-    AddStrConf(OCK_MMC_ZMQ_SECRET_KEY, VStrLength::Create(OCK_MMC_ZMQ_SECRET_KEY.first, CURVE_KEY_Z85_LEN),
-               CONF_SENSITIVE);
-    AddBoolConf(OCK_MMC_METRICS_TLS_ENABLE, VStrEnum::Create(OCK_MMC_METRICS_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-    AddStrConf(OCK_MMC_METRICS_TLS_CA_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_METRICS_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN),
-               0);
-    AddStrConf(OCK_MMC_METRICS_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN),
-               0);
-    AddStrConf(OCK_MMC_METRICS_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN),
-               0);
-    AddStrConf(OCK_MMC_METRICS_TLS_KEY_PASS_PATH,
-               VStrLength::Create(OCK_MMC_METRICS_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_METRICS_TLS_PACKAGE_PATH,
-               VStrLength::Create(OCK_MMC_METRICS_TLS_PACKAGE_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_METRICS_TLS_DECRYPTER_PATH,
-               VStrLength::Create(OCK_MMC_METRICS_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
+void Configuration::RegisterMetaServiceConfs(bool owner)
+{
+    using namespace ConfConstant;
+    // MetaService has no required settings yet. Reserve owner for future requirements.
+    (void)owner;
+    AddStrConf(OCK_MMC_META_SERVICE_HTTP_URL, VUrlPort::Create(OCK_MMC_META_SERVICE_HTTP_URL.first), 0);
+    AddUInt64Conf(
+        OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS,
+        VUInt64Range::Create(OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
+        0);
+    AddUInt64Conf(
+        OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS,
+        VUInt64Range::Create(OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS.first, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS),
+        0);
+    AddBoolConf(OCK_MMC_META_HA_ENABLE, VStrEnum::Create(OCK_MMC_META_HA_ENABLE.first, BOOL_ENUM_STR), 0);
+    RegisterEvictionConfs();
+
+    RegisterKvEventConfs();
+    RegisterMetricsTlsConfs();
+}
+
+void Configuration::RegisterHcomTlsConfs()
+{
+    using namespace ConfConstant;
+    AddBoolConf(OCK_MMC_HCOM_TLS_ENABLE, VStrEnum::Create(OCK_MMC_HCOM_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_CA_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_KEY_PASS_PATH,
+               VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
+    AddStrConf(OCK_MMC_HCOM_TLS_DECRYPTER_PATH,
+               VStrLength::Create(OCK_MMC_HCOM_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
 }
 
 void Configuration::RegisterLocalServiceConfs(bool owner)
@@ -598,15 +673,7 @@ void Configuration::RegisterLocalServiceConfs(bool owner)
                VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_ROLE.first, LOCAL_SERVER_ROLE_ENUM_STR), 0);
     AddStrConf(OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE,
                VStrEnum::Create(OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE.first, LOCAL_DEPLOYMENT_MODE_ENUM_STR), 0);
-    AddBoolConf(OCK_MMC_HCOM_TLS_ENABLE, VStrEnum::Create(OCK_MMC_HCOM_TLS_ENABLE.first, BOOL_ENUM_STR), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_CA_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CA_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_CRL_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CRL_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_CERT_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_CERT_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_KEY_PATH, VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_KEY_PASS_PATH,
-               VStrLength::Create(OCK_MMC_HCOM_TLS_KEY_PASS_PATH.first, TLS_PATH_MAX_LEN), 0);
-    AddStrConf(OCK_MMC_HCOM_TLS_DECRYPTER_PATH,
-               VStrLength::Create(OCK_MMC_HCOM_TLS_DECRYPTER_PATH.first, TLS_PATH_MAX_LEN), 0);
+    RegisterHcomTlsConfs();
 
     AddIntConf(OKC_MMC_CLIENT_RETRY_MILLISECONDS,
                VIntRange::Create(OKC_MMC_CLIENT_RETRY_MILLISECONDS.first, MIN_RETRY_MS, MAX_RETRY_MS), 0);
@@ -755,6 +822,9 @@ std::vector<std::string> Configuration::ValidateConf()
         }
         ValidateItem(validate.first, errors);
     }
+    if (GetLogPath(GetString(OCK_MMC_LOG_PATH)).size() >= PATH_MAX_SIZE) {
+        errors.emplace_back("Resolved log path exceeds the maximum path length");
+    }
     return errors;
 }
 
@@ -859,45 +929,22 @@ int Configuration::ValidateTLSConfig(const mmc_tls_config &tlsConfig)
     return MMC_OK;
 }
 
-const std::string Configuration::GetBinDir()
+std::string Configuration::GetLogPath(const std::string &logPath)
 {
-    // 处理相对路径：获取当前可执行文件所在目录的父目录
-    // 第一步：获取mmc_meta_service路径
-    char pathBuf[PATH_MAX] = {0};
-    ssize_t count = readlink("/proc/self/exe", pathBuf, PATH_MAX - 1); // 预留终止符空间
-    if (count == -1) {
-        MMC_LOG_ERROR("mmc meta service not found bin path");
-        return ""; // 错误时返回空字符串，避免后续错误
-    }
-    pathBuf[count] = '\0'; // 确保字符串终止
-
-    // 第二步：获取可执行文件所在目录
-    std::string binPath(pathBuf);
-    size_t lastSlash = binPath.find_last_of('/');
-    if (lastSlash == std::string::npos) {
-        return ""; // 无效路径
-    }
-    std::string exeDir = binPath.substr(0, lastSlash);
-    return exeDir;
-}
-
-const std::string Configuration::GetLogPath(const std::string &logPath)
-{
-    if (!logPath.empty() && logPath[0] == '/') {
-        // 绝对路径直接返回
+    if (!logPath.empty() && logPath.front() == '/') {
         return logPath;
     }
 
-    std::string exeDir = GetBinDir();
-    // 第三步：获取该目录的父目录
-    size_t parentLastSlash = exeDir.find_last_of('/');
-    if (parentLastSlash == std::string::npos) {
-        return "/" + logPath; // 根目录下直接拼接相对路径
+    // Resolve relative paths from the parent of the executable directory.
+    char path[PATH_MAX];
+    const auto len = readlink("/proc/self/exe", path, sizeof(path));
+    if (len < 0) {
+        MMC_LOG_ERROR("Failed to resolve executable path, errno: " << errno);
+        return "/" + logPath;
     }
-    std::string parentDir = exeDir.substr(0, parentLastSlash);
-
-    // 拼接相对路径（确保路径分隔符正确）
-    return parentDir + "/" + logPath;
+    const std::string executable(path, len);
+    const auto binDir = executable.substr(0, executable.rfind('/'));
+    return binDir.substr(0, binDir.rfind('/')) + "/" + logPath;
 }
 
 int Configuration::ValidateLogPathConfig(const std::string &logPath)
@@ -909,15 +956,11 @@ int Configuration::ValidateLogPathConfig(const std::string &logPath)
         return MMC_ERROR;
     }
 
-    // 检查路径是否存在，不存在则返回成功，初始化时spdlog会创建
-    if (access(logPath.c_str(), F_OK) != 0) {
+    // spdlog creates missing directories. Use lstat to catch dangling symlinks.
+    if (lstat(logPath.c_str(), &pathStat) != 0) {
         if (errno == ENOENT) {
             return MMC_OK;
         }
-    }
-
-    // 使用lstat检查是否为软链接
-    if (lstat(logPath.c_str(), &pathStat) != 0) {
         MMC_LOG_ERROR("lstat failed for path " << logPath << ", error: " << errno);
         return MMC_ERROR;
     }
@@ -1005,20 +1048,14 @@ MemUnit Configuration::ParseMemUnit(const std::string &unit)
     std::string lowerUnit = unit;
     std::transform(lowerUnit.begin(), lowerUnit.end(), lowerUnit.begin(), ::tolower);
 
-    if (lowerUnit == "b") {
-        return MemUnit::B;
-    }
-    if (lowerUnit == "k" || lowerUnit == "kb") {
-        return MemUnit::KB;
-    }
-    if (lowerUnit == "m" || lowerUnit == "mb") {
-        return MemUnit::MB;
-    }
-    if (lowerUnit == "g" || lowerUnit == "gb") {
-        return MemUnit::GB;
-    }
-    if (lowerUnit == "t" || lowerUnit == "tb") {
-        return MemUnit::TB;
+    static constexpr std::pair<const char *, MemUnit> UNITS[] = {
+        {"b", MemUnit::B},  {"k", MemUnit::KB},  {"kb", MemUnit::KB}, {"m", MemUnit::MB},  {"mb", MemUnit::MB},
+        {"g", MemUnit::GB}, {"gb", MemUnit::GB}, {"t", MemUnit::TB},  {"tb", MemUnit::TB},
+    };
+    for (const auto &[name, memUnit] : UNITS) {
+        if (lowerUnit == name) {
+            return memUnit;
+        }
     }
 
     return MemUnit::UNKNOWN;
@@ -1072,6 +1109,315 @@ void Configuration::ResolveAllUrlDomains()
         }
         Set(key, resolvedUrl);
     }
+}
+
+void MetaServiceConfig::ReadMetaCacheOptions(mmc_meta_service_config_t &config)
+{
+    config.evictThresholdHigh = GetInt(ConfConstant::OKC_MMC_EVICT_THRESHOLD_HIGH);
+    config.evictThresholdLow = GetInt(ConfConstant::OKC_MMC_EVICT_THRESHOLD_LOW);
+    config.defragEvictThreshold = static_cast<uint16_t>(GetInt(ConfConstant::OKC_MMC_DEFRAG_EVICT_THRESHOLD));
+    config.prefetchEnabled = GetBool(ConfConstant::OCK_MMC_PREFETCH_ENABLED);
+    config.enableMaxValueMode = GetBool(ConfConstant::OCK_MMC_META_SERVICE_ENABLE_MAX_VALUE_MODE);
+    // MetaService overrides request placement only for arrange and local_first.
+    // Unset or random maps to 0 and respects request flags. Zero flags use arrange scattering.
+    std::string allocStrategyStr = GetString(ConfConstant::OCK_MMC_ALLOC_STRATEGY);
+    StringToUpper(allocStrategyStr);
+    if (allocStrategyStr == "LOCAL_FIRST") {
+        config.allocStrategy = ALLOC_LOCAL_FIRST;
+    } else if (allocStrategyStr == "ARRANGE") {
+        config.allocStrategy = ALLOC_ARRANGE;
+    } else {
+        config.allocStrategy = 0; // Unset (random/default) leaves request placement intact.
+    }
+    config.asyncFlushIntervalMs = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_ASYNC_FLUSH_INTERVAL_MS));
+    config.asyncFlushBatchLimit = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_ASYNC_FLUSH_BATCH_LIMIT));
+    config.pendingWaitTimeoutMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_PENDING_WAIT_TIMEOUT_MS));
+    config.leaseTtlMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_META_LEASE_TTL_MS));
+    config.lruShardCount = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_LRU_SHARD_COUNT));
+    config.lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE) == "sharded_lru" ? MMC_META_LRU_TYPE_SHARDED_LRU
+                                                                                     : MMC_META_LRU_TYPE_LRU;
+    config.netPoolBase = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_NET_POOL_BASE));
+    config.worldSize = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE));
+    config.evictYieldInterval = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_INTERVAL));
+    config.evictYieldDurationUs = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_DURATION_US));
+}
+
+template<typename ServiceConfig>
+void Configuration::ReadLogOptions(ServiceConfig &config)
+{
+    using namespace ConfConstant;
+    config.logLevel = ParseLogLevel(GetString(OCK_MMC_LOG_LEVEL));
+    SafeCopy(GetLogPath(GetString(OCK_MMC_LOG_PATH)), config.logPath, sizeof(config.logPath));
+    config.logRotationFileSize = GetInt(OCK_MMC_LOG_ROTATION_FILE_SIZE) * MB_NUM;
+    config.logRotationFileCount = GetInt(OCK_MMC_LOG_ROTATION_FILE_COUNT);
+    config.logOutputTarget = ParseLogOutputTarget(GetString(OCK_MMC_LOG_OUTPUT_TARGET));
+}
+
+void MetaServiceConfig::GetMetaServiceConfig(mmc_meta_service_config_t &config)
+{
+    SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), config.discoveryURL, DISCOVERY_URL_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_CONFIG_STORE_URL), config.configStoreURL, DISCOVERY_URL_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_HTTP_URL), config.httpURL, DISCOVERY_URL_SIZE);
+
+    config.haEnable = GetBool(ConfConstant::OCK_MMC_META_HA_ENABLE);
+    ReadLogOptions(config);
+    ReadMetaCacheOptions(config);
+    config.metricsReportIntervalSeconds = GetUInt64(ConfConstant::OCK_MMC_METRICS_REPORT_INTERVAL_SECONDS);
+    config.evictCheckIntervalSeconds = GetUInt64(ConfConstant::OCK_MMC_EVICT_CHECK_INTERVAL_SECONDS);
+    GetAccTlsConfig(config.accTlsConfig);
+    GetConfigStoreTlsConfig(config.configStoreTlsConfig);
+    config.kvEvents.enable = GetBool(ConfConstant::OCK_MMC_KV_EVENTS_ENABLE);
+    config.kvEvents.transportType = static_cast<int32_t>(GetInt(ConfConstant::OCK_MMC_KV_EVENTS_TRANSPORT));
+    SafeCopy(GetString(ConfConstant::OCK_MMC_KV_EVENTS_ENDPOINT), config.kvEvents.endpoint, DISCOVERY_URL_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_KV_EVENTS_MODEL_NAME), config.kvEvents.modelName, KV_EVENT_FIELD_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_KV_EVENTS_TENANT_ID), config.kvEvents.tenantId, KV_EVENT_FIELD_SIZE);
+    config.kvEvents.blockSize = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_KV_EVENTS_BLOCK_SIZE));
+    config.kvEvents.queueCapacity = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_KV_EVENTS_QUEUE_CAPACITY));
+    config.kvEvents.hashAsInt = GetBool(ConfConstant::OCK_MMC_KV_EVENTS_HASH_AS_INT);
+    config.zmq.enableCurve = GetBool(ConfConstant::OCK_MMC_ZMQ_ENABLE_CURVE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_ZMQ_PUBLIC_KEY), config.zmq.publicKey, KV_EVENT_FIELD_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_ZMQ_SECRET_KEY), config.zmq.secretKey, KV_EVENT_FIELD_SIZE);
+    GetMetricsTlsConfig(config.metricsTlsConfig);
+}
+
+void ClientConfig::ReadLocalMemoryOptions(mmc_local_service_config_t &config)
+{
+    config.localDRAMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first, GB_MEM_BYTES);
+    // One file can serve both a standalone memory provider and an embedded inference LocalService.
+    // Only dram.size varies. Configure real capacity and override it to zero for inference.
+    // This environment value deliberately takes precedence, unlike backend_id and role.
+    // Without the variable retain file settings, preserving multi-file deployments.
+    const std::string envDramSize = SafeGetEnv("MMC_LOCAL_SERVICE_DRAM_SIZE");
+    if (!envDramSize.empty()) {
+        const uint64_t envDramSizeBytes = Configuration::ParseMemSize(envDramSize);
+        if (envDramSizeBytes == UINT64_MAX) {
+            MMC_LOG_ERROR("invalid MMC_LOCAL_SERVICE_DRAM_SIZE <" << envDramSize << ">, keep "
+                                                                  << ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first
+                                                                  << " from config file");
+        } else {
+            MMC_LOG_INFO(ConfConstant::OKC_MMC_LOCAL_SERVICE_DRAM_SIZE.first
+                         << " is overridden by MMC_LOCAL_SERVICE_DRAM_SIZE, " << config.localDRAMSize << " -> "
+                         << envDramSizeBytes);
+            config.localDRAMSize = envDramSizeBytes;
+        }
+    }
+    config.localMaxDRAMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_DRAM_SIZE.first, DEFAULT_MAX_DRAM_SIZE);
+    config.localHBMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_HBM_SIZE.first, 0);
+    config.localMaxHBMSize = GetUInt64(ConfConstant::OKC_MMC_LOCAL_SERVICE_MAX_HBM_SIZE.first, config.localHBMSize);
+    config.storageEnabled = GetBool(ConfConstant::OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED);
+    // With shared configuration, MMC_LOCAL_SERVICE_DRAM_SIZE=0 means inference contributes no memory.
+    // The standalone service owns SSD exclusively. Disable UBSIO initialization here.
+    // Only an explicit environment zero qualifies. File-based zero with SSD enabled remains invalid.
+    if (!envDramSize.empty() && config.localDRAMSize == 0) {
+        if (config.storageEnabled) {
+            MMC_LOG_WARN("MMC_LOCAL_SERVICE_DRAM_SIZE=0 disables SSD pooling for this process, ignoring "
+                         << ConfConstant::OCK_MMC_LOCAL_SERVICE_STORAGE_ENABLED.first << "=true");
+        }
+        config.storageEnabled = false;
+    }
+}
+
+void ClientConfig::GetLocalServiceConfig(mmc_local_service_config_t &config)
+{
+    SafeCopy(GetString(ConfConstant::OCK_MMC_META_SERVICE_URL), config.discoveryURL, DISCOVERY_URL_SIZE);
+
+    config.worldSize = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE));
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT), config.bmIpPort, DISCOVERY_URL_SIZE);
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_IP_PORT_DOMAIN), config.bmIpPortDomain,
+             DISCOVERY_URL_SIZE);
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BM_HCOM_URL), config.bmHcomUrl, DISCOVERY_URL_SIZE);
+    // Resolve backend_id from explicit config, then environment, then empty.
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_BACKEND_ID), config.backendId, DISCOVERY_URL_SIZE);
+    // Read node_label from config here, defaulting to empty as for backend_id.
+    // MmcLocalServiceDefault::ResolveNodeLabel() applies environment fallback before the default.
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_NODE_LABEL), config.nodeLabel, PROTOCOL_SIZE);
+    if (!IsConfigured(ConfConstant::OKC_MMC_LOCAL_SERVICE_BACKEND_ID.first)) {
+        const std::string envBackendId = SafeGetEnv("MMC_LOCAL_SERVICE_BACKEND_ID");
+        if (!envBackendId.empty()) {
+            SafeCopy(envBackendId, config.backendId, DISCOVERY_URL_SIZE);
+        }
+    }
+    config.createId = 0;
+    SafeCopy(GetString(ConfConstant::OKC_MMC_LOCAL_SERVICE_PROTOCOL), config.dataOpType, PROTOCOL_SIZE);
+    SafeCopy(GetString(ConfConstant::OCK_MMC_LOCAL_SERVICE_DEPLOYMENT_MODE), config.deploymentMode, PROTOCOL_SIZE);
+    ReadLocalMemoryOptions(config);
+    // Resolve role from explicit config, then environment, then writer.
+    SafeCopy(GetString(ConfConstant::OCK_MMC_LOCAL_SERVICE_ROLE), config.role, PROTOCOL_SIZE);
+    if (!IsConfigured(ConfConstant::OCK_MMC_LOCAL_SERVICE_ROLE.first)) {
+        const std::string envNodeRole = SafeGetEnv("MMC_LOCAL_SERVICE_ROLE");
+        if (!envNodeRole.empty()) {
+            SafeCopy(envNodeRole, config.role, PROTOCOL_SIZE);
+        }
+    }
+    config.reserved = false;
+    if (GetBool(ConfConstant::OCK_MMC_LOCAL_SERVICE_DRAM_BEST_EFFORT)) {
+        config.flags |= SMEM_BM_FLAG_DRAM_BEST_EFFORT;
+    }
+
+    ReadLogOptions(config);
+    GetAccTlsConfig(config.accTlsConfig);
+    GetHcomTlsConfig(config.hcomTlsConfig);
+    GetConfigStoreTlsConfig(config.configStoreTlsConfig);
+    config.dynamicConfigEnable = GetBool(ConfConstant::OCK_MMC_DYNAMIC_CONFIG_ENABLE);
+    config.dynamicConfigInterval = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_DYNAMIC_CONFIG_INTERVAL));
+}
+
+static constexpr uint32_t MIN_HCOM_PORT = 1024;
+static constexpr uint32_t MAX_HCOM_PORT = 65535;
+
+static Result ParseHcomPort(const std::string &url, const std::string &hostPort, size_t colonPos, uint32_t &port)
+{
+    for (size_t i = colonPos + 1; i < hostPort.size(); ++i) {
+        const char c = hostPort[i];
+        if (c < '0' || c > '9') {
+            MMC_LOG_ERROR("Invalid ock.mmc.local_service.hcom_url: " << url << ", port must be numeric");
+            return MMC_INVALID_PARAM;
+        }
+        port = port * 10U + static_cast<uint32_t>(c - '0');
+        if (port > MAX_HCOM_PORT) {
+            break;
+        }
+    }
+    if (port < MIN_HCOM_PORT || port > MAX_HCOM_PORT) {
+        MMC_LOG_ERROR("Invalid ock.mmc.local_service.hcom_url: " << url << ", port must be in [" << MIN_HCOM_PORT
+                                                                 << ", " << MAX_HCOM_PORT << "]");
+        return MMC_INVALID_PARAM;
+    }
+    return MMC_OK;
+}
+
+Result ClientConfig::ValidateHcomDerivedPort(const mmc_local_service_config_t &config)
+{
+    constexpr const char *kScheme = "tcp://";
+    constexpr size_t kSchemeLen = 6;
+    const std::string url(config.bmHcomUrl);
+    if (url.empty() || url.compare(0, kSchemeLen, kScheme) != 0) {
+        // MemFabric parses and validates non-TCP URLs such as ubc://.
+        return MMC_OK;
+    }
+
+    const std::string hostPort = url.substr(kSchemeLen);
+    const size_t colonPos = hostPort.rfind(':');
+    if (colonPos == std::string::npos || colonPos + 1 >= hostPort.size()) {
+        MMC_LOG_ERROR("Invalid ock.mmc.local_service.hcom_url: " << url << ", host or port is missing");
+        return MMC_INVALID_PARAM;
+    }
+
+    uint32_t port = 0;
+    const Result ret = ParseHcomPort(url, hostPort, colonPos, port);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    const uint32_t rankCount = (config.worldSize == 0U) ? 1U : config.worldSize;
+    if (rankCount - 1U > MAX_HCOM_PORT - port) {
+        MMC_LOG_ERROR("Invalid ock.mmc.local_service.hcom_url: base port "
+                      << port << " leaves no room for " << rankCount << " ranks; the maximum allowed base port is "
+                      << (MAX_HCOM_PORT - (rankCount - 1U)) << " (65535 - (world_size - 1))");
+        return MMC_INVALID_PARAM;
+    }
+    return MMC_OK;
+}
+
+uint64_t ClientConfig::ResolveMemoryAlignment(bool standalone, const std::string &protocol)
+{
+    if (standalone) {
+        return DRAM_SIZE_ALIGNMENT;
+    }
+    constexpr uint64_t GB_SIZE_ALIGNMENT = 1073741824; // 1GB
+    if (protocol == "device_rdma" || protocol == "device_urma" || protocol == "device_sdma") {
+        return GB_SIZE_ALIGNMENT;
+    }
+    return DRAM_SIZE_ALIGNMENT;
+}
+
+Result ClientConfig::AlignAndValidateMemorySizes(mmc_local_service_config_t &config, uint64_t alignment)
+{
+    constexpr uint64_t GB_SIZE_ALIGNMENT = 1073741824; // 1GB
+    auto align_up = [](uint64_t size, uint64_t align) {
+        if (size == 0)
+            return size;
+        return (size + align - 1) / align * align;
+    };
+
+    config.localDRAMSize = align_up(config.localDRAMSize, alignment);
+    config.localMaxDRAMSize = align_up(config.localMaxDRAMSize, alignment);
+    config.localHBMSize = align_up(config.localHBMSize, alignment);
+    config.localMaxHBMSize = align_up(config.localMaxHBMSize, alignment);
+
+    const char *alignLabel = (alignment == GB_SIZE_ALIGNMENT) ? "1GB" : "2MB";
+    if (config.localMaxDRAMSize > MAX_DRAM_SIZE) {
+        MMC_LOG_ERROR("After alignment " << alignLabel << ", ock.mmc.local_service.max.dram.size("
+                                         << config.localMaxDRAMSize << ") exceeds (" << MAX_DRAM_SIZE << ")");
+        return MMC_INVALID_PARAM;
+    }
+    if (config.localMaxDRAMSize < config.localDRAMSize) {
+        MMC_LOG_ERROR("ock.mmc.local_service.max.dram.size(" << config.localMaxDRAMSize
+                                                             << ") is smaller than ock.mmc.local_service.dram.size("
+                                                             << config.localDRAMSize << ")");
+        return MMC_INVALID_PARAM;
+    }
+    if (config.localHBMSize > MAX_HBM_SIZE) {
+        MMC_LOG_ERROR("After alignment " << alignLabel << ", ock.mmc.local_service.hbm.size(" << config.localHBMSize
+                                         << ") exceeds (" << MAX_HBM_SIZE << ")");
+        return MMC_INVALID_PARAM;
+    }
+    if (config.localMaxHBMSize > MAX_HBM_SIZE) {
+        MMC_LOG_ERROR("After alignment " << alignLabel << ", ock.mmc.local_service.max.hbm.size("
+                                         << config.localMaxHBMSize << ") exceeds (" << MAX_HBM_SIZE << ")");
+        return MMC_INVALID_PARAM;
+    }
+    if (config.localMaxHBMSize < config.localHBMSize) {
+        MMC_LOG_ERROR("ock.mmc.local_service.max.hbm.size(" << config.localMaxHBMSize
+                                                            << ") is smaller than ock.mmc.local_service.hbm.size("
+                                                            << config.localHBMSize << ");");
+        return MMC_INVALID_PARAM;
+    }
+
+    MMC_LOG_INFO("After alignment " << alignLabel << ", ock.mmc.local_service.dram.size is " << config.localDRAMSize
+                                    << ", ock.mmc.local_service.max.dram.size is " << config.localMaxDRAMSize);
+    MMC_LOG_INFO("After alignment " << alignLabel << ", ock.mmc.local_service.hbm.size is " << config.localHBMSize
+                                    << ", ock.mmc.local_service.max.hbm.size is " << config.localMaxHBMSize);
+    return MMC_OK;
+}
+
+Result ClientConfig::ValidateLocalServiceConfig(mmc_local_service_config_t &config)
+{
+    MMC_RETURN_ERROR(ValidateHcomDerivedPort(config), "invalid hcom_url port configuration");
+
+    MMC_VALIDATE_RETURN(!config.storageEnabled || config.localDRAMSize > 0,
+                        "Conflicting configuration: ock.mmc.local_service.dram.size = 0 and "
+                        "ock.mmc.local_service.storage.enabled = true",
+                        MMC_INVALID_PARAM);
+
+    const bool standalone = std::string(config.deploymentMode) == "standalone";
+    const std::string protocol(config.dataOpType);
+    const uint64_t alignment = ResolveMemoryAlignment(standalone, protocol);
+
+    constexpr uint64_t GB_SIZE_ALIGNMENT = 1073741824; // 1GB
+    MMC_LOG_DEBUG("Before alignment " << (alignment == GB_SIZE_ALIGNMENT ? "1GB" : "2MB")
+                                      << ", ock.mmc.local_service.dram.size is " << config.localDRAMSize
+                                      << ", ock.mmc.local_service.max.dram.size is " << config.localMaxDRAMSize
+                                      << ", ock.mmc.local_service.hbm.size is " << config.localHBMSize
+                                      << ", ock.mmc.local_service.max.hbm.size is " << config.localMaxHBMSize);
+
+    MMC_RETURN_ERROR(AlignAndValidateMemorySizes(config, alignment), "Invalid local service memory size configuration");
+
+    if (MmcSmemBmHelper::ResolveSmemBmFlags(protocol, config.localDRAMSize, config.localHBMSize, config.flags,
+                                            standalone) != MMC_OK) {
+        MMC_LOG_ERROR("Invalid protocol and memory config, protocol is " << protocol << ", dramSize is "
+                                                                         << config.localDRAMSize << ", hbmSize is "
+                                                                         << config.localHBMSize);
+        return MMC_INVALID_PARAM;
+    }
+
+    MMC_VALIDATE_RETURN(ValidateTLSConfig(config.accTlsConfig) == MMC_OK, "Invalid acc_link TLS config",
+                        MMC_INVALID_PARAM);
+    MMC_VALIDATE_RETURN(ValidateTLSConfig(config.hcomTlsConfig) == MMC_OK, "Invalid hcom TLS config",
+                        MMC_INVALID_PARAM);
+    MMC_VALIDATE_RETURN(ValidateTLSConfig(config.configStoreTlsConfig) == MMC_OK, "Invalid config store TLS config",
+                        MMC_INVALID_PARAM);
+
+    return MMC_OK;
 }
 
 } // namespace mmc

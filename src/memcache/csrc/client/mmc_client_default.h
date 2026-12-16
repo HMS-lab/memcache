@@ -24,6 +24,7 @@
 #include "mmc_client_local_gva_blob_tracker.h"
 #include "mmc_ubs_io_proxy.h"
 #include "mmc_thread_pool.h"
+#include "mmcache.h"
 #include "mmc_msg_client_meta.h"
 #include "mmc_bandwidth_collector.h"
 
@@ -57,22 +58,22 @@ public:
 
     const std::string &Name() const;
 
-    Result Put(const char *key, mmc_buffer *buf, mmc_put_options &options, uint32_t flags);
+    Result Put(const char *key, mmc_buffer *buf, const mmc_put_options &options, uint32_t flags);
 
     Result Get(const char *key, mmc_buffer *buf, uint32_t flags);
 
-    Result Put(const std::string &key, const MmcBufferArray &bufArr, mmc_put_options &options, uint32_t flags);
+    Result Put(const std::string &key, const MmcBufferArray &bufArr, const mmc_put_options &options, uint32_t flags);
 
     Result Get(const std::string &key, const MmcBufferArray &bufArr, uint32_t flags);
 
-    Result BatchPut(const std::vector<std::string> &keys, const std::vector<mmc_buffer> &bufs, mmc_put_options &options,
-                    uint32_t flags, std::vector<int> &batchResult);
+    Result BatchPut(const std::vector<std::string> &keys, const std::vector<mmc_buffer> &bufs,
+                    const mmc_put_options &options, uint32_t flags, std::vector<int> &batchResult);
 
     Result BatchGet(const std::vector<std::string> &keys, std::vector<mmc_buffer> &bufs, uint32_t flags,
                     std::vector<int> &batchResult);
 
     Result BatchPut(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
-                    mmc_put_options &options, uint32_t flags, std::vector<int> &batchResult);
+                    const mmc_put_options &options, uint32_t flags, std::vector<int> &batchResult);
 
     Result BatchGet(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs, uint32_t flags,
                     std::vector<int> &batchResult);
@@ -80,6 +81,26 @@ public:
     Result Remove(const char *key, uint32_t flags);
 
     Result BatchRemove(const std::vector<std::string> &keys, std::vector<Result> &remove_results, uint32_t flags);
+
+    /**
+     * @brief Add a soft pin reference per key, processing duplicates in order.
+     * @param keys    [in] Object keys in call order, including duplicates
+     * @param results [out] One status per input key
+     * @param ttlMs   [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @return Batch status, with individual results in results
+     */
+    Result SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results,
+                      uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
+    /**
+     * @brief Send a batch reference update, reuse its ID on retries and check response count.
+     * @param op      [in] Increment or decrement operation
+     * @param keys    [in] Object keys in call order, including duplicates
+     * @param results [out] One status per input key
+     * @param ttlMs   [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @return MMC_OK or an initialization, communication or result count error
+     */
+    Result BatchSoftPin(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
 
     Result RemoveAll(uint32_t flags);
 
@@ -185,16 +206,37 @@ private:
     explicit MmcClientDefault(const MmcClientDefault &) = delete;
     MmcClientDefault &operator=(const MmcClientDefault &) = delete;
 
+    Result StartMetaClient(const mmc_client_config_t &config);
+    bool UpdateChunkConfig(const mmc_client_config_t &config, uint32_t fieldMask);
+    Result WriteReplicas(const AllocRequest &request, const AllocResponse &response, const MmcBufferArray &bufArr,
+                         BatchUpdateRequest &updateRequest);
+    void UpdateLocalLeases(const BatchUpdateLeaseRequest &request, const BatchUpdateLeaseResponse &response,
+                           std::vector<int> &results);
+    void PrepareWriteFinish(const std::vector<std::string> &keys, const std::vector<int32_t> &writeResults,
+                            BatchUpdateRequest &updateRequest, std::vector<size_t> &sentIdx);
+
+    Result FetchBatchGetMetadata(const std::vector<std::string> &keys, const MmcBufferArray &firstBuffer,
+                                 uint64_t operateId, BatchAllocResponse &response);
+    Result CheckBatchGetResponse(size_t keyCount, const BatchAllocResponse &response) const;
+    Result CheckReadTarget(const std::string &key, const MmcBufferArray &buffer, const BatchAllocResponse &response,
+                           size_t index) const;
+    bool ShouldAggregateMore(const BatchCopyDesc &desc, size_t index, size_t keyCount) const;
+    void ReadBatchBlobs(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
+                        const BatchAllocResponse &response, std::vector<int> &batchResult);
+    bool CheckBatchReadDeadlines(const std::vector<std::string> &keys,
+                                 const std::vector<uint64_t> &localLeaseDeadlinesMs, uint64_t operateId,
+                                 std::vector<int> &batchResult) const;
+
     inline uint32_t RankId(const affinity_policy &policy);
     Result PrepareAllocOpt(const uint64_t blobSize, const mmc_put_options &options, uint32_t flags,
-                           AllocOptions &allocOpt);
+                           AllocOptions &allocOpt, size_t keyIndex = 0);
     Result PrepareBlob(const MmcBufferArray &bufArr, const MmcMemBlobDesc &blob, MediaType &mediaType,
                        BatchCopyDesc &copyDesc, bool blobIsSrc);
     Result PrepareMultiBlobs(const MmcBufferArray &bufArr, const std::vector<MmcMemBlobDesc> &blobs,
                              MediaType &mediaType, BatchCopyDesc &copyDesc, bool blobIsSrc);
-    Result DoPut(const std::string &key, const MmcBufferArray &bufArr, mmc_put_options &options, uint32_t flags);
+    Result DoPut(const std::string &key, const MmcBufferArray &bufArr, const mmc_put_options &options, uint32_t flags);
     Result DoBatchPut(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
-                      mmc_put_options &options, uint32_t flags, std::vector<int> &batchResult);
+                      const mmc_put_options &options, uint32_t flags, std::vector<int> &batchResult);
     Result PutData2Blobs(const std::vector<std::string> &keys, const std::vector<MmcBufferArray> &bufArrs,
                          const BatchAllocResponse &allocResponse, std::vector<int> &batchResult);
     Result RegisterBatchAllocBlobs(const std::string &key, const std::vector<MmcMemBlobDesc> &blobs, uint64_t operateId,
@@ -207,7 +249,7 @@ private:
     void SyncUpdateLease(BatchUpdateLeaseRequest &request);
     void AsyncUpdateLease(BatchUpdateLeaseRequest &request);
     void SyncPromote(BatchPromoteRequest &request, const std::string &opName);
-    void AsyncPromote(BatchPromoteRequest &request, const std::string &opName);
+    void AsyncPromote(std::vector<std::string> keys, const std::string &opName);
     std::future<int32_t> SubmitPutTask(BatchCopyDesc &copyDesc, MediaType mediaType, bool asyncExec);
     std::future<int32_t> SubmitGetTask(BatchCopyDesc &copyDesc, MediaType mediaType, bool asyncExec);
     Result BatchDataOperation(std::vector<void *> &gvas, std::vector<void *> &buffers, std::vector<size_t> &sizes,
@@ -261,6 +303,9 @@ uint32_t MmcClientDefault::RankId(const affinity_policy &policy)
         return 0;
     }
 }
+
+bool ValidateSessionIds(const std::vector<std::string> &sessionIds, size_t keyCount);
+std::vector<const char *> SelectPutRetrySessionIds(const mmc_put_options &options, const std::vector<size_t> &indices);
 
 // Retry is allowed for -2017 (propagated by MemFabric: GVA registration missing or unmounted).
 bool IsHybmCopyRetryable(Result ret);

@@ -45,6 +45,11 @@ public:
     int MainForPython();
 
 private:
+    int StartLeaderElection();
+
+    int InitDiagnostics();
+    void WaitForExitSignal();
+
     static bool CheckIsRunning();
     int LoadConfig();
     int ValidateConfig() const;
@@ -54,7 +59,6 @@ private:
     static void SignalInterruptHandler(const int signal);
     static void RegisterFatalSignal();
     static void FatalSignalHandler(int signal, siginfo_t *info, void *ucontext);
-    static int InitLogger(const mmc_meta_service_config_t &options);
     void StartConfigPolling();
     static acc::AccTlsOption BuildMetricsTlsOption(const mmc_meta_service_config_t &config);
     int ValidateMetaServiceReady() const;

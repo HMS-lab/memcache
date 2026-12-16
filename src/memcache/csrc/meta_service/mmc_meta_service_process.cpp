@@ -32,8 +32,6 @@
 #pragma GCC diagnostic pop
 
 #include "spdlogger4c.h"
-#include "spdlogger.h"
-#include "smem_logger_api.h"
 
 #include "mmc_config_reload_utils.h"
 #include "mmc_configuration.h"
@@ -63,6 +61,56 @@ int MmcMetaServiceProcess::MainForExecutable()
     return MainForPython();
 }
 
+void MmcMetaServiceProcess::WaitForExitSignal()
+{
+    while (g_processExitRequested == 0) {
+        std::this_thread::sleep_for(PROCESS_EXIT_POLL_INTERVAL);
+        if (config_.haEnable && leaderElection_ != nullptr && metaService_ != nullptr) {
+            const std::string role = leaderElection_->GetSnapshot().role;
+            const bool isLeader = role == "leader";
+            const bool shouldPublish = isLeader || role == "unknown";
+            metaService_->SetPeriodicEvictActive(isLeader);
+            metaService_->SetPublishActive(shouldPublish);
+        }
+    }
+}
+
+int MmcMetaServiceProcess::InitDiagnostics()
+{
+    RegisterSignal();
+    RegisterFatalSignal();
+
+    if (InitMetaLogger(config_)) {
+        std::cerr << "Error, failed to init logger." << std::endl;
+        return -1;
+    }
+    const auto reopenRet = RegisterPeriodicTask("log_file_reopen", LOG_FILE_REOPEN_INTERVAL_SECONDS, []() {
+        SPDLOG_CheckAndReopen();
+        SPDLOG_AuditCheckAndReopen();
+    });
+    if (reopenRet != MMC_OK) {
+        MMC_LOG_ERROR("Failed to register log reopen periodic task, ret: " << reopenRet);
+    }
+    return 0;
+}
+
+int MmcMetaServiceProcess::StartLeaderElection()
+{
+    if (config_.haEnable) {
+        bool etcdHaMode = (std::string(config_.configStoreURL).find("etcd://") == 0);
+        if (!etcdHaMode) {
+            leaderElection_ = new (std::nothrow)
+                MmcMetaServiceLeaderElection("leader_election", META_POD_NAME, META_NAMESPACE, META_LEASE_NAME);
+            if (leaderElection_ == nullptr || leaderElection_->Start(config_) != MMC_OK) {
+                std::cerr << "Error, failed to start meta service leader election." << std::endl;
+                Exit();
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 int MmcMetaServiceProcess::MainForPython()
 {
     g_processExitRequested = 0;
@@ -80,39 +128,12 @@ int MmcMetaServiceProcess::MainForPython()
         }
     }
 
-    RegisterSignal();
-    RegisterFatalSignal();
-
-    ptracer_config_t ptraceConfig{.tracerType = 1, .dumpFilePath = "/var/log/memfabric_hybrid"};
-    const auto result = ptracer_init(&ptraceConfig);
-    if (result != MMC_OK) {
-        std::cout << "Warning, init ptracer module failed, result: " << result
-                  << ", error msg: " << ptracer_get_last_err_msg() << std::endl;
-    }
-
-    if (InitLogger(config_)) {
-        std::cerr << "Error, failed to init logger." << std::endl;
+    if (InitDiagnostics() != 0) {
         return -1;
     }
-    const auto reopenRet = RegisterPeriodicTask("log_file_reopen", LOG_FILE_REOPEN_INTERVAL_SECONDS, []() {
-        SPDLOG_CheckAndReopen();
-        SPDLOG_AuditCheckAndReopen();
-    });
-    if (reopenRet != MMC_OK) {
-        MMC_LOG_ERROR("Failed to register log reopen periodic task, ret: " << reopenRet);
-    }
 
-    if (config_.haEnable) {
-        bool etcdHaMode = (std::string(config_.configStoreURL).find("etcd://") == 0);
-        if (!etcdHaMode) {
-            leaderElection_ = new (std::nothrow)
-                MmcMetaServiceLeaderElection("leader_election", META_POD_NAME, META_NAMESPACE, META_LEASE_NAME);
-            if (leaderElection_ == nullptr || leaderElection_->Start(config_) != MMC_OK) {
-                std::cerr << "Error, failed to start meta service leader election." << std::endl;
-                Exit();
-                return -1;
-            }
-        }
+    if (StartLeaderElection() != 0) {
+        return -1;
     }
 
     metaService_ = new (std::nothrow) MmcMetaService("meta_service");
@@ -132,16 +153,7 @@ int MmcMetaServiceProcess::MainForPython()
 
     MMC_AUDIT_LOG("Meta Service launched successfully");
     std::cout << "Meta Service launched successfully" << std::endl;
-    while (g_processExitRequested == 0) {
-        std::this_thread::sleep_for(PROCESS_EXIT_POLL_INTERVAL);
-        if (config_.haEnable && leaderElection_ != nullptr && metaService_ != nullptr) {
-            const std::string role = leaderElection_->GetSnapshot().role;
-            const bool isLeader = role == "leader";
-            const bool shouldPublish = isLeader || role == "unknown";
-            metaService_->SetPeriodicEvictActive(isLeader);
-            metaService_->SetPublishActive(shouldPublish);
-        }
-    }
+    WaitForExitSignal();
 
     std::cout << "Received exit signal[" << g_receivedExitSignal << "]" << std::endl;
     Exit();
@@ -474,45 +486,6 @@ void MmcMetaServiceProcess::FatalSignalHandler(int sig, siginfo_t *info, void *u
     sigemptyset(&action.sa_mask);
     sigaction(sig, &action, nullptr);
     (void)raise(sig);
-}
-
-int MmcMetaServiceProcess::InitLogger(const mmc_meta_service_config_t &options)
-{
-    const std::string logPath = std::string(options.logPath) + "/logs/mmc-meta.log";
-    const std::string logAuditPath = std::string(options.logPath) + "/logs/mmc-meta-audit.log";
-
-    std::cout << "Meta service log level " << options.logLevel << ", log path: " << logPath
-              << ", audit log path: " << logAuditPath << ", log rotation file size: " << options.logRotationFileSize
-              << ", log rotation file count: " << options.logRotationFileCount
-              << ", log output target: " << options.logOutputTarget << std::endl;
-
-    auto ret = MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(options.logLevel));
-    if (ret != 0) {
-        std::cerr << "Failed to set log level " << options.logLevel << std::endl;
-        return -1;
-    }
-    if (MFLoggerApi::LoadLibrary() != MMC_OK) {
-        std::cerr << "Failed to load MemFabric logger API" << std::endl;
-        return -1;
-    }
-    MFLoggerApi::SetLogLevel(options.logLevel);
-    ret = SPDLOG_Init(logPath.c_str(), options.logLevel, options.logRotationFileSize, options.logRotationFileCount,
-                      options.logOutputTarget);
-    if (ret != 0) {
-        std::cerr << "Failed to init spdlog, error: " << SPDLOG_GetLastErrorMessage() << std::endl;
-        return -1;
-    }
-    MmcOutLogger::Instance().SetExternalLogFunction(SPDLOG_LogMessage);
-    MFLoggerApi::SetExternLogger(SPDLOG_LogMessage);
-    ret = SPDLOG_AuditInit(logAuditPath.c_str(), options.logRotationFileSize, options.logRotationFileCount,
-                           options.logOutputTarget);
-    if (ret != 0) {
-        std::cerr << "Failed to init audit spdlog, error: " << SPDLOG_GetLastErrorMessage() << std::endl;
-        return -1;
-    }
-    MmcOutLogger::Instance().SetExternalAuditLogFunction(SPDLOG_AuditLogMessage);
-
-    return 0;
 }
 
 void MmcMetaServiceProcess::StartConfigPolling()

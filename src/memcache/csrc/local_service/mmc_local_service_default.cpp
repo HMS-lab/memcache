@@ -21,6 +21,7 @@
 #include "mmc_meta_net_client.h"
 #include "mmc_msg_client_meta.h"
 #include "mmc_ptracer.h"
+#include "spdlogger4c.h"
 #include "mmc_functions.h"
 #include "mmc_configuration.h"
 #include "mmc_smem_bm_helper.h"
@@ -98,26 +99,8 @@ Result MmcLocalServiceDefault::ConnectMetaNetServer(const NetEngineOptions &netO
     return MMC_ERROR;
 }
 
-Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
+Result MmcLocalServiceDefault::StartMetaClient()
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (started_) {
-        MMC_LOG_TRACE("MetaService " << name_ << " already started");
-        return MMC_OK;
-    }
-    stopRequested_.store(false, std::memory_order_relaxed);
-
-    // 初始化BM，并更新bmRankId
-    options_ = config;
-    MMC_RETURN_ERROR(ResolveNodeLabel(), "Invalid local service node label");
-    MMC_RETURN_ERROR(ock::mmc::MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(options_.logLevel)),
-                     "failed to set log level " << options_.logLevel);
-    if (options_.logFunc != nullptr) {
-        ock::mmc::MmcOutLogger::Instance().SetExternalLogFunction(options_.logFunc);
-    }
-    MMC_LOG_TRACE("Starting MemCache LocalService " << name_ << ", " << LIB_VERSION);
-    MMC_RETURN_ERROR(InitBm(), "Failed to init bm of local service " << name_);
-
     metaNetClient_ = MetaNetClientFactory::GetInstance(this->options_.discoveryURL, "MetaClientCommon").Get();
     MMC_ASSERT_LOG_AND_RETURN(metaNetClient_.Get() != nullptr, "metaNetClient_.Get() is nullptr",
                               MMC_NEW_OBJECT_FAILED);
@@ -137,7 +120,11 @@ Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
             return MMC_ERROR;
         }
     }
+    return MMC_OK;
+}
 
+Result MmcLocalServiceDefault::StartStorage(const mmc_local_service_config_t &config)
+{
     if (options_.storageEnabled) {
         ubsioEventPool_ = MmcMakeRef<MmcThreadPool>("io_evt_pool", UBSIO_EVENT_POOL_SIZE);
         MMC_ASSERT_LOG_AND_RETURN(ubsioEventPool_ != nullptr, "ubsioEventPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -152,6 +139,63 @@ Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
         }
     } else {
         MMC_LOG_INFO("SSD storage disabled, rank=" << options_.rankId);
+    }
+    return MMC_OK;
+}
+
+void MmcLocalServiceDefault::RegisterMetaHandlers()
+{
+    metaNetClient_->SetBackupPool(ubsioEventPool_);
+    metaNetClient_->RegisterRetryHandler(
+        std::bind(&MmcLocalServiceDefault::ReconnectBm, this),
+        std::bind(&MmcLocalServiceDefault::UpdateMetaBackup, this, std::placeholders::_1, std::placeholders::_2),
+        std::bind(&MmcLocalServiceDefault::CopyBlob, this, std::placeholders::_1, std::placeholders::_2,
+                  std::placeholders::_3),
+        std::bind(&MmcLocalServiceDefault::BlobDelete, this, std::placeholders::_1, std::placeholders::_2),
+        std::bind(&MmcLocalServiceDefault::BatchCopyBlob, this, std::placeholders::_1, std::placeholders::_2,
+                  std::placeholders::_3));
+    metaNetClient_->RegisterStorageHandler(std::bind(&MmcLocalServiceDefault::BatchStorageStat, this,
+                                                     std::placeholders::_1, std::placeholders::_2,
+                                                     std::placeholders::_3, std::placeholders::_4));
+
+    metaNetClient_->RegisterDiscoverUrlFunc([this]() -> std::string { return DiscoverMetaServiceUrl(); });
+
+    // Register a leader change callback in HA (etcd) mode.
+    if (IsEtcdStoreUrl(options_.bmIpPort)) {
+        auto regRet =
+            ock::mmc::MFSmemApi::SmemBmRegisterLeaderChangeCallback(&MmcLocalServiceDefault::OnLeaderChanged, this);
+        if (regRet != MMC_OK) {
+            MMC_LOG_WARN("Register leader change callback failed, ret: "
+                         << regRet << ", leader switch relies on link-broken only");
+        }
+    }
+}
+
+Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (started_) {
+        MMC_LOG_TRACE("MetaService " << name_ << " already started");
+        return MMC_OK;
+    }
+    stopRequested_.store(false, std::memory_order_relaxed);
+
+    // Initialize BM and update bmRankId.
+    options_ = config;
+    MMC_RETURN_ERROR(ResolveNodeLabel(), "Invalid local service node label");
+    MMC_RETURN_ERROR(InitLocalLogger(options_), "Failed to initialize local logging");
+    options_.logFunc = MmcOutLogger::Instance().GetLogExtraFunc();
+    MMC_LOG_TRACE("Starting MemCache LocalService " << name_ << ", " << LIB_VERSION);
+    MMC_RETURN_ERROR(InitBm(), "Failed to init bm of local service " << name_);
+
+    auto ret = StartMetaClient();
+    if (ret != MMC_OK) {
+        return ret;
+    }
+
+    ret = StartStorage(config);
+    if (ret != MMC_OK) {
+        return ret;
     }
     pid_ = getpid();
 
@@ -168,31 +212,7 @@ Result MmcLocalServiceDefault::Start(const mmc_local_service_config_t &config)
         DestroyBm();
         return MMC_ERROR;
     }
-    metaNetClient_->SetBackupPool(ubsioEventPool_);
-    metaNetClient_->RegisterRetryHandler(
-        std::bind(&MmcLocalServiceDefault::ReconnectBm, this),
-        std::bind(&MmcLocalServiceDefault::UpdateMetaBackup, this, std::placeholders::_1, std::placeholders::_2,
-                  std::placeholders::_3, std::placeholders::_4),
-        std::bind(&MmcLocalServiceDefault::CopyBlob, this, std::placeholders::_1, std::placeholders::_2,
-                  std::placeholders::_3),
-        std::bind(&MmcLocalServiceDefault::BlobDelete, this, std::placeholders::_1, std::placeholders::_2),
-        std::bind(&MmcLocalServiceDefault::BatchCopyBlob, this, std::placeholders::_1, std::placeholders::_2,
-                  std::placeholders::_3));
-    metaNetClient_->RegisterStorageHandler(std::bind(&MmcLocalServiceDefault::BatchStorageStat, this,
-                                                     std::placeholders::_1, std::placeholders::_2,
-                                                     std::placeholders::_3));
-
-    metaNetClient_->RegisterDiscoverUrlFunc([this]() -> std::string { return DiscoverMetaServiceUrl(); });
-
-    // HA(etcd) 模式：注册 leader 变更回调。
-    if (IsEtcdStoreUrl(options_.bmIpPort)) {
-        auto regRet =
-            ock::mmc::MFSmemApi::SmemBmRegisterLeaderChangeCallback(&MmcLocalServiceDefault::OnLeaderChanged, this);
-        if (regRet != MMC_OK) {
-            MMC_LOG_WARN("Register leader change callback failed, ret: "
-                         << regRet << ", leader switch relies on link-broken only");
-        }
-    }
+    RegisterMetaHandlers();
     started_ = true;
     if (options_.dynamicConfigEnable && options_.configFilePath[0] != '\0') {
         StartConfigPolling();
@@ -288,16 +308,18 @@ Result MmcLocalServiceDefault::InitBm()
 {
     uint32_t initFlags = options_.flags;
     const std::string protocol(options_.dataOpType);
-    MMC_RETURN_ERROR(
-        MmcSmemBmHelper::ResolveSmemBmFlags(protocol, options_.localDRAMSize, options_.localHBMSize, initFlags),
-        "Invalid protocol and memory config, protocol=" << protocol << ", dramSize=" << options_.localDRAMSize
-                                                        << ", hbmSize=" << options_.localHBMSize);
+    const std::string deploymentMode(options_.deploymentMode);
+    MMC_RETURN_ERROR(MmcSmemBmHelper::ResolveSmemBmFlags(protocol, options_.localDRAMSize, options_.localHBMSize,
+                                                         initFlags, deploymentMode == "standalone"),
+                     "Invalid protocol and memory config, protocol=" << protocol
+                                                                     << ", dramSize=" << options_.localDRAMSize
+                                                                     << ", hbmSize=" << options_.localHBMSize);
     mmc_bm_init_config_t initConfig = {.deviceId = options_.deviceId,
                                        .worldSize = options_.worldSize,
                                        .ipPort = options_.bmIpPort,
                                        .hcomUrl = options_.bmHcomUrl,
                                        .logLevel = options_.logLevel,
-                                       .logFunc = options_.logFunc,
+                                       .logFunc = ForwardMemFabricLog,
                                        .flags = initFlags,
                                        .hcomTlsConfig = options_.hcomTlsConfig,
                                        .storeTlsConfig = options_.configStoreTlsConfig};
@@ -314,12 +336,17 @@ Result MmcLocalServiceDefault::InitBm()
                                            .localMaxDRAMSize = options_.localMaxDRAMSize,
                                            .localHBMSize = options_.localHBMSize,
                                            .localMaxHBMSize = options_.localMaxHBMSize,
-                                           .flags = createFlags};
+                                           .flags = createFlags,
+                                           .deploymentMode = deploymentMode};
 
     MmcBmProxyPtr bmProxy = MmcBmProxyFactory::GetInstance("bmProxyDefault");
     MMC_ASSERT_LOG_AND_RETURN(bmProxy != nullptr, "bmProxy is nullptr", MMC_ERROR);
+    // MemFabric keeps the first successful ptracer initialization, including its directory.
+    InitProcessPtracer(options_.logPath, options_.logRotationFileSize, options_.logRotationFileCount);
+
     Result ret = bmProxy->InitBm(initConfig, createConfig);
     if (ret != MMC_OK) {
+        ptracer_uninit();
         return ret;
     }
     options_.rankId = bmProxy->RankId();
@@ -353,6 +380,7 @@ Result MmcLocalServiceDefault::DestroyBm()
 {
     MMC_RETURN_ERROR(bmProxyPtr_ == nullptr, "bm proxy has not been initialized.");
     bmProxyPtr_->DestroyBm();
+    ptracer_uninit();
     bmProxyPtr_ = nullptr;
     return MMC_OK;
 }
@@ -369,16 +397,21 @@ Result MmcLocalServiceDefault::RebuildBm()
     BmRegisterRequest req;
     RegisterBaseInfo(req);
 
+    const bool reportSessions = ubsIoProxyPtr_ == nullptr || req.ssdMetadataSeparated_;
     Response resp;
-    for (const auto &backup : blobMap_) {
-        for (const auto &desc : backup.second) {
-            req.blobList_.push_back({backup.first, desc});
+    for (const auto &entry : blobMap_) {
+        for (const auto &backup : entry.second) {
+            req.blobList_.emplace_back(entry.first, backup.desc);
+            if (reportSessions) {
+                req.sessionIds_.push_back(backup.sessionId);
+            }
         }
         if (req.blobList_.size() >= static_cast<size_t>(blobRebuildSendMaxCount)) {
             MMC_LOG_DEBUG("mmc meta blob rebuild count " << req.blobList_.size());
             MMC_RETURN_ERROR(SyncCallMeta(req, resp, TIMEOUT_THIRTY), "bm register failed, bmRankId=" << req.rank_);
             MMC_RETURN_ERROR(resp.ret_, "bm register failed, bmRankId=" << req.rank_ << ", retCode=" << resp.ret_);
             req.blobList_.clear();
+            req.sessionIds_.clear();
         }
     }
 
@@ -387,50 +420,48 @@ Result MmcLocalServiceDefault::RebuildBm()
         MMC_RETURN_ERROR(SyncCallMeta(req, resp, TIMEOUT_THIRTY), "bm register failed, bmRankId=" << req.rank_);
         MMC_RETURN_ERROR(resp.ret_, "bm register failed, bmRankId=" << req.rank_ << ", retCode=" << resp.ret_);
         req.blobList_.clear();
+        req.sessionIds_.clear();
     }
 
     // An empty registration marks completion after all key batches are processed and reported.
     MMC_RETURN_ERROR(SyncCallMeta(req, resp, TIMEOUT_THIRTY), "bm register failed, bmRankId=" << req.rank_);
     MMC_RETURN_ERROR(resp.ret_, "bm register failed, bmRankId=" << req.rank_ << ", retCode=" << resp.ret_);
     req.blobList_.clear();
+    req.sessionIds_.clear();
     return MMC_OK;
 }
 
-std::pair<size_t, size_t> MmcLocalServiceDefault::UpdateSsdRebuildBatch(
-    std::map<std::string, std::vector<MmcMemBlobDesc>>::iterator &it,
-    const std::map<std::string, std::vector<MmcMemBlobDesc>>::iterator &batchEnd, const bool *exists)
+std::pair<size_t, size_t> MmcLocalServiceDefault::UpdateSsdRebuildBatch(BlobBackupMap::iterator &it,
+                                                                        const BlobBackupMap::iterator &batchEnd,
+                                                                        const bool *exists)
 {
     size_t removedCount = 0;
     size_t supplementedCount = 0;
     for (size_t index = 0; it != batchEnd; ++index) {
-        auto &descs = it->second;
-        for (auto descIt = descs.begin(); descIt != descs.end();) {
-            if (descIt->mediaType_ == MEDIA_SSD && !exists[index]) {
-                descIt = descs.erase(descIt);
+        auto &backups = it->second;
+        for (auto backup = backups.begin(); backup != backups.end();) {
+            if (backup->desc.mediaType_ == MEDIA_SSD && !exists[index]) {
+                backup = backups.erase(backup);
                 ++removedCount;
             } else {
-                ++descIt;
+                ++backup;
             }
         }
 
-        bool hasSsdDesc = false;
-        for (const auto &desc : descs) {
-            if (desc.mediaType_ == MEDIA_SSD) {
-                hasSsdDesc = true;
-                break;
-            }
-        }
+        const bool hasSsdDesc = std::any_of(backups.begin(), backups.end(), [](const LocalBlobBackup &backup) {
+            return backup.desc.mediaType_ == MEDIA_SSD;
+        });
 
-        if (!hasSsdDesc && exists[index] && !descs.empty()) {
-            MmcMemBlobDesc ssdDesc = descs.front();
+        if (!hasSsdDesc && exists[index] && !backups.empty()) {
+            MmcMemBlobDesc ssdDesc = backups.front().desc;
             ssdDesc.gva_ = 0;
             ssdDesc.mediaType_ = MEDIA_SSD;
             ssdDesc.allocSize_ = 0; // SSD 副本不走 allocator 释放，无切块语义
-            descs.push_back(ssdDesc);
+            backups.push_back({ssdDesc, {}});
             ++supplementedCount;
         }
 
-        if (descs.empty()) {
+        if (backups.empty()) {
             it = blobMap_.erase(it);
         } else {
             ++it;
@@ -569,8 +600,7 @@ Result MmcLocalServiceDefault::RecoverBlob(const MmcUbsIoProxyPtr &ubsIoProxy)
                 desc.size_ = info.valueLen;
                 desc.gva_ = 0;
                 desc.rank_ = options_.rankId;
-                auto &descs = blobMap_[key];
-                descs.push_back(desc);
+                blobMap_[key].push_back({desc, {}});
             }
         }
         ubsIoProxy->FreeScanKeyResult(items);
@@ -581,105 +611,146 @@ Result MmcLocalServiceDefault::RecoverBlob(const MmcUbsIoProxyPtr &ubsIoProxy)
     return MMC_OK;
 }
 
-Result MmcLocalServiceDefault::UpdateMetaBackup(const std::vector<uint32_t> &ops, const std::vector<std::string> &keys,
-                                                const std::vector<MmcMemBlobDesc> &blobs,
-                                                std::vector<Result> &keyResults)
+std::string MmcLocalServiceDefault::GetBackupSessionId(const std::string &key, const MmcMemBlobDesc &blob) const
 {
-    const auto opCount = ops.size();
-    const auto keyCount = keys.size();
-    const auto blobCount = blobs.size();
-    auto length = keyCount;
-    if (keyCount != blobCount || keyCount != opCount) {
-        MMC_LOG_ERROR("Local service replicate error, length mismatch: opSize=" << opCount << ", keySize=" << keyCount
-                                                                                << ", blobSize=" << blobCount);
+    const auto entry = blobMap_.find(key);
+    if (entry == blobMap_.end()) {
+        return {};
+    }
+    for (const auto &backup : entry->second) {
+        if (backup.desc == blob) {
+            return backup.sessionId;
+        }
+    }
+    return {};
+}
+
+Result MmcLocalServiceDefault::UpdateMetaBackup(const MetaReplicateRequest &request, std::vector<Result> &results)
+{
+    if (request.keys_.size() != request.ops_.size() || request.keys_.size() != request.blobs_.size() ||
+        (!request.sessionIds_.empty() && request.keys_.size() != request.sessionIds_.size())) {
+        MMC_LOG_ERROR("Metadata backup array size mismatch, keyCount:"
+                      << request.keys_.size() << ", opCount:" << request.ops_.size() << ", blobCount:"
+                      << request.blobs_.size() << ", sessionCount:" << request.sessionIds_.size() << ".");
         return MMC_INVALID_PARAM;
     }
-
-    std::vector<size_t> flushTasks = ProcessBackupMetadata(ops, keys, blobs, length, keyResults);
-    MMC_LOG_DEBUG("ProcessBackupMetadata done, flushTasks=" << flushTasks.size());
-
-    BatchFlushToSsd(flushTasks, keys, blobs, keyResults);
-
-    MMC_LOG_DEBUG("Handle " << length << " metas backup");
+    auto tasks = ProcessBackupMetadata(request, results);
+    BatchFlushToSsd(tasks, request.keys_, request.blobs_, results, request.sessionIds_);
     return MMC_OK;
 }
 
-static bool AddDesc(std::vector<MmcMemBlobDesc> &descs, const MmcMemBlobDesc &blob)
+Result MmcLocalServiceDefault::BatchStorageStat(const std::vector<std::string> &keys, std::vector<Result> &results,
+                                                std::vector<StorageObjectInfo> &infos, bool withSession)
 {
-    for (auto &d : descs) {
-        if (d.mediaType_ == blob.mediaType_) {
-            if (d != blob) {
-                MMC_LOG_WARN("duplicate blob desc for same mediaType, old=" << d << ", new=" << blob);
-                return false;
-            }
-            return true;
-        }
+    infos.assign(keys.size(), {});
+    results.assign(keys.size(), MMC_SSD_NOT_AVAILABLE);
+    if (!options_.storageEnabled || ubsIoProxyPtr_ == nullptr || !ubsIoProxyPtr_->IsReady()) {
+        return MMC_SSD_NOT_AVAILABLE;
     }
-    descs.push_back(blob);
+    TP_TRACE_BEGIN(TP_MMC_LOCAL_UBS_IO_BATCH_STAT);
+    const auto result = ubsIoProxyPtr_->BatchStat(keys, infos, results, withSession);
+    TP_TRACE_END(TP_MMC_LOCAL_UBS_IO_BATCH_STAT, result);
+    return result;
+}
+
+static bool AddBackup(std::vector<LocalBlobBackup> &backups, const MmcMemBlobDesc &blob, const std::string &sessionId)
+{
+    const auto existing = std::find_if(backups.begin(), backups.end(), [&blob](const LocalBlobBackup &backup) {
+        return backup.desc.mediaType_ == blob.mediaType_;
+    });
+    if (existing == backups.end()) {
+        backups.push_back({blob, sessionId});
+        return true;
+    }
+    if (existing->desc != blob) {
+        MMC_LOG_WARN("Duplicate blob backup for the same media, media:" << blob.mediaType_ << ", rank:" << blob.rank_
+                                                                        << ".");
+        return false;
+    }
+    if (!sessionId.empty()) {
+        existing->sessionId = sessionId;
+    }
     return true;
 }
 
-static bool EraseDesc(std::map<std::string, std::vector<MmcMemBlobDesc>> &blobMap, const std::string &key,
-                      const MmcMemBlobDesc &blob)
+bool MmcLocalServiceDefault::EraseBackup(const std::string &key, const MmcMemBlobDesc &blob)
 {
-    auto it = blobMap.find(key);
-    if (it == blobMap.end()) {
-        MMC_LOG_WARN("backup remove key not found in blobMap, key=" << key);
+    auto it = blobMap_.find(key);
+    if (it == blobMap_.end()) {
+        MMC_LOG_WARN("Backup remove key not found in blobMap, key:" << key << ".");
         return false;
     }
-    auto &descs = it->second;
-    for (auto dit = descs.begin(); dit != descs.end(); ++dit) {
-        if (*dit == blob) {
-            descs.erase(dit);
-            if (descs.empty()) {
-                blobMap.erase(it);
-            }
-            return true;
-        }
+    auto &backups = it->second;
+    const auto backup = std::find_if(backups.begin(), backups.end(),
+                                     [&blob](const LocalBlobBackup &entry) { return entry.desc == blob; });
+    if (backup == backups.end()) {
+        MMC_LOG_WARN("Backup remove blob desc mismatch in blobMap, key:" << key << ", media:" << blob.mediaType_
+                                                                         << ", rank:" << blob.rank_ << ".");
+        return false;
     }
-    MMC_LOG_WARN("backup remove blob desc mismatch in blobMap, key=" << key << ", blob=" << blob);
+    backups.erase(backup);
+    if (backups.empty()) {
+        blobMap_.erase(it);
+    }
+    return true;
+}
+
+bool MmcLocalServiceDefault::AddBackupForFlush(const MetaReplicateRequest &request, size_t index,
+                                               const std::string &sessionId, Result &result)
+{
+    const auto &blob = request.blobs_[index];
+    if (!AddBackup(blobMap_[request.keys_[index]], blob, sessionId)) {
+        result = MMC_DUPLICATED_OBJECT;
+        return false;
+    }
+    if (request.ops_[index] == META_BACKUP_ADD && blob.mediaType_ == MEDIA_DRAM && ubsIoProxyPtr_ != nullptr &&
+        bmProxyPtr_ != nullptr) {
+        return true;
+    }
+    // Record metadata only for restoration, non-DRAM replicas or disabled flushing.
+    result = MMC_OK;
     return false;
 }
 
-std::vector<size_t> MmcLocalServiceDefault::ProcessBackupMetadata(const std::vector<uint32_t> &ops,
-                                                                  const std::vector<std::string> &keys,
-                                                                  const std::vector<MmcMemBlobDesc> &blobs,
-                                                                  size_t length, std::vector<Result> &keyResults)
+bool MmcLocalServiceDefault::ApplyBackupOperation(const MetaReplicateRequest &request, size_t index,
+                                                  const std::string &sessionId, Result &keyResult,
+                                                  std::vector<size_t> &flushTasks)
 {
+    switch (request.ops_[index]) {
+        case META_BACKUP_ADD:
+        case META_BACKUP_ADD_REWARM:
+            if (AddBackupForFlush(request, index, sessionId, keyResult)) {
+                flushTasks.push_back(index);
+            }
+            return true;
+        case META_BACKUP_REMOVE:
+            keyResult = EraseBackup(request.keys_[index], request.blobs_[index]) ? MMC_OK : MMC_UNMATCHED_KEY;
+            return true;
+        default:
+            MMC_LOG_ERROR("Unexpected metadata backup operation, key=" << request.keys_[index] << ".");
+            return false;
+    }
+}
+
+std::vector<size_t> MmcLocalServiceDefault::ProcessBackupMetadata(const MetaReplicateRequest &request,
+                                                                  std::vector<Result> &keyResults)
+{
+    const size_t length = request.keys_.size();
     keyResults.resize(length, MMC_ERROR);
     std::vector<size_t> flushTasks;
     std::lock_guard<std::mutex> guard(blobMutex_);
+    const std::string emptySessionId;
+    const bool separated = ubsIoProxyPtr_ != nullptr && ubsIoProxyPtr_->IsSsdMetadataSeparated();
+    const bool keepSessions = !request.sessionIds_.empty() && (ubsIoProxyPtr_ == nullptr || separated);
     size_t unexpectedOps = 0;
     for (size_t i = 0; i < length; i++) {
-        if (blobs[i].mediaType_ == MEDIA_SSD && ubsIoProxyPtr_ != nullptr && ubsIoProxyPtr_->IsSsdMetadataSeparated()) {
+        if (request.blobs_[i].mediaType_ == MEDIA_SSD && separated) {
             keyResults[i] = MMC_OK;
             continue;
         }
-        if (ops[i] == META_BACKUP_ADD) {
-            auto &descs = blobMap_[keys[i]];
-            if (!AddDesc(descs, blobs[i])) {
-                keyResults[i] = MMC_DUPLICATED_OBJECT;
-                continue;
-            }
-            if (blobs[i].mediaType_ == MEDIA_DRAM && ubsIoProxyPtr_ != nullptr && bmProxyPtr_ != nullptr) {
-                flushTasks.push_back(i);
-            } else {
-                // DRAM 未使能刷盘（ubs/bm 不可用）：仅记录元数据，不构造 SSD 副本；其他介质直接成功
-                keyResults[i] = MMC_OK;
-            }
-        } else if (ops[i] == META_BACKUP_ADD_REWARM) {
-            auto &descs = blobMap_[keys[i]];
-            if (AddDesc(descs, blobs[i])) {
-                keyResults[i] = MMC_OK;
-            } else {
-                keyResults[i] = MMC_DUPLICATED_OBJECT;
-            }
-        } else if (ops[i] == META_BACKUP_REMOVE) {
-            bool removed = EraseDesc(blobMap_, keys[i], blobs[i]);
-            keyResults[i] = removed ? MMC_OK : MMC_UNMATCHED_KEY;
-        } else {
+        const auto &sessionId = keepSessions ? request.sessionIds_[i] : emptySessionId;
+        if (!ApplyBackupOperation(request, i, sessionId, keyResults[i], flushTasks)) {
             ++unexpectedOps;
-            MMC_LOG_ERROR("meta backup error, key: " << keys[i]);
         }
     }
     if (unexpectedOps > 0) {
@@ -714,14 +785,17 @@ size_t MmcLocalServiceDefault::ExecuteFlushBatch(BatchIoParams &params, const st
                                                  std::vector<Result> &keyResults)
 {
     std::vector<int> batchResults(params.keys.size(), MMC_ERROR);
+    const bool separated = ubsIoProxyPtr_->IsSsdMetadataSeparated();
     TP_TRACE_BEGIN(TP_MMC_META_ASYNC_FLUSH_BATCH_PUT);
-    Result batchRet = ubsIoProxyPtr_->BatchPut(params.keys, params.vas, params.sizes, batchResults);
+    Result batchRet = separated ? ubsIoProxyPtr_->BatchPutWithSession(params.keys, params.vas, params.sizes,
+                                                                      params.sessionIds, batchResults)
+                                : ubsIoProxyPtr_->BatchPut(params.keys, params.vas, params.sizes, batchResults);
     TP_TRACE_END(TP_MMC_META_ASYNC_FLUSH_BATCH_PUT, batchRet);
 
     size_t successCnt = 0;
     for (size_t i = 0; i < params.keys.size(); ++i) {
         if (batchRet == MMC_OK && batchResults[i] == 0) {
-            if (ubsIoProxyPtr_->IsSsdMetadataSeparated()) {
+            if (separated) {
                 keyResults[params.validIdx[i]] = MMC_OK;
                 ++successCnt;
                 continue;
@@ -733,8 +807,7 @@ size_t MmcLocalServiceDefault::ExecuteFlushBatch(BatchIoParams &params, const st
             // 刷盘成功并写入 blobMap 后才返回成功，保证 keyResults 反映完整结果
             {
                 std::lock_guard<std::mutex> guard(blobMutex_);
-                auto &descs = blobMap_[params.keys[i]];
-                if (AddDesc(descs, ssdDesc)) {
+                if (AddBackup(blobMap_[params.keys[i]], ssdDesc, {})) {
                     keyResults[params.validIdx[i]] = MMC_OK;
                     ++successCnt;
                 } else {
@@ -753,7 +826,8 @@ size_t MmcLocalServiceDefault::ExecuteFlushBatch(BatchIoParams &params, const st
 }
 
 void MmcLocalServiceDefault::BatchFlushToSsd(const std::vector<size_t> &indices, const std::vector<std::string> &keys,
-                                             const std::vector<MmcMemBlobDesc> &blobs, std::vector<Result> &keyResults)
+                                             const std::vector<MmcMemBlobDesc> &blobs, std::vector<Result> &keyResults,
+                                             const std::vector<std::string> &sessionIds)
 {
     BatchIoParams params;
     CollectFlushParams(indices, keys, blobs, keyResults, params);
@@ -764,6 +838,12 @@ void MmcLocalServiceDefault::BatchFlushToSsd(const std::vector<size_t> &indices,
         return;
     }
 
+    if (ubsIoProxyPtr_->IsSsdMetadataSeparated()) {
+        params.sessionIds.reserve(params.validIdx.size());
+        for (size_t index : params.validIdx) {
+            params.sessionIds.push_back(sessionIds.empty() ? std::string{} : sessionIds[index]);
+        }
+    }
     size_t successCnt = ExecuteFlushBatch(params, blobs, keyResults);
     if (successCnt < indices.size()) {
         MMC_LOG_WARN("BatchFlushToSsd completed, success=" << successCnt << "/" << indices.size());
@@ -884,11 +964,6 @@ std::vector<Result> MmcLocalServiceDefault::BatchCopyBlob(const std::vector<std:
         return results;
     }
 
-    if (srcBlobs.empty() || dstBlobs.empty()) {
-        MMC_LOG_ERROR("src or dst blob list empty for batch copy");
-        return results;
-    }
-
     bool srcIsSsd = (srcBlobs[0].mediaType_ == MEDIA_SSD);
     bool dstIsSsd = (dstBlobs[0].mediaType_ == MEDIA_SSD);
 
@@ -911,37 +986,20 @@ std::vector<Result> MmcLocalServiceDefault::BatchCopyBlob(const std::vector<std:
     return results;
 }
 
-Result MmcLocalServiceDefault::BatchStorageStat(const std::vector<std::string> &keys, std::vector<Result> &results,
-                                                std::vector<uint64_t> &sizes)
+static bool ValidCopyBlob(const std::string &key, const MmcMemBlobDesc &src, const MmcMemBlobDesc &dst, bool srcIsSsd,
+                          Result &result)
 {
-    results.assign(keys.size(), MMC_ERROR);
-    sizes.assign(keys.size(), 0);
-    if (keys.empty()) {
-        return MMC_OK;
+    if (srcIsSsd && src.size_ > dst.size_) {
+        MMC_LOG_ERROR("Source size " << src.size_ << " exceeds destination size " << dst.size_ << ", key=" << key
+                                     << ".");
+        return false;
     }
-
-    if (!options_.storageEnabled || ubsIoProxyPtr_ == nullptr || !ubsIoProxyPtr_->IsReady()) {
-        MMC_LOG_ERROR("SSD storage is unavailable for batch stat, rank=" << options_.rankId
-                                                                         << ", keyCount=" << keys.size());
-        std::fill(results.begin(), results.end(), MMC_SSD_NOT_AVAILABLE);
-        return MMC_SSD_NOT_AVAILABLE;
+    if (!srcIsSsd && (src.gva_ == 0 || src.size_ == 0)) {
+        MMC_LOG_ERROR("Invalid source blob in batch copy, key=" << key << ", size=" << src.size_ << ".");
+        result = MMC_INVALID_PARAM;
+        return false;
     }
-
-    TP_TRACE_BEGIN(TP_MMC_LOCAL_UBS_IO_BATCH_STAT);
-    Result ret = ubsIoProxyPtr_->BatchStat(keys, sizes, results);
-    TP_TRACE_END(TP_MMC_LOCAL_UBS_IO_BATCH_STAT, ret);
-    if (sizes.size() != keys.size() || results.size() != keys.size()) {
-        MMC_LOG_ERROR("UBSIO batch stat response size mismatch, keys=" << keys.size() << ", sizes=" << sizes.size()
-                                                                       << ", results=" << results.size());
-        results.assign(keys.size(), MMC_ERROR);
-        sizes.assign(keys.size(), 0);
-        return MMC_ERROR;
-    }
-    if (ret != MMC_OK) {
-        results.assign(keys.size(), ret);
-        return ret;
-    }
-    return MMC_OK;
+    return true;
 }
 
 void MmcLocalServiceDefault::CollectBatchIoParams(const std::vector<std::string> &keys,
@@ -955,48 +1013,26 @@ void MmcLocalServiceDefault::CollectBatchIoParams(const std::vector<std::string>
                                                            << dstBlobs.size() << ", results=" << results.size());
         return;
     }
-    if (srcIsSsd) {
-        for (size_t i = 0; i < count; ++i) {
-            if (srcBlobs[i].size_ > dstBlobs[i].size_) {
-                MMC_LOG_ERROR("src size " << srcBlobs[i].size_ << " exceeds dst size " << dstBlobs[i].size_
-                                          << " in batch copy, key=" << keys[i]);
-                continue;
-            }
-            uint64_t dstVa = 0;
-            Result gvaRet =
-                bmProxyPtr_->GvaToVa(dstBlobs[i].gva_, static_cast<MediaType>(dstBlobs[i].mediaType_), dstVa);
-            if (gvaRet != MMC_OK) {
-                MMC_LOG_ERROR("gva_to_va failed for dst gva=" << dstBlobs[i].gva_ << ", key=" << keys[i]
-                                                              << ", ret=" << gvaRet);
-                results[i] = gvaRet;
-                continue;
-            }
-            out.keys.push_back(keys[i]);
-            out.vas.push_back(reinterpret_cast<void *>(dstVa));
-            out.sizes.push_back(srcBlobs[i].size_);
-            out.validIdx.push_back(i);
+    for (size_t i = 0; i < count; ++i) {
+        if (!ValidCopyBlob(keys[i], srcBlobs[i], dstBlobs[i], srcIsSsd, results[i])) {
+            continue;
         }
-    } else {
-        for (size_t i = 0; i < count; ++i) {
-            if (srcBlobs[i].gva_ == 0 || srcBlobs[i].size_ == 0) {
-                MMC_LOG_ERROR("invalid src gva=" << srcBlobs[i].gva_ << " or size=" << srcBlobs[i].size_
-                                                 << " in batch copy, key=" << keys[i]);
-                results[i] = MMC_INVALID_PARAM;
-                continue;
-            }
-            uint64_t srcVa = 0;
-            Result gvaRet =
-                bmProxyPtr_->GvaToVa(srcBlobs[i].gva_, static_cast<MediaType>(srcBlobs[i].mediaType_), srcVa);
-            if (gvaRet != MMC_OK) {
-                MMC_LOG_ERROR("gva_to_va failed for src gva=" << srcBlobs[i].gva_ << ", key=" << keys[i]
-                                                              << ", ret=" << gvaRet);
-                results[i] = gvaRet;
-                continue;
-            }
-            out.keys.push_back(keys[i]);
-            out.vas.push_back(reinterpret_cast<void *>(srcVa));
-            out.sizes.push_back(srcBlobs[i].size_);
-            out.validIdx.push_back(i);
+        const auto &memoryBlob = srcIsSsd ? dstBlobs[i] : srcBlobs[i];
+        uint64_t va = 0;
+        const auto ret = bmProxyPtr_->GvaToVa(memoryBlob.gva_, static_cast<MediaType>(memoryBlob.mediaType_), va);
+        if (ret != MMC_OK) {
+            MMC_LOG_ERROR("GVA to VA failed, key=" << keys[i] << ", sourceIsSsd=" << srcIsSsd << ", ret=" << ret
+                                                   << ".");
+            results[i] = ret;
+            continue;
+        }
+        out.keys.push_back(keys[i]);
+        out.vas.push_back(reinterpret_cast<void *>(va));
+        out.sizes.push_back(srcBlobs[i].size_);
+        out.validIdx.push_back(i);
+        if (!srcIsSsd && ubsIoProxyPtr_->IsSsdMetadataSeparated()) {
+            std::lock_guard<std::mutex> guard(blobMutex_);
+            out.sessionIds.push_back(GetBackupSessionId(keys[i], srcBlobs[i]));
         }
     }
 }
@@ -1014,7 +1050,10 @@ void MmcLocalServiceDefault::ExecuteBatchIo(BatchIoParams &params, bool srcIsSsd
         TP_TRACE_END(TP_MMC_LOCAL_UBS_IO_BATCH_GET, batchRet);
     } else {
         TP_TRACE_BEGIN(TP_MMC_LOCAL_UBS_IO_BATCH_PUT);
-        batchRet = ubsIoProxyPtr_->BatchPut(params.keys, params.vas, params.sizes, batchResults);
+        batchRet = ubsIoProxyPtr_->IsSsdMetadataSeparated()
+                       ? ubsIoProxyPtr_->BatchPutWithSession(params.keys, params.vas, params.sizes, params.sessionIds,
+                                                             batchResults)
+                       : ubsIoProxyPtr_->BatchPut(params.keys, params.vas, params.sizes, batchResults);
         TP_TRACE_END(TP_MMC_LOCAL_UBS_IO_BATCH_PUT, batchRet);
     }
     for (size_t j = 0; j < params.keys.size(); ++j) {
@@ -1042,15 +1081,16 @@ size_t MmcLocalServiceDefault::RemoveLocalSsdBackups(const std::vector<std::stri
         if (it == blobMap_.end()) {
             continue;
         }
-        auto &descs = it->second;
-        const auto oldSize = descs.size();
-        descs.erase(std::remove_if(descs.begin(), descs.end(),
-                                   [this](const MmcMemBlobDesc &desc) {
-                                       return desc.mediaType_ == MEDIA_SSD && desc.rank_ == options_.rankId;
-                                   }),
-                    descs.end());
-        removedCount += oldSize - descs.size();
-        if (descs.empty()) {
+        auto &backups = it->second;
+        const auto oldSize = backups.size();
+        backups.erase(std::remove_if(backups.begin(), backups.end(),
+                                     [this](const LocalBlobBackup &backup) {
+                                         return backup.desc.mediaType_ == MEDIA_SSD &&
+                                                backup.desc.rank_ == options_.rankId;
+                                     }),
+                      backups.end());
+        removedCount += oldSize - backups.size();
+        if (backups.empty()) {
             blobMap_.erase(it);
         }
     }
@@ -1148,6 +1188,26 @@ void MmcLocalServiceDefault::StopConfigPolling()
     }
 }
 
+void MmcLocalServiceDefault::UpdateConfigStoreUrl(const mmc_local_service_config_t &newServiceConfig)
+{
+    // Compare and update config_store_url (bmIpPort)
+    std::string oldStoreUrl(options_.bmIpPort);
+    std::string newStoreUrl(newServiceConfig.bmIpPort);
+    // Always refresh the preserved domain so subsequent ReResolveStoreUrl cycles
+    // re-resolve the latest configured domain (covers a domain change in the file).
+    SafeCopy(newServiceConfig.bmIpPortDomain, options_.bmIpPortDomain, DISCOVERY_URL_SIZE);
+    if (oldStoreUrl != newStoreUrl) {
+        MMC_LOG_TRACE("config_store_url changed from " << oldStoreUrl << " to " << newStoreUrl);
+        if (bmProxyPtr_ != nullptr) {
+            if (auto ret = bmProxyPtr_->UpdateStoreUrl(newStoreUrl); ret == MMC_OK) {
+                SafeCopy(newStoreUrl, options_.bmIpPort, DISCOVERY_URL_SIZE);
+            } else {
+                MMC_LOG_ERROR("Failed to update bm store URL, ret=" << ret << ", url=" << newStoreUrl);
+            }
+        }
+    }
+}
+
 Result MmcLocalServiceDefault::UpdateConfig()
 {
     ClientConfig newConfig;
@@ -1173,22 +1233,7 @@ Result MmcLocalServiceDefault::UpdateConfig()
         }
     }
 
-    // Compare and update config_store_url (bmIpPort)
-    std::string oldStoreUrl(options_.bmIpPort);
-    std::string newStoreUrl(newServiceConfig.bmIpPort);
-    // Always refresh the preserved domain so subsequent ReResolveStoreUrl cycles
-    // re-resolve the latest configured domain (covers a domain change in the file).
-    SafeCopy(newServiceConfig.bmIpPortDomain, options_.bmIpPortDomain, DISCOVERY_URL_SIZE);
-    if (oldStoreUrl != newStoreUrl) {
-        MMC_LOG_TRACE("config_store_url changed from " << oldStoreUrl << " to " << newStoreUrl);
-        if (bmProxyPtr_ != nullptr) {
-            if (auto ret = bmProxyPtr_->UpdateStoreUrl(newStoreUrl); ret == MMC_OK) {
-                SafeCopy(newStoreUrl, options_.bmIpPort, DISCOVERY_URL_SIZE);
-            } else {
-                MMC_LOG_ERROR("Failed to update bm store URL, ret=" << ret << ", url=" << newStoreUrl);
-            }
-        }
-    }
+    UpdateConfigStoreUrl(newServiceConfig);
 
     // Compare and update log_level: process-wide MmcOutLogger is owned by the process-level
     // polling task; here we only push the new level to the BM/smem logger.

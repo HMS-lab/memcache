@@ -235,7 +235,7 @@ int32_t mmcc_put(const char *key, mmc_buffer *buf, mmc_put_options options, uint
 
 - `key`: Keys for data, length < = 256 bytes.
 - `buf`：要放入的数据缓冲区。
-- `options`：放置操作的选项。
+- Put `options` require `sessionIdCount` of `0` or `1`.
 - `flags`：可选标志，保留字段。
 
 **返回值**
@@ -303,8 +303,8 @@ int32_t mmcc_remove(const char *key, uint32_t flags);
   - `MMC_REMOVE_FLAG_LAZY` (`1`): Lazy deletion. Mark for priority eviction in first-marked order; access before eviction clears the mark.
     - Data demoted to a lower tier is treated normally. For SSD-only keys without `KEEP_SSD`, use default deletion.
     - With `lruType=sharded_lru`, ordering is guaranteed only within each shard; there is no global FIFO guarantee across shards or candidate-list paths.
-  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`): Lazily delete the memory tier and retain the SSD replica during eviction; SSD-only keys return success immediately.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) applies `KEEP_SSD` only to immediate removal. Memory entries use ordinary `MMC_REMOVE_FLAG_LAZY` and default eviction. Immediate fallback such as SSD-only keeps the SSD copy and succeeds.
 
 **Notes**
 
@@ -414,14 +414,14 @@ int32_t mmcc_batch_malloc(const char **keys, uint32_t keys_count, const size_t *
 
 **功能**
 
-批量为多个 key 申请 GVA blob，并返回每个 key 对应的 GVA 起始地址。
+Allocate GVA blobs for multiple keys. Only one replica is supported. Set `options.replicaNum` to `1`. Only the first memory replica’s starting GVA is registered and returned per key.
 
 **参数**
 
 - `keys`: Data key arrays, each key length < = 256 bytes.
 - `keys_count`：键的数量。
 - `sizes`：每个 key 对应的 GVA blob 大小。
-- `options`：申请 GVA blob 的选项。
+- GVA allocation `options` require `sessionIdCount` of `0` or `keys_count`.
 - `lease_ttl_ms`：要增加的租约时间，单位为毫秒；为 `0` 时使用 MetaService 配置的默认租期。
 - `gvas`：输出的 GVA 起始地址数组；申请失败时为 `0`，可读 SSD 命中且没有可用内存 GVA 时为 `UINT64_MAX`。
   `0` 和 `UINT64_MAX` 都不能用于拷贝或写完成通知；仅对有效 GVA 执行后续写入。
@@ -506,8 +506,8 @@ Delete multiple keys in order. The server processes each key separately; the bat
 - `flags`: Deletion flags; default `0`, with the same meaning as `mmcc_remove`. Unknown bits return `MMC_INVALID_PARAM` for each key on the server:
   - `0`: Remove index entries immediately; release underlying memory and registered SSD replicas asynchronously (wait for active leases to be released or expire).
   - `MMC_REMOVE_FLAG_LAZY` (`1`): Lazy deletion (priority eviction; access clears the mark; SSD-only keys use default deletion; see `mmcc_remove`).
-  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`): Lazily delete the memory tier and retain the SSD replica during eviction.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) behaves like `MMC_REMOVE_FLAG_LAZY` for memory objects. `KEEP_SSD` affects only immediate removal such as SSD-only fallback, preserving normal eviction.
 
 **Notes**
 
@@ -597,7 +597,7 @@ int32_t mmcc_evict_keys(const char **keys, uint32_t keys_count, uint16_t src_med
 
 ```c
 int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer *bufs,
-                       mmc_put_options options, uint32_t flags, int *results);
+                       const mmc_put_options *options, uint32_t flags, int *results);
 ```
 
 **功能**
@@ -609,7 +609,7 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
 - `keys`: Key arrays for data objects, each key length < = 256 bytes.
 - `keys_count`：数组中键的数量。
 - `bufs`：要放入的数据缓冲区数组。
-- `options`：批量放置操作的选项。
+- Batch put `options` must be non-`NULL`, with `sessionIdCount` of `0` or `keys_count`.
 - `flags`：可选标志，保留字段。
 - `results`：每个放置操作的结果。
 
@@ -651,7 +651,7 @@ int32_t mmc_set_extern_logger(void (*func)(int level, const char *msg));
 
 **功能**
 
-设置外部日志函数，用户可以设置自定义的日志记录函数。在自定义的日志记录函数中，用户可以使用统一的日志工具，这样日志消息就可以写入与调用者相同的日志文件中。如果未设置，日志消息将被打印到标准输出。
+Set a custom logging callback to share the caller’s logging tools and files. The callback takes precedence over ordinary output settings and passes through to MemFabric in the same process.
 
 日志级别说明：
 
@@ -768,6 +768,9 @@ Copy configuration structure with the following fields:
 - `bmHcomUrl`：BM HCOM URL。
 - `backendId`：kv_event的后端标识（如Pod IP）；为空时回退到环境变量`MMC_LOCAL_SERVICE_BACKEND_ID`。
 - `nodeLabel`: Drain node labels, up to 63 bytes, end with NUL. Effective configuration and environmental variables are empty, and the rank does not participate in tag matching.
+- `logPath` is the log root. Performance traces go to `ptrace/ptracer_<PID>.dat` under it.
+- `logOutputTarget` selects stdout (0), file (1) or both (2). The file is `logs/mmc_<PID>.log`.
+- `logRotationFileSize` and `logRotationFileCount` control file size in bytes and archive count respectively.
 - `createId`：创建ID。
 - `dataOpType`：数据操作类型。
 - `localDRAMSize`：本地DRAM大小。
@@ -798,19 +801,34 @@ Copy configuration structure with the following fields:
 
 ### mmc_put_options
 
-放置操作选项，包含介质类型和亲和策略。
+Write and allocation options shared by `mmcc_put`, `mmcc_batch_put` and `mmcc_batch_malloc`
 
-- `mediaType`：介质类型。
+```c
+typedef struct {
+    uint16_t mediaType;
+    affinity_policy policy;
+    uint16_t replicaNum;
+    int32_t preferredLocalServiceIDs[MAX_BLOB_COPIES];
+    const char *const *sessionIds;
+    size_t sessionIdCount;
+} mmc_put_options;
+```
+
+- `mediaType` specifies the medium. See each API for allocation behavior.
 - `policy`：亲和策略。
-- `replicaNum`：副本数，最大支持8副本。
-- `preferredLocalServiceIDs`：优先本地服务ID。
+- `replicaNum` supports up to 8 replicas. Layer-wise allocation uses 1.
+- `preferredLocalServiceIDs` identifies preferred local services. Set every entry to `-1` if unspecified.
+- Optional `sessionIds` contains one NUL-terminated C string per key, up to 128 bytes each. `NULL` entries and empty strings retain existing placement. Keep the array and strings valid until return.
+- `sessionIdCount` gives the array length. To omit sessions set `sessionIds` to `NULL` and `sessionIdCount` to `0`. Invalid arrays, counts or lengths return `MMC_INVALID_PARAM`.
+
+Nonempty session IDs override `preferredLocalServiceIDs`. Empty IDs retain existing placement. A session prefers one node and can use others when space runs out.
 
 ### mmc_data_info
 
-数据信息结构体，包含大小、保护标志、blob数量和有效性标志。
+Data information includes size, blob count and a validity flag.
 
 - `size`：数据大小。
-- `prot`：保护标志。
+- Deprecated `prot` always returns `0`. Reserved solely for binary layout compatibility with older applications. Do not use.
 - `numBlobs`：blob数量。
 - `valid`：有效性标志。
 - `ranks`：各blob所在设备列表。

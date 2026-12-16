@@ -62,9 +62,9 @@ Create and manage metadata service startup configurations.
 | ha_enable | bool | false | Whether to enable high availability deployment |
 | log_level | str | "info" | Log level: debug, info, warn, error |
 | log_path | str | "/var/log/memcache_hybrid" | Log directory |
-| log_rotation_file_size | int | 20 | Log rotation file size, unit MB |
+| log_rotation_file_size | int | 20 | Rotation size in MB, 1–500. Out-of-range integers raise `ValueError` |
 | log_rotation_file_count | int | 50 | Number of log rotation files |
-| log_output_target | str | "file" | Log output target: screen (stdout only), file (rolling file only), both (stdout + rolling file) |
+| log_output_target | str | "both" | screen (stdout only), file (rotating files only) or both |
 | evict_threshold_high | int | 90 | evict high water mark percentage |
 | evict_threshold_low | int | 80 | evict low water level percentage |
 | evict_check_interval_seconds | int | 5 | Periodic eviction check interval, in seconds; when set to 0, periodic checking is disabled; in HA mode, only the elected Master performs periodic checking, Standby and nodes with unknown roles do not perform |
@@ -213,6 +213,10 @@ Create and manage client configurations.
 | role | str | "" | Node role: `writer` (P side, default) / `memory` (D side, provides memory only). An empty value preserves configuration precedence: configuration > environment variable > writer. |
 | config_store_url | str | "tcp://127.0.0.1:6000" | Config store URL address |
 | log_level | str | "info" | Log level: debug, info, warn, error |
+| log_path | str | "/var/log/memcache_hybrid" | Log root with traces in `ptrace/` |
+| log_output_target | str | "both" | screen, file or both. File path `logs/mmc_<PID>.log` |
+| log_rotation_file_size | int | 20 | File size in MiB, 1–500 |
+| log_rotation_file_count | int | 50 | Archive count, 1–50 |
 | world_size | int | 256 | Maximum number of ranks supported |
 | protocol | str | "host_rdma" | Data transmission protocol: host_rdma, host_urma, host_tcp, host_shm, device_rdma, device_urma, device_sdma |
 | hcom_url | str | "tcp://127.0.0.1:7000" | HCOM URL for RDMA network |
@@ -659,8 +663,8 @@ Delete the data object for the specified key.
     - Access through `get`/`get_key_info`/`is_exist`/`batch_add_lease` restores recency and clears the mark.
     - Data demoted to a lower tier is treated normally. For SSD-only keys without `KEEP_SSD`, use default deletion.
     - With `lruType=sharded_lru`, ordering is guaranteed only within each shard; there is no global FIFO guarantee across shards or candidate-list paths.
-  - `2` (`MMC_REMOVE_FLAG_KEEP_SSD`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `3` (`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`): Lazily delete the memory tier and retain the SSD replica during eviction; SSD-only keys return success immediately.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) applies `KEEP_SSD` only to immediate removal. Memory entries use ordinary `MMC_REMOVE_FLAG_LAZY` and default eviction. Immediate fallback such as SSD-only keeps the SSD copy and succeeds.
 
 **Notes**
 
@@ -668,6 +672,7 @@ Delete the data object for the specified key.
   - `metadata_mode=aggregated`: Asynchronously delete SSD replicas whose flush has completed and whose metadata has been registered. In-flight flushes without registered metadata do not trigger UBS IO deletion.
   - `metadata_mode=separated`: MetaService does not register SSD metadata. Default deletion and `KEEP_SSD` clear only the memory tier; UBS IO / SSD data is retained.
 - **Local cache**: A return value of `0` clears GVA tracking records in this process, including successful lazy deletion.
+- **Soft pins.** Protected objects return `MMC_OBJECT_SOFT_PINNED` without changing replicas or deletion state. Forced `remove_all` ignores pins.
 
 **return value**
 
@@ -690,14 +695,15 @@ Delete multiple keys in order. The server processes each key separately; the bat
 - `flags`: Deletion flags; default `0`, with the same meaning as `remove`. Unknown bits return `MMC_INVALID_PARAM` for each key on the server:
   - `0`: Remove index entries immediately; release underlying memory and registered SSD replicas asynchronously (wait for active leases to be released or expire).
   - `1` (`MMC_REMOVE_FLAG_LAZY`): Lazy deletion (priority eviction; access clears the mark; SSD-only keys use default deletion; see `remove`).
-  - `2` (`MMC_REMOVE_FLAG_KEEP_SSD`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `3` (`MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD`): Lazily delete the memory tier and retain the SSD replica during eviction.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) behaves like `MMC_REMOVE_FLAG_LAZY` for memory objects. `KEEP_SSD` affects only immediate removal such as SSD-only fallback, preserving normal eviction.
 
 **Notes**
 
 - **SSD scope**: `aggregated` asynchronously attempts deletion only for registered SSD replicas (in-flight, unregistered flushes do not trigger deletion); `separated` clears only memory and retains UBS IO data.
 - **Invalid keys in a batch**: Empty or oversized keys (> 256 bytes) are filtered locally and assigned `MMC_INVALID_PARAM`, without affecting valid keys in the batch.
 - **Local cache**: Keys with result `0` have their GVA tracking records cleared in this process, including successful lazy deletion.
+- **Soft pins.** Protected keys return `MMC_OBJECT_SOFT_PINNED` without deletion or state changes. Forced `remove_all` ignores pins.
 
 **return value**
 
@@ -705,6 +711,57 @@ A result list with the same length as `keys` (empty input returns `[]`):
 
 - `0`: The corresponding key was deleted successfully.
 - A negative error code: Failure, such as `MMC_INVALID_PARAM` or `MMC_UNMATCHED_KEY`. If the client is uninitialized or the batch RPC fails, every entry contains the same error code.
+
+#### soft_pin_add
+
+```python
+results = store.soft_pin_add(keys, ttl_ms=1800000)
+```
+
+**Purpose**
+
+Increment soft pin references in bulk. Positive unexpired counts protect objects. Eviction prefers unpinned objects.
+
+Success promotes the key to the LRU head like `get` and clears lazy deletion. While protected, `remove` and `remove_batch` with `0`, `LAZY`, `KEEP_SSD` or `LAZY | KEEP_SSD` return `MMC_OBJECT_SOFT_PINNED` without changing replicas, eviction order or deletion state.
+
+**Parameters**
+
+`keys` accepts up to 16384 keys of 1–256 bytes each. An oversized batch or any invalid key returns `MMC_INVALID_PARAM` for every entry.
+
+`ttl_ms` specifies milliseconds, default `1800000` (30 minutes). `0` never expires. Repeated finite adds retain the latest deadline and longest renewal interval. Indefinite protection takes precedence.
+
+`get`, `is_exist` and `batch_is_exist` renew active hot keys only with less than half the TTL left. Access cannot revive expired protection. Periodic watermark checks clear expired references and restore ordinary eligibility before each pass. Deadlines still apply when checks are off.
+
+**Return value**
+
+Each list entry is the corresponding operation’s status code.
+
+- `0` indicates success.
+- Negative values indicate errors such as missing keys.
+- `MMC_UNMATCHED_STATE` means the object lacks a `READABLE` non-SSD replica in the memory LRU, including SSD-only, evicting, missing memory and `ALLOCATED` writes. Failed additions retain no reference.
+
+#### soft_pin_dec
+
+```python
+results = store.soft_pin_dec(keys)
+```
+
+**Purpose**
+
+Decrement soft pin references in bulk. Reaching `0` restores ordinary eviction.
+
+**Parameters**
+
+`keys` accepts up to 16384 keys of 1–256 bytes each. An oversized batch or any invalid key returns `MMC_INVALID_PARAM` for every entry.
+
+**Return value**
+
+Each list entry is the corresponding operation’s status code.
+
+- `0` indicates success.
+- Negative values indicate failure. Zero or expired counts return `MMC_UNMATCHED_STATE` and missing keys return `MMC_OBJECT_NOT_EXISTS`. Existing references can still be decremented during migration or after transition to SSD-only.
+
+With `client_retry_milliseconds` at its default `0`, `soft_pin_add` and `soft_pin_dec` send once with ID `0`, bypassing replay storage. Positive budgets reuse a stable nonzero ID on retries. Cache hits return the first result. Retention follows the client retry budget. The cache holds up to 65536 requests, storing one code for uniform results or up to 4194304 per-key codes across mixed results. New multi-key requests check quota against the entire batch. At capacity, accepted requests remain replayable within the window. New IDs return `MMC_EXCEED_CAPACITY` per key without changing counts. After expiry the same ID starts a new request. Uninitialized or deregistered clients return one `MMC_CLIENT_NOT_INIT` per key. Empty input returns an empty list.
 
 #### remove_all
 
@@ -880,7 +937,8 @@ assert result == 0
 
 ##### get_key_info / batch_get_key_info Supplementary Note
 
-- The actual signatures of these two interfaces are `store.get_key_info(key, flag=0)` and `store.batch_get_key_info(keys, flag=0)` respectively.
+- Omitting `flag` selects layer-wise lookup and restores from SSD as needed.
+- Explicit `flag=0` queries metadata only. In separate SSD metadata mode a shared SSD-only key returns its size and one SSD location with the lookup rank and GVA `0`.
 - `KeyInfo` In addition to `size()`, `loc_list()`, and `type_list()`, `gva_list()` is also provided to return the GVA list corresponding to each blob.
 
 ```python
@@ -960,7 +1018,7 @@ After the caller completes the GVA-based read, it should call this interface to 
 ##### batch_alloc
 
 ```python
-gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0)
+gvas = store.batch_alloc(keys, sizes, media=1, leaseTtlMs=0, replicateConfig=defaultConfig)
 ```
 
 **Function**
@@ -973,6 +1031,8 @@ Apply for global memory for multiple keys in batches and return the starting GVA
 - `sizes`: The data size list corresponding to each key, the length must be consistent with `keys`.
 - `media`: The requested media type, the default value is `1` (`MEDIA_DRAM`); `0` represents `MEDIA_HBM`.
 - `leaseTtlMs`: The lease time to be increased, in milliseconds, the default is `0`. When it is `0`, use the meta-side configuration item `ock.mmc.meta.lease_ttl_ms`.
+
+- Optional `replicateConfig` requires `replicaNum` of 1. Set `sessionIds` for per-key session affinity.
 
 **return value**
 
@@ -1255,10 +1315,16 @@ Client configuration structure for distributed memory cache client settings. See
 
 ### ReplicateConfig configuration class
 
-Client replication configuration structure, used to set data replication strategy:
+Client write and allocation settings control replication, storage instance selection and session affinity.
 
 - `replicaNum`: The number of copies, the maximum is 8, the default is 1.
 - `preferredLocalServiceIDs`: Forcibly allocated instance ID list, the list size must be less than or equal to replicaNum.
+- Optional `sessionIds` defaults to `[]` for existing placement. Otherwise supply one string per key in order, one for a single write. Each allows at most 128 bytes without `\0`. Empty strings retain existing placement and may be mixed with IDs.
+
+**Usage notes**
+
+- For session affinity alone set `sessionIds` and leave `replicaNum` and `preferredLocalServiceIDs` at their defaults.
+- **Session affinity overrides `preferredLocalServiceIDs`** for all put methods and `batch_alloc`. Empty IDs use the preferred instances or the original default when unspecified.
 
 ## error code
 

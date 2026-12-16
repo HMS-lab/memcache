@@ -32,13 +32,14 @@ namespace mmc {
 using SsdPreFreeHandler = std::function<void(const std::string &key, const MmcMemBlobDesc &desc)>;
 struct MemObjQueryInfo {
     uint64_t size_;
+    /* Always zero for wire compatibility. Avoid new uses and remove next major version. */
     uint16_t prot_;
     uint8_t numBlobs_;
     bool valid_;
     std::vector<MmcMemBlobDesc> blobs_;
     MemObjQueryInfo() : size_(0), prot_(0), numBlobs_(0), valid_(false), blobs_{} {}
-    MemObjQueryInfo(const uint64_t size, const uint16_t prot, const uint8_t numBlobs, const bool valid)
-        : size_(size), prot_(prot), numBlobs_(numBlobs), valid_(valid), blobs_{}
+    MemObjQueryInfo(const uint64_t size, const uint8_t numBlobs, const bool valid)
+        : size_(size), prot_(0), numBlobs_(numBlobs), valid_(valid), blobs_{}
     {}
 
     nlohmann::json toJson(const std::string &key) const
@@ -183,12 +184,6 @@ public:
      */
     BlobState State();
 
-    /**
-     * @brief Get the state of the prot
-     * @return state
-     */
-    uint16_t Prot();
-
     bool MatchFilter(const MmcBlobFilterPtr &filter) const;
 
     MmcMemBlobDesc GetDesc() const;
@@ -211,8 +206,8 @@ public:
     {
         os << "Blob{rank=" << blob.rank_ << ",gva=" << blob.gva_ << ",size=" << blob.size_
            << ",media=" << static_cast<int>(blob.mediaType_) << ",state=" << static_cast<int>(blob.state_)
-           << ",rewarm_flag=" << ((blob.flags_ & MmcMemBlob::kRewarmFlag) != 0 ? 1 : 0) << ",prot=" << blob.prot_ << ","
-           << blob.metaLeaseManager_ << "}";
+           << ",rewarm_flag=" << ((blob.flags_ & MmcMemBlob::kRewarmFlag) != 0 ? 1 : 0) << "," << blob.metaLeaseManager_
+           << "}";
         return os;
     }
 
@@ -267,7 +262,6 @@ private:
     const uint64_t allocSize_;         /* actual allocated size (aligned, may differ from size_) */
     const enum MediaType mediaType_;   /* media type where blob located */
     BlobState state_{BlobState::NONE}; /* state of the blob */
-    uint16_t prot_{0};                 /* prot, i.e. access */
     uint32_t flags_{0};                /* bit 0: rewarm flag */
     MmcMetaLeaseManager metaLeaseManager_;
     static const StateTransTable stateTransTable_;
@@ -317,11 +311,6 @@ inline void MmcMemBlob::SetRewarmOrigin()
 inline BlobState MmcMemBlob::State()
 {
     return state_;
-}
-
-inline uint16_t MmcMemBlob::Prot()
-{
-    return prot_;
 }
 
 inline bool MmcMemBlob::MatchFilter(const MmcBlobFilterPtr &filter) const

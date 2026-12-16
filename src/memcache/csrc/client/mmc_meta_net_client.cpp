@@ -29,18 +29,8 @@ MetaNetClient::MetaNetClient(const std::string &serverUrl, const std::string &in
     };
 }
 
-Result MetaNetClient::Start(const NetEngineOptions &config)
+static void RegisterClientNullHandlers(const NetEnginePtr &client)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (started_) {
-        MMC_LOG_TRACE("MetaNetClient [" << name_ << "] already started");
-        return MMC_OK;
-    }
-
-    /* init engine */
-
-    NetEnginePtr client = NetEngine::Create();
-    MMC_ASSERT_LOG_AND_RETURN(client != nullptr, "client is nullptr", MMC_MALLOC_FAILED);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PING_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_ALLOC_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_UPDATE_REQ, nullptr);
@@ -59,6 +49,22 @@ Result MetaNetClient::Start(const NetEngineOptions &config)
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PREFETCH_REQ, nullptr);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_EVICT_REQ, nullptr);
+    client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_SOFT_PIN_REQ, nullptr);
+}
+
+Result MetaNetClient::Start(const NetEngineOptions &config)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (started_) {
+        MMC_LOG_TRACE("MetaNetClient [" << name_ << "] already started");
+        return MMC_OK;
+    }
+
+    /* init engine */
+
+    NetEnginePtr client = NetEngine::Create();
+    MMC_ASSERT_LOG_AND_RETURN(client != nullptr, "client is nullptr", MMC_MALLOC_FAILED);
+    RegisterClientNullHandlers(client);
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_PING_REQ,
                                       std::bind(&MetaNetClient::HandlePing, this, std::placeholders::_1));
     client->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ,
@@ -282,11 +288,11 @@ Result MetaNetClient::HandleMetaReplicate(const NetContextPtr &context)
     auto handleReplicate = [this](const NetContextPtr &ctx) {
         MetaReplicateRequest req;
         Response resp;
-        ctx->GetRequest<MetaReplicateRequest>(req);
-        if (replicateHandler_ != nullptr) {
-            std::vector<Result> keyResults;
-            resp.ret_ = replicateHandler_(req.ops_, req.keys_, req.blobs_, keyResults);
-            resp.keyResults_ = std::move(keyResults);
+        const auto ret = ctx->GetRequest<MetaReplicateRequest>(req);
+        if (ret != MMC_OK) {
+            resp.ret_ = ret;
+        } else if (replicateHandler_ != nullptr) {
+            resp.ret_ = replicateHandler_(req, resp.keyResults_);
         } else {
             MMC_LOG_DEBUG("replicateHandler_ is nullptr");
             resp.ret_ = MMC_ERROR;
@@ -434,27 +440,32 @@ Result MetaNetClient::HandleBatchBlobCopy(const NetContextPtr &context)
 
 Result MetaNetClient::HandleBatchStorageStat(const NetContextPtr &context)
 {
-    BatchStorageStatRequest req;
-    BatchStorageStatResponse resp;
-    context->GetRequest<BatchStorageStatRequest>(req);
-    if (batchStorageStatHandler_ == nullptr) {
-        MMC_LOG_ERROR("batchStorageStatHandler_ is nullptr");
-        resp.results_.assign(req.keys_.size(), MMC_SSD_NOT_AVAILABLE);
-        resp.sizes_.assign(req.keys_.size(), 0);
-        return context->Reply(req.msgId, resp);
+    BatchStorageStatRequest request;
+    BatchStorageStatResponse response;
+    const auto readResult = context->GetRequest<BatchStorageStatRequest>(request);
+    std::vector<StorageObjectInfo> infos;
+    Result ret = readResult;
+    if (ret == MMC_OK) {
+        ret = batchStorageStatHandler_ == nullptr
+                  ? MMC_NOT_INITIALIZED
+                  : batchStorageStatHandler_(request.keys_, response.results_, infos, request.withSession_);
     }
-
-    Result ret = batchStorageStatHandler_(req.keys_, resp.results_, resp.sizes_);
-    if (resp.results_.size() != req.keys_.size() || resp.sizes_.size() != req.keys_.size()) {
-        MMC_LOG_ERROR("batch storage stat response size mismatch, keys="
-                      << req.keys_.size() << ", results=" << resp.results_.size() << ", sizes=" << resp.sizes_.size()
-                      << ", ret=" << ret);
-        resp.results_.assign(req.keys_.size(), MMC_ERROR);
-        resp.sizes_.assign(req.keys_.size(), 0);
-    } else if (ret != MMC_OK) {
-        MMC_LOG_WARN("batch storage stat failed, keyCount=" << req.keys_.size() << ", ret=" << ret);
+    if (ret != MMC_OK || infos.size() != request.keys_.size() || response.results_.size() != request.keys_.size()) {
+        const auto batchError = ret == MMC_OK ? MMC_ERROR : ret;
+        MMC_LOG_WARN("Batch storage stat failed, rank:"
+                     << rankId_ << ", ret:" << batchError << ", keyCount:" << request.keys_.size()
+                     << ", resultCount:" << response.results_.size() << ", infoCount:" << infos.size()
+                     << ", handlerRegistered:" << (batchStorageStatHandler_ != nullptr) << ".");
+        response.results_.assign(request.keys_.size(), batchError);
+        infos.assign(request.keys_.size(), {});
     }
-    return context->Reply(req.msgId, resp);
+    response.sizes_.reserve(infos.size());
+    response.sessionIds_.reserve(infos.size());
+    for (auto &info : infos) {
+        response.sizes_.push_back(info.size);
+        response.sessionIds_.push_back(std::move(info.sessionId));
+    }
+    return context->Reply(request.msgId, response);
 }
 
 } // namespace mmc

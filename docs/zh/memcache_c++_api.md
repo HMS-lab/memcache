@@ -23,7 +23,7 @@ The C++ language interface is fully functional and based on object-oriented desi
 - `hcom_url`: HCOM service address.
 - `dram_size`/`hbm_size`: Local service DRAM/HBM capacity.
 - `max_dram_size`/`max_hbm_size`: Total upper limit of DRAM/HBM that can be used by all local processes.
-- `deployment_mode`: Deployment mode, integration deployment `in_process` (default), independent deployment `standalone`.
+- `deployment_mode` selects integrated `in_process` (default) or `standalone` deployment. Standalone requires `hbm_size = 0`. A process with `dram_size > 0` provides memory and one with `dram_size = 0` acts as a proxy.
 
 #### create_default_local_config
 
@@ -234,8 +234,8 @@ Delete the data object with the specified key.
     - Access through `GetInto`/`IsExist`/`GetKeyInfo`/`BatchAddLease` restores recency and clears the mark.
     - Data demoted to a lower tier is treated normally. For SSD-only keys without `KEEP_SSD`, use default deletion.
     - With `lruType=sharded_lru`, ordering is guaranteed only within each shard; there is no global FIFO guarantee across shards or candidate-list paths.
-  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`): Lazily delete the memory tier and retain the SSD replica during eviction; SSD-only keys return success immediately.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) applies `KEEP_SSD` only to immediate removal. Memory entries use ordinary `MMC_REMOVE_FLAG_LAZY` and default eviction. Immediate fallback such as SSD-only keeps the SSD copy and succeeds.
 
 **Notes**
 
@@ -243,6 +243,7 @@ Delete the data object with the specified key.
   - `metadata_mode=aggregated`: Asynchronously delete SSD replicas whose flush has completed and whose metadata has been registered. In-flight flushes without registered metadata do not trigger UBS IO deletion.
   - `metadata_mode=separated`: MetaService does not register SSD metadata. Default deletion and `KEEP_SSD` clear only the memory tier; UBS IO / SSD data is retained.
 - **Local cache**: A return value of `0` clears GVA tracking records in this process, including successful lazy deletion.
+- **Soft pins.** Protected objects return `MMC_OBJECT_SOFT_PINNED` without changing replicas or deletion state. Forced `RemoveAll` ignores pins.
 
 **return value**
 
@@ -296,7 +297,7 @@ Returns KeyInfo, containing:
 
 > [!NOTE] Additional notes
 >
-> - The actual signature of `GetKeyInfo` takes the `flag` parameter. The default value is `0`.
+> - `GetKeyInfo` and `BatchGetKeyInfo` with `flag=0` query metadata only. In separate SSD metadata mode a shared SSD-only key returns its size and one SSD location with the lookup rank and GVA `0`.
 > - In addition to `size_`, `blobNum_`, `loc_`, and `type_`, `KeyInfo` also contains `gva_`, which is used to describe the GVA list corresponding to each blob.
 
 ### 4. Batch operation interface
@@ -363,14 +364,15 @@ Delete multiple keys in order. The server processes each key separately; the bat
 - `flags`: Deletion flags; default `0`, with the same meaning as `Remove`. Unknown bits return `MMC_INVALID_PARAM` for each key on the server:
   - `0`: Remove index entries immediately; release underlying memory and registered SSD replicas asynchronously (wait for active leases to be released or expire).
   - `MMC_REMOVE_FLAG_LAZY` (`1`): Lazy deletion (priority eviction; access clears the mark; SSD-only keys use default deletion; see `Remove`).
-  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`): Release only the memory tier and retain the SSD replica; without an SSD replica, use default deletion.
-  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`): Lazily delete the memory tier and retain the SSD replica during eviction.
+  - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
+  - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) behaves like `MMC_REMOVE_FLAG_LAZY` for memory objects. `KEEP_SSD` affects only immediate removal such as SSD-only fallback, preserving normal eviction.
 
 **Notes**
 
 - **SSD scope**: `aggregated` asynchronously attempts deletion only for registered SSD replicas (in-flight, unregistered flushes do not trigger deletion); `separated` clears only memory and retains UBS IO data.
 - **Invalid keys in a batch**: Empty or oversized keys (> 256 bytes) are filtered locally and assigned `MMC_INVALID_PARAM`, without affecting valid keys in the batch.
 - **Local cache**: Keys with result `0` have their GVA tracking records cleared in this process, including successful lazy deletion.
+- **Soft pins.** Protected keys return `MMC_OBJECT_SOFT_PINNED` without deletion or state changes.
 
 **return value**
 
@@ -400,6 +402,51 @@ Clear all key-value metadata currently managed by MetaService and asynchronously
 
 - `0`: Clear request completed (excludes background asynchronous release and SSD deletion results; the client returns `0` once the RPC succeeds).
 - Otherwise: Failure (client uninitialized or RPC failed).
+
+#### SoftPinAdd
+
+```c++
+virtual std::vector<int> SoftPinAdd(const std::vector<std::string> &keys, uint64_t ttlMs = 1800000) = 0;
+```
+
+**Purpose**
+
+Increment soft pin references in bulk. Positive unexpired counts protect objects. Eviction prefers unpinned objects.
+
+Success promotes the key to the LRU head like `Get` and clears lazy deletion. While protected, `Remove` and `BatchRemove` with `0`, `LAZY`, `KEEP_SSD` or `LAZY | KEEP_SSD` return `MMC_OBJECT_SOFT_PINNED` without changing replicas, eviction order or deletion state.
+
+**Parameters**
+
+`keys` accepts up to 16384 keys of 1–256 bytes each. An oversized batch or any invalid key returns `MMC_INVALID_PARAM` for every entry.
+
+`ttlMs` specifies milliseconds, default `1800000` (30 minutes). `0` never expires. Repeated finite adds retain the latest deadline and longest renewal interval. Indefinite protection takes precedence.
+
+`Get`, `IsExist` and `BatchIsExist` renew active hot keys only with less than half the TTL left. Access cannot revive expired protection. Periodic watermark checks clear expired references and restore ordinary eligibility before each pass. Deadlines still apply when checks are off.
+
+**Return value**
+
+Per-key statuses use `0` for success and negative codes for errors, including `MMC_OBJECT_NOT_EXISTS` for missing keys.
+Only a `READABLE` non-SSD replica in the memory LRU can gain a reference. SSD-only, evicting, missing memory or still-writing `ALLOCATED` entries return `MMC_UNMATCHED_STATE` without retaining the increment.
+
+#### SoftPinDec
+
+```c++
+virtual std::vector<int> SoftPinDec(const std::vector<std::string> &keys) = 0;
+```
+
+**Purpose**
+
+Decrement soft pin references in bulk. Reaching `0` restores ordinary eviction.
+
+**Parameters**
+
+`keys` accepts up to 16384 keys of 1–256 bytes each. An oversized batch or any invalid key returns `MMC_INVALID_PARAM` for every entry.
+
+**Return value**
+
+Per-key results use `0` for success and negative codes for errors. Zero or expired counts return `MMC_UNMATCHED_STATE`. Existing references can still be decremented during migration or after transition to SSD-only. Missing keys return `MMC_OBJECT_NOT_EXISTS`.
+
+With `rpcRetryTimeOut` at its default `0`, `SoftPinAdd` and `SoftPinDec` send once with ID `0`, bypassing replay storage. Positive budgets reuse a stable nonzero ID on retries. Cache hits return the first result. Retention follows the client retry budget. The cache holds up to 65536 requests, storing one code for uniform results or up to 4194304 per-key codes across mixed results. New multi-key requests check quota against the entire batch. At capacity, accepted requests remain replayable within the window. New IDs return `MMC_EXCEED_CAPACITY` per key without changing counts. After expiry the same ID starts a new request. Uninitialized or deregistered clients return one `MMC_CLIENT_NOT_INIT` per key. Empty input returns an empty list.
 
 #### BatchIsExist
 
@@ -547,7 +594,8 @@ After the caller completes the GVA-based read, it should call this interface to 
 
 ```c++
 virtual std::vector<uintptr_t> BatchMalloc(const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
-                                               uint16_t media, uint64_t leaseTtlMs = 0) = 0;
+                                               uint16_t media, uint64_t leaseTtlMs = 0,
+                                               const ReplicateConfig &replicateConfig = {}) = 0;
 ```
 
 **Function**
@@ -560,6 +608,8 @@ Apply for global memory for multiple keys in batches and return the starting GVA
 - `sizes`: List of data sizes corresponding to each key.
 - `media`: The type of medium requested, e. g. `MMC_MEDIA_HBM` or `MMC_MEDIA_DRAM`.
 - `leaseTtlMs`: The lease time to be increased, in milliseconds, the default is `0`. When it is `0`, use the meta-side configuration item `ock.mmc.meta.lease_ttl_ms`.
+
+- Optional `replicateConfig` requires `replicaNum` of 1. Set `sessionIds` for per-key session affinity.
 
 **return value**
 
@@ -752,6 +802,12 @@ Replica policy configuration, including the following fields:
 
 - `replicaNum`: Number of copies, default 1, maximum 8.
 - `preferredLocalServiceIDs`: A list of local service IDs allocated with priority. The list size must be less than or equal to replicaNum.
+- Optional `sessionIds` defaults to `[]` for existing placement. Otherwise supply one string per key in order, one for a single write. Each allows at most 128 bytes without `\0`. Empty strings retain existing placement and may be mixed with IDs.
+
+**Usage notes**
+
+- For session affinity alone set only `sessionIds` and leave other defaults.
+- Session affinity overrides `preferredLocalServiceIDs` for put operations and `BatchMalloc`. Empty IDs retain existing placement.
 
 ### KeyInfo
 

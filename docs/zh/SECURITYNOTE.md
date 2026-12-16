@@ -54,6 +54,8 @@
 | Key components, private keys, certificates, or encrypted ciphertext | 600 (`rw-------`) |
 | Encryption/decryption interfaces and scripts | 500 (`r-x------`) |
 
+> Use a dedicated, controlled directory for `ock.mmc.log_path`. Restrict access to `logs/` and `ptrace/`. Check configuration files and logs for sensitive information before archiving them.
+>
 > Startup logs mask sensitive configuration values, such as `ock.mmc.zmq.secret_key`, as `******`. Both components apply this masking when they use a shared configuration file. Third-party settings such as `ubsio.*` are omitted from this log.
 
 ## `acc_links` API List
@@ -89,6 +91,7 @@ This project depends on CANN and Ascend HDK at runtime. Refer to the [CANN](http
 | Third-party dependency | <https://gitcode.com/gh_mirrors/ms/msgpack-c.git> | `.gitmodules` | <https://gitcode.com/gh_mirrors/ms/msgpack-c.git> | KV event serialization |
 | Third-party dependency | <https://gitcode.com/gh_mirrors/li/libzmq.git> | `.gitmodules` | <https://gitcode.com/gh_mirrors/li/libzmq.git> | ZMQ transport for KV events |
 | Third-party dependency | <https://gitcode.com/gh_mirrors/li/libsodium.git> | `.gitmodules` | <https://gitcode.com/gh_mirrors/li/libsodium.git> | Low-level CURVE encryption for ZMQ |
+| Third-party dependency | <https://github.com/Cyan4973/xxHash.git> | .gitmodules | <https://github.com/Cyan4973/xxHash.git> | Hashes session IDs to distribute sessions across nodes |
 | License URL | N/A | `LICENSE` | <http://www.apache.org/licenses/> | License file |
 | License URL | N/A | `LICENSE` | <http://www.apache.org/licenses/LICENSE-2.0> | License file |
 | Repository URL | <https://gitcode.com/Ascend/memcache> | `setup.py` | <https://gitcode.com/Ascend/memcache> | Repository URL in wheel package metadata |

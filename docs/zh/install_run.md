@@ -35,7 +35,7 @@ git reset --hard
 git submodule update --init 3rdparty/
 ```
 
-- `--init 3rdparty/` initializes and updates all submodules under `3rdparty/` (including spdlog, nlohmann, msgpack-c, and libzmq), without fetching unnecessary dependencies such as those under `test/`.
+- `--init 3rdparty/` initializes and updates all submodules under `3rdparty/` including spdlog, nlohmann, msgpack-c, libzmq and xxHash, avoiding unnecessary test dependencies.
 - To fetch all submodules, including test dependencies, run `git submodule update --recursive --init`.
 
 **3. Build**

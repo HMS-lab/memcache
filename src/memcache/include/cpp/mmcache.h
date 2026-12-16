@@ -23,6 +23,8 @@
 namespace ock {
 namespace mmc {
 
+constexpr uint64_t DEFAULT_SOFT_PIN_TTL_MS = 1800000ULL;
+
 class KeyInfo {
 public:
     KeyInfo(uint64_t size, uint32_t blobNum) : size_(size), blobNum_(blobNum) {};
@@ -108,6 +110,8 @@ class ReplicateConfig {
 public:
     uint16_t replicaNum{1u}; // Less than or equal to 8
     std::vector<int32_t> preferredLocalServiceIDs;
+    // Optional per-key Session IDs, at most 128 bytes each; empty vector/entries use legacy placement.
+    std::vector<std::string> sessionIds;
 };
 
 class ObjectStore {
@@ -281,7 +285,7 @@ public:
     /**
      * @brief remove the object
      * @param key Key of the object to remove
-     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy
+     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy on immediate removal
      * @return 0 on success, negative value on error
      */
     virtual int Remove(const std::string &key, uint32_t flags = 0) = 0;
@@ -289,7 +293,7 @@ public:
     /**
      * @brief Remove objects with keys
      * @param keys Keys of the objects
-     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy
+     * @param flags Optional flags: MMC_REMOVE_FLAG_LAZY for lazy removal, MMC_REMOVE_FLAG_KEEP_SSD to keep the SSD copy on immediate removal
      * @return std::vector<int> Remove status for each key, 0 if success, -1 if error
      * exist
      */
@@ -374,10 +378,12 @@ public:
      * @param sizes Vector of blob sizes, must have the same length as keys
      * @param media Media type of allocated blobs, such as MEDIA_HBM or MEDIA_DRAM
      * @param leaseTtlMs Lease time to add, in milliseconds. If 0, use meta service configured lease TTL
+     * @param replicateConfig Replica/session configuration; BatchMalloc supports a single replica
      * @return GVA start addresses; 0 for allocation failures, UINT64_MAX for readable SSD-only hits
      */
     virtual std::vector<uintptr_t> BatchMalloc(const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
-                                               uint16_t media, uint64_t leaseTtlMs = 0) = 0;
+                                               uint16_t media, uint64_t leaseTtlMs = 0,
+                                               const ReplicateConfig &replicateConfig = {}) = 0;
 
     /**
      * @brief Copy data between GVA addresses and local buffers
@@ -404,6 +410,22 @@ public:
      */
     virtual std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
                                               const std::vector<int32_t> &writeResults) = 0;
+
+    /**
+     * @brief Add a soft pin reference per key, processing duplicates in order.
+     * @param keys  [in] Ordered object keys including duplicates
+     * @param ttlMs [in] Soft pin TTL in milliseconds, default 30 minutes, zero for permanent protection
+     * @return Ordered per-key statuses, zero on success or negative on failure. Repeat batch errors per key.
+     */
+    virtual std::vector<int> SoftPinAdd(const std::vector<std::string> &keys,
+                                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS) = 0;
+
+    /**
+     * @brief Release one reference per key. Last release restores ordinary eviction eligibility.
+     * @param keys [in] Ordered keys including duplicates
+     * @return Ordered per-key statuses, zero on success or negative on failure. Repeat batch errors per key.
+     */
+    virtual std::vector<int> SoftPinDec(const std::vector<std::string> &keys) = 0;
 };
 
 } // namespace mmc

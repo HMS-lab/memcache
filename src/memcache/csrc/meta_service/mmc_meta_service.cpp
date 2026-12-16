@@ -13,7 +13,10 @@
 #include "common/mmc_functions.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <new>
+#include <random>
 #include <utility>
 
 #include "mmc_logger.h"
@@ -29,22 +32,181 @@
 #include "mmc_rest_api_facade.h"
 #include "mmc_smem_bm_helper.h"
 #include "mmc_ptracer.h"
+#include "mmc_session_affinity.h"
 #include "spdlogger4c.h"
 #include "spdlogger.h"
 
 namespace ock {
 namespace mmc {
 
-Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
-{
-    const int threadCountBase = 4;
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (started_) {
-        MMC_LOG_TRACE("MetaService " << name_ << " already started");
-        return MMC_OK;
+// Thread-local randomness shuffles ranks within the target backend for node affinity.
+thread_local std::mt19937 gExpandRanksRng(std::random_device{}());
+
+namespace {
+
+class SessionAffinityLogger : public AffinityLogger {
+public:
+    void LogError(const AffinityError &result) noexcept override
+    {
+        MMC_LOG_ERROR("Build Session affinity order failed, status:"
+                      << static_cast<int>(result.status) << ", nodeCount:" << result.nodeCount
+                      << ", backendIndex:" << result.backendIndex << ", sessionLength:" << result.sessionLength
+                      << ", backendLength:" << result.backendLength << ".");
     }
-    MMC_LOG_TRACE("Starting MemCache MetaService " << name_ << ", " << LIB_VERSION);
-    options_ = options;
+};
+
+std::string RanksToString(const std::vector<uint32_t> &ranks)
+{
+    std::string s = "[";
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        if (i > 0) {
+            s += ",";
+        }
+        s += std::to_string(ranks[i]);
+    }
+    s += "]";
+    return s;
+}
+
+} // namespace
+
+void MmcMetaService::StartPeriodicEviction()
+{
+    if (options_.evictCheckIntervalSeconds == 0) {
+        MMC_LOG_INFO("Periodic eviction check disabled by config");
+    } else {
+        const uint32_t intervalSeconds = options_.evictCheckIntervalSeconds;
+        const MmcMetaManagerPtr metaManagerPtr = metaMgrProxy_->GetMetaManager();
+        const Result periodicEvictRet = RegisterPeriodicTask("evict_check", intervalSeconds, [this, metaManagerPtr]() {
+            if (!periodicEvictActive_.load(std::memory_order_relaxed)) {
+                return;
+            }
+            metaManagerPtr->ExpireSoftPins();
+            metaManagerPtr->CheckAndEvict(MEDIA_NONE, 0);
+            // After watermark eviction, asynchronously release cold LRU data adjacent to free spans for coalescing.
+            // DefragEvict checks each rank and medium for multiple free spans with largest block below 1000 MB.
+            metaManagerPtr->DefragEvict();
+        });
+        if (periodicEvictRet != MMC_OK) {
+            MMC_LOG_ERROR("Failed to start periodic eviction check task, ret: " << periodicEvictRet);
+        }
+    }
+}
+
+Result MmcMetaService::StartConfigStore()
+{
+    NetEngineOptions configStoreOpt{};
+    // Parse TCP and HTTP(S) here. MemFabric handles distributed backends such as etcd://.
+    const std::string configStoreUrl(options_.configStoreURL);
+    if (configStoreUrl.find("tcp://") == 0 || configStoreUrl.find("http://") == 0 ||
+        configStoreUrl.find("https://") == 0) {
+        NetEngineOptions::ExtractIpPortFromUrl(options_.configStoreURL, configStoreOpt);
+    }
+    smem::StoreFactory::SetTlsInfo(MmcSmemBmHelper::TransSmemTlsConfig(options_.configStoreTlsConfig));
+    confStore_ =
+        ock::smem::StoreFactory::CreateStoreByUrl(options_.configStoreURL, ock::smem::ConfigStoreModel::CSM_SERVER);
+    MMC_VALIDATE_RETURN(confStore_ != nullptr, "Failed to start config store server", MMC_ERROR);
+
+    // On an AccStoreServer heartbeat timeout, map the link to a rank with GetRankIdByLinkId
+    // and call ClearResource to remove that rank from the cluster.
+    confStore_->RegisterServerBrokenHandler([this](uint32_t linkId, ock::smem::StoreBackendPtr) {
+        if (confStore_ == nullptr) {
+            MMC_LOG_DEBUG("HeartBeat timeout after config store stopped, linkId=" << linkId);
+            return MMC_OK;
+        }
+        uint32_t rankId = confStore_->GetRankIdByLinkId(linkId);
+        if (rankId != UINT32_MAX) {
+            MMC_LOG_WARN("HeartBeat timeout for rank=" << rankId << ", linkId=" << linkId << ", clearing resource");
+            (void)ClearResource(rankId);
+            // A dead control-plane rank can still have an established data link during a long pause.
+            // Cleanup alone cannot notify the client, and non-etcd deployments lack leader change events.
+            // Close the metadata link to trigger reconnection through the disconnect handler.
+            // retryHandler_ replays BM registration. Idempotent Mount prevents double counting.
+            MetaNetServerPtr netServer = metaNetServer_;
+            if (netServer != nullptr) {
+                Result releaseRet = netServer->ReleasePeer(rankId);
+                if (releaseRet == MMC_NOT_INITIALIZED) {
+                    MMC_LOG_INFO("Release meta link of rank=" << rankId << " is not supported by current libmf_smem");
+                } else if (releaseRet != MMC_OK) {
+                    MMC_LOG_WARN("Release meta link of rank=" << rankId << " failed, ret=" << releaseRet);
+                }
+            }
+        } else {
+            MMC_LOG_DEBUG("HeartBeat timeout for unknown linkId=" << linkId);
+        }
+        return MMC_OK;
+    });
+    MMC_LOG_TRACE("Config store server started, broken handler registered");
+    return MMC_OK;
+}
+
+Result MmcMetaService::StartBackupManager()
+{
+    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance();
+    auto backupConf = MmcMakeRef<MMCMetaBackUpConfDefault>(metaNetServer_);
+    MMC_ASSERT_LOG_AND_RETURN(backupConf.Get() != nullptr, "backupConf.Get() is nullptr", MMC_MALLOC_FAILED);
+    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
+    backupConf->acquireReadLease = [this](const std::string &key, const MmcMemBlobDesc &source,
+                                          BackupReadLease &lease) {
+        return metaMgrProxy_->GetMetaManager()->AcquireBackupReadLease(key, source, lease);
+    };
+    backupConf->getSessionId = [this](const std::string &key, const MmcMemBlobDesc &source) {
+        return metaMgrProxy_->GetMetaManager()->GetObjectSessionId(key, source);
+    };
+    metaMgrProxy_->GetMetaManager()->SetStorageAllocationPreparer(
+        [this](std::vector<AllocOptions> &options) { PrepareBatchAllocationOptions(options, UINT32_MAX); });
+    backupConf->releaseReadLease = [this](const BackupReadLease &lease) {
+        metaMgrProxy_->GetMetaManager()->ReleaseBackupReadLease(lease);
+    };
+    // Start the backup channel by default for async flush and restoration.
+    MMC_LOG_TRACE("Meta backup channel starting, ha=" << options_.haEnable
+                                                      << ", async_flush_interval=" << options_.asyncFlushIntervalMs);
+    backupConf->Setup(
+        options_.asyncFlushIntervalMs, options_.asyncFlushBatchLimit,
+        std::bind(&MmcMetaService::IsSsdAvailable, this, std::placeholders::_1),
+        std::bind(&MmcMetaService::OnAsyncFlushComplete, this, std::placeholders::_1, std::placeholders::_2));
+    MMCMetaBackUpConfPtr defaultPtr = Convert<MMCMetaBackUpConfDefault, MMCMetaBackUpConf>(backupConf);
+    MMC_RETURN_ERROR(metaBackUpMgrPtr_->Start(defaultPtr), "metaBackUpMgr start failed");
+    return MMC_OK;
+}
+
+Result MmcMetaService::StartMetaManager()
+{
+    constexpr int THREAD_COUNT_BASE = 4;
+    metaNetServer_ = MmcMakeRef<MetaNetServer>(this, name_ + "_MetaServer").Get();
+    MMC_ASSERT_LOG_AND_RETURN(metaNetServer_.Get() != nullptr, "metaNetServer_.Get() is nullptr",
+                              MMC_NEW_OBJECT_FAILED);
+    /* init engine options — saved for later use in HA mode */
+    std::string url{options_.discoveryURL};
+    NetEngineOptions::ExtractIpPortFromUrl(url, netOptions_);
+    netOptions_.name = name_;
+    netOptions_.threadCount = THREAD_COUNT_BASE;
+    netOptions_.netPoolBase = static_cast<uint16_t>(options_.netPoolBase);
+    netOptions_.rankId = 0;
+    netOptions_.startListener = true;
+    netOptions_.tlsOption = options_.accTlsConfig;
+    netOptions_.logFunc = SPDLOG_LogMessage;
+    netOptions_.logLevel = options_.logLevel;
+
+    metaMgrProxy_ = MmcMakeRef<MmcMetaMgrProxy>(metaNetServer_).Get();
+    MmcMetaExtConfig extConfig{};
+    extConfig.kvEventConfig = MmcKvEventRuntime::BuildKvEventConfig(options_);
+    extConfig.haEnable = options_.haEnable;
+    extConfig.prefetchEnabled = options_.prefetchEnabled;
+    extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
+    MMC_RETURN_ERROR(
+        metaMgrProxy_->Start(options_.leaseTtlMs, options_.evictThresholdHigh, options_.evictThresholdLow, extConfig,
+                             options_.evictYieldInterval, options_.evictYieldDurationUs, options_.lruShardCount,
+                             static_cast<MetaLruType>(options_.lruType),
+                             options_.worldSize == 0 ? MMC_DEFAULT_META_RANK_CAPACITY : options_.worldSize),
+        "Failed to start meta mgr proxy of meta service " << name_);
+    MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
+                     "Failed to apply defrag evict waste percent threshold of meta service " << name_);
+    return MMC_OK;
+}
+
+static Result ValidateLruOptions(const mmc_meta_service_config_t &options)
+{
     MMC_VALIDATE_RETURN(options.lruType == MMC_META_LRU_TYPE_LRU || options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU,
                         "invalid param, lruType must be lru or sharded_lru", MMC_INVALID_PARAM);
     if (options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU) {
@@ -53,6 +215,16 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
                             "invalid param, lruShardCount must be a power of two in range [1, " +
                                 std::to_string(MMC_MAX_META_LRU_SHARD_COUNT) + "]",
                             MMC_INVALID_PARAM);
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaService::ApplyStartupOptions(const mmc_meta_service_config_t &options)
+{
+    options_ = options;
+    const Result lruRet = ValidateLruOptions(options);
+    if (lruRet != MMC_OK) {
+        return lruRet;
     }
     MMC_VALIDATE_RETURN(options.evictThresholdHigh > options.evictThresholdLow,
                         "invalid param, evictThresholdHigh must large than evictThresholdLow", MMC_INVALID_PARAM);
@@ -85,100 +257,41 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
                         MMC_INVALID_PARAM);
     options_.asyncFlushBatchLimit = options.asyncFlushBatchLimit;
     MMC_VALIDATE_RETURN(options_.leaseTtlMs > 0, "invalid param, leaseTtlMs must be greater than 0", MMC_INVALID_PARAM);
+    return MMC_OK;
+}
 
-    metaNetServer_ = MmcMakeRef<MetaNetServer>(this, name_ + "_MetaServer").Get();
-    MMC_ASSERT_LOG_AND_RETURN(metaNetServer_.Get() != nullptr, "metaNetServer_.Get() is nullptr",
-                              MMC_NEW_OBJECT_FAILED);
-    /* init engine options — saved for later use in HA mode */
-    std::string url{options_.discoveryURL};
-    NetEngineOptions::ExtractIpPortFromUrl(url, netOptions_);
-    netOptions_.name = name_;
-    netOptions_.threadCount = threadCountBase;
-    netOptions_.netPoolBase = static_cast<uint16_t>(options_.netPoolBase);
-    netOptions_.rankId = 0;
-    netOptions_.startListener = true;
-    netOptions_.tlsOption = options_.accTlsConfig;
-    netOptions_.logFunc = SPDLOG_LogMessage;
-    netOptions_.logLevel = options_.logLevel;
-
-    metaMgrProxy_ = MmcMakeRef<MmcMetaMgrProxy>(metaNetServer_).Get();
-    MmcMetaExtConfig extConfig{};
-    extConfig.kvEventConfig = MmcKvEventRuntime::BuildKvEventConfig(options_);
-    extConfig.haEnable = options_.haEnable;
-    extConfig.prefetchEnabled = options.prefetchEnabled;
-    extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
-    MMC_RETURN_ERROR(
-        metaMgrProxy_->Start(options_.leaseTtlMs, options.evictThresholdHigh, options.evictThresholdLow, extConfig,
-                             options.evictYieldInterval, options.evictYieldDurationUs, options_.lruShardCount,
-                             static_cast<MetaLruType>(options_.lruType),
-                             options_.worldSize == 0 ? MMC_DEFAULT_META_RANK_CAPACITY : options_.worldSize),
-        "Failed to start meta mgr proxy of meta service " << name_);
-    MMC_RETURN_ERROR(metaMgrProxy_->UpdateDefragEvictThreshold(options_.defragEvictThreshold),
-                     "Failed to apply defrag evict waste percent threshold of meta service " << name_);
-
-    metaBackUpMgrPtr_ = MMCMetaBackUpMgrFactory::GetInstance();
-    auto backupConf = MmcMakeRef<MMCMetaBackUpConfDefault>(metaNetServer_);
-    MMC_ASSERT_LOG_AND_RETURN(backupConf.Get() != nullptr, "backupConf.Get() is nullptr", MMC_MALLOC_FAILED);
-    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
-    backupConf->acquireReadLease = [this](const std::string &key, const MmcMemBlobDesc &source,
-                                          BackupReadLease &lease) {
-        return metaMgrProxy_->GetMetaManager()->AcquireBackupReadLease(key, source, lease);
-    };
-    backupConf->releaseReadLease = [this](const BackupReadLease &lease) {
-        metaMgrProxy_->GetMetaManager()->ReleaseBackupReadLease(lease);
-    };
-    // backup 通道默认启动，服务于异步刷盘和 Rewarm
-    MMC_LOG_TRACE("Meta backup channel starting, ha=" << options_.haEnable
-                                                      << ", async_flush_interval=" << options_.asyncFlushIntervalMs);
-    backupConf->Setup(
-        options.asyncFlushIntervalMs, options.asyncFlushBatchLimit,
-        std::bind(&MmcMetaService::IsSsdAvailable, this, std::placeholders::_1),
-        std::bind(&MmcMetaService::OnAsyncFlushComplete, this, std::placeholders::_1, std::placeholders::_2));
-    MMCMetaBackUpConfPtr defaultPtr = Convert<MMCMetaBackUpConfDefault, MMCMetaBackUpConf>(backupConf);
-    MMC_RETURN_ERROR(metaBackUpMgrPtr_->Start(defaultPtr), "metaBackUpMgr start failed");
-
-    NetEngineOptions configStoreOpt{};
-    // etcd:// 等分布式后端由 MF 侧解析，此处仅解析 tcp/http/https。
-    const std::string configStoreUrl(options_.configStoreURL);
-    if (configStoreUrl.find("tcp://") == 0 || configStoreUrl.find("http://") == 0 ||
-        configStoreUrl.find("https://") == 0) {
-        NetEngineOptions::ExtractIpPortFromUrl(options_.configStoreURL, configStoreOpt);
-    }
-    smem::StoreFactory::SetTlsInfo(MmcSmemBmHelper::TransSmemTlsConfig(options_.configStoreTlsConfig));
-    confStore_ =
-        ock::smem::StoreFactory::CreateStoreByUrl(options_.configStoreURL, ock::smem::ConfigStoreModel::CSM_SERVER);
-    MMC_VALIDATE_RETURN(confStore_ != nullptr, "Failed to start config store server", MMC_ERROR);
-
-    // 注册心跳超时回调：mf 的 AccStoreServer 检测到 rank 心跳超时后，
-    // 通过 GetRankIdByLinkId 映射到 rankId，触发 ClearResource 踢出集群
-    confStore_->RegisterServerBrokenHandler([this](uint32_t linkId, ock::smem::StoreBackendPtr) {
-        if (confStore_ == nullptr) {
-            MMC_LOG_DEBUG("HeartBeat timeout after config store stopped, linkId=" << linkId);
-            return MMC_OK;
-        }
-        uint32_t rankId = confStore_->GetRankIdByLinkId(linkId);
-        if (rankId != UINT32_MAX) {
-            MMC_LOG_WARN("HeartBeat timeout for rank=" << rankId << ", linkId=" << linkId << ", clearing resource");
-            (void)ClearResource(rankId);
-            // 配置面已判定该 rank 失效，但数据面链路可能仍是 ESTABLISHED（假死/长 GC 等）。
-            // 只清资源不够：客户端感知不到自己已被摘除，非 etcd 模式也没有 leader-change
-            // 通知可依赖，因此这里主动断开该 rank 的 meta 链路，让其断链回调触发重连，
-            // 并由 retryHandler_ 重放 BM 注册（Mount 幂等，不会重复计量）。
-            MetaNetServerPtr netServer = metaNetServer_;
-            if (netServer != nullptr) {
-                Result releaseRet = netServer->ReleasePeer(rankId);
-                if (releaseRet == MMC_NOT_INITIALIZED) {
-                    MMC_LOG_INFO("Release meta link of rank=" << rankId << " is not supported by current libmf_smem");
-                } else if (releaseRet != MMC_OK) {
-                    MMC_LOG_WARN("Release meta link of rank=" << rankId << " failed, ret=" << releaseRet);
-                }
-            }
-        } else {
-            MMC_LOG_DEBUG("HeartBeat timeout for unknown linkId=" << linkId);
-        }
+Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
+{
+    // Serialize with all of Stop so Start cannot rebuild members being torn down outside the gate.
+    // Synchronous HA leader replay can enter OnBecomeStandby. Taking this lock there would deadlock.
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMutex_);
+    std::unique_lock<std::mutex> lock(stateMutex_);
+    if (started_) {
+        MMC_LOG_TRACE("MetaService " << name_ << " already started");
         return MMC_OK;
-    });
-    MMC_LOG_TRACE("Config store server started, broken handler registered");
+    }
+
+    MMC_LOG_TRACE("Starting MemCache MetaService " << name_ << ", " << LIB_VERSION);
+    Result ret = ApplyStartupOptions(options);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+
+    ret = StartMetaManager();
+    if (ret != MMC_OK) {
+        return ret;
+    }
+
+    ret = StartBackupManager();
+    if (ret != MMC_OK) {
+        return ret;
+    }
+
+    ret = StartConfigStore();
+    if (ret != MMC_OK) {
+        return ret;
+    }
+
     // 注册回调可能同步重发 leader 状态并重新加锁，先解锁避免死锁。
     lock.unlock();
     RegisterHaLeaderCallback();
@@ -191,49 +304,39 @@ Result MmcMetaService::Start(const mmc_meta_service_config_t &options)
         MMC_RETURN_ERROR(StartMetaNetServer(), "Failed to start MetaNetServer in non-HA mode");
     }
 
+    // Reset standby only outside HA. Non-HA receives no leader callbacks
+    // so stale standby would reject BmRegister indefinitely. In HA, registration above may already
+    // have replayed leader state synchronously. Overwriting that role could allow follower
+    // registration until the next leader change.
+    if (!metaNetServerPending_) {
+        standby_.store(false, std::memory_order_release);
+    }
+
     started_ = true;
+    // Clear Stop's flag only after the full service and network restart.
+    stopping_.store(false, std::memory_order_release);
     MMC_LOG_TRACE("Started MetaService (" << name_ << ") at " << options_.discoveryURL
                                           << ", metaNetServerPending=" << metaNetServerPending_);
 
     StartMetricsReportTask();
-    if (options_.evictCheckIntervalSeconds == 0) {
-        MMC_LOG_INFO("Periodic eviction check disabled by config");
-    } else {
-        const uint32_t intervalSeconds = options_.evictCheckIntervalSeconds;
-        const MmcMetaManagerPtr metaManagerPtr = metaMgrProxy_->GetMetaManager();
-        const Result periodicEvictRet = RegisterPeriodicTask("evict_check", intervalSeconds, [this, metaManagerPtr]() {
-            if (!periodicEvictActive_.load(std::memory_order_relaxed)) {
-                return;
-            }
-            metaManagerPtr->CheckAndEvict(MEDIA_NONE, 0);
-            // 碎片整理式异步淘汰：水位淘汰后释放与空闲地址段相邻的 LRU 冷数据，合并出更大的连续空闲块，缓解内存碎片
-            // DefragEvict 内部逐 (rank, media) 判断：仅多段空闲且最大连续空闲块不足 1000MB（存在碎片）时才释放
-	    // Defragmentation-style asynchronous eviction: Following a threshold-based eviction,
-	    // LRU "cold" data adjacent to existing free memory segments is released.
-	    // This merges smaller free spaces into larger, contiguous blocks, thereby mitigating memory fragmentation.
-	    // Within the DefragEvict mechanism, evaluation is performed for each (rank, media) pair: data is released
-	    // only when multiple free segments exist and the largest contiguous free block is less than 1000 MB (indicating the presence of fragmentation).
-            metaManagerPtr->DefragEvict();
-        });
-        if (periodicEvictRet != MMC_OK) {
-            MMC_LOG_ERROR("Failed to start periodic eviction check task, ret: " << periodicEvictRet);
-        }
-    }
+    StartPeriodicEviction();
     return MMC_OK;
 }
 
-Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
-                                  std::vector<uint64_t> capacity,
-                                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
-                                  const StorageOptions &storageOptions, const std::string &backendId,
-                                  const std::string &nodeLabel, const std::string &role)
+Result MmcMetaService::ValidateBmRegisterState(uint32_t rank, const std::vector<uint16_t> &mediaType,
+                                               const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
+                                               const StorageOptions &storageOptions, const std::string &nodeLabel) const
 {
-    std::lock_guard<std::mutex> guard(mutex_);
     if (!started_) {
         MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
         return MMC_NOT_STARTED;
     }
-
+    // After network shutdown, in-flight BmRegister can arrive once reset releases its lock.
+    // Block reconstruction on standby. Ranks can recover by rediscovering and registering with the leader.
+    if (standby_.load(std::memory_order_acquire)) {
+        MMC_LOG_ERROR("MetaService (" << name_ << ") is standby, reject BmRegister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
     MMC_VALIDATE_RETURN(IsValidNodeLabel(nodeLabel), NODE_LABEL_REQUIREMENT, MMC_INVALID_PARAM);
     MMC_VALIDATE_RETURN(
         storageOptions.slot <= MAX_LOCAL_FILE_SLOT,
@@ -244,43 +347,108 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
                                                   << ", capacity size:" << capacity.size());
         return MMC_INVALID_PARAM;
     }
+    return MMC_OK;
+}
 
-    std::vector<MmcLocation> locs;
-    std::vector<MmcLocalMemlInitInfo> infos;
-    size_t typeNum = mediaType.size();
+void MmcMetaService::BuildRegisterLocations(uint32_t rank, const std::vector<uint16_t> &mediaType,
+                                            const std::vector<uint64_t> &bm, const std::vector<uint64_t> &capacity,
+                                            std::vector<MmcLocation> &locs, std::vector<MmcLocalMemlInitInfo> &infos)
+{
+    const size_t typeNum = mediaType.size();
     for (size_t i = 0; i < typeNum; i++) {
         locs.emplace_back(rank, static_cast<MediaType>(mediaType[i]));
         MmcLocalMemlInitInfo locInfo{bm[i], capacity[i]};
         infos.emplace_back(locInfo);
     }
-    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
-    MMC_ASSERT_LOG_AND_RETURN(metaMgrProxy_ != nullptr, "metaMgrProxy_ is nullptr", MMC_MALLOC_FAILED);
+}
+
+Result MmcMetaService::ValidateStorageModePrecheck(uint32_t rank, const StorageOptions &storageOptions)
+{
     if (storageOptions.storageEnabled) {
         MMC_RETURN_ERROR(
             metaMgrProxy_->GetMetaManager()->ValidateSsdMetadataSeparation(storageOptions.ssdMetadataSeparated),
             "Storage metadata separation rejected, rank=" << rank
                                                           << ", separated=" << storageOptions.ssdMetadataSeparated);
     }
+    return MMC_OK;
+}
+
+Result MmcMetaService::ValidateBmRegisterPayload(const std::vector<MmcLocation> &locs,
+                                                 const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                                 uint32_t rank)
+{
+    if (locs.empty() && !blobList.empty()) {
+        // Reject backup blobs without media to avoid orphan metadata. The network layer lacks this cross-check.
+        MMC_LOG_ERROR("BmRegister rejected: empty mediaType with blobs, rank=" << rank
+                                                                               << ", blobNum=" << blobList.size());
+        return MMC_INVALID_PARAM;
+    }
+    return MMC_OK;
+}
+
+void MmcMetaService::RecordRankMediaTypes(uint32_t rank, const std::vector<uint16_t> &mediaType)
+{
+    std::lock_guard<std::mutex> book(rankBookMutex_);
+    if (rankMediaTypeMap_.find(rank) == rankMediaTypeMap_.end()) {
+        rankMediaTypeMap_.insert({rank, {}});
+    }
+    for (size_t i = 0; i < mediaType.size(); i++) {
+        rankMediaTypeMap_[rank].insert(mediaType[i]);
+    }
+}
+
+Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType, std::vector<uint64_t> bm,
+                                  std::vector<uint64_t> capacity,
+                                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                  const StorageOptions &storageOptions, const std::string &backendId,
+                                  const std::string &nodeLabel, const std::string &role,
+                                  const SessionRebuildHints &sessionIds)
+{
+    // Reject immediately during Stop to bound shutdown. ValidateBmRegisterState under the gate remains authoritative.
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject BmRegister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    bool enableMaxValueMode = false;
+    {
+        // Validate start, standby and options under lock because UpdateConfig can change options_ concurrently.
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        MMC_RETURN_ERROR(ValidateBmRegisterState(rank, mediaType, bm, capacity, storageOptions, nodeLabel),
+                         "BmRegister rejected");
+        enableMaxValueMode = options_.enableMaxValueMode;
+    }
+
+    std::vector<MmcLocation> locs;
+    std::vector<MmcLocalMemlInitInfo> infos;
+    BuildRegisterLocations(rank, mediaType, bm, capacity, locs, infos);
+    const size_t typeNum = mediaType.size();
+    MMC_ASSERT_LOG_AND_RETURN(metaBackUpMgrPtr_ != nullptr, "metaBackUpMgrPtr_ is nullptr", MMC_MALLOC_FAILED);
+    MMC_ASSERT_LOG_AND_RETURN(metaMgrProxy_ != nullptr, "metaMgrProxy_ is nullptr", MMC_MALLOC_FAILED);
+    MMC_RETURN_ERROR(ValidateStorageModePrecheck(rank, storageOptions),
+                     "BmRegister storage mode precheck, rank=" << rank);
+    // Stripe by rank to serialize Mount and Clear during reconnects while allowing parallel registration across ranks.
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
+    // Validate before Load consumes blobList to prevent partial backup state on rejection.
+    MMC_RETURN_ERROR(ValidateBmRegisterPayload(locs, blobList, rank), "BmRegister payload rejected, rank=" << rank);
     MMC_RETURN_ERROR(metaBackUpMgrPtr_->Load(blobList), "Mount loc { " << rank << " } load backup failed");
-    MMC_RETURN_ERROR(metaMgrProxy_->Mount(locs, infos, blobList, storageOptions, options_.enableMaxValueMode),
-                     "Mount loc { " << rank << " } failed");
+    const auto mountResult =
+        metaMgrProxy_->Mount(locs, infos, blobList, storageOptions, enableMaxValueMode, sessionIds);
+    if (mountResult != MMC_OK) {
+        RebuildSessionAffinityTopology();
+        MMC_RETURN_ERROR(mountResult, "Mount loc { " << rank << " } failed");
+    }
     metaBackUpMgrPtr_->ActivateRank(rank);
     MMC_LOG_TRACE("Mount loc {rank:" << rank << ", rebuild size:" << blobList.size() << ", mediaNum:" << typeNum
                                      << "} finish");
-    if (blobList.size() == 0) {
-        if (rankMediaTypeMap_.find(rank) == rankMediaTypeMap_.end()) {
-            rankMediaTypeMap_.insert({rank, {}});
-        }
-
-        for (size_t i = 0; i < typeNum; i++) {
-            rankMediaTypeMap_[rank].insert(mediaType[i]);
-        }
-    }
+    // Union media after each successful mount so mid-rebuild disconnect cleanup covers allocator segments and metadata.
+    RecordRankMediaTypes(rank, mediaType);
 
     // rank description is commonly tracked by MetaManager (node_label / backend_id / media / story).
     // Note that after Mount: should not leave a registry entry when Mount fails.
     (void)metaMgrProxy_->RegisterRank(rank, nodeLabel, backendId, mediaType, storageOptions.storageEnabled, role);
 
+    RebuildSessionAffinityTopology();
     MMC_LOG_TRACE("BmRegister rank=" << rank << ", node_label=" << nodeLabel << ", backend_id=" << backendId
                                      << ", media_num=" << mediaType.size() << ", rebuild_blobs=" << blobList.size());
     return MMC_OK;
@@ -288,39 +456,67 @@ Result MmcMetaService::BmRegister(uint32_t rank, std::vector<uint16_t> mediaType
 
 Result MmcMetaService::BmUnregister(uint32_t rank, uint16_t mediaType)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    // Check for Stop before deregistration to avoid bypassing an exclusive waiter.
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject BmUnregister for rank=" << rank);
+        return MMC_NOT_STARTED;
+    }
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
+            return MMC_NOT_STARTED;
+        }
+    }
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
+    // On voluntary deregistration, abort on DrainRank timeout. Disconnect cleanup instead continues.
+    // Keep media mounted until backups drain and let the live client retry for integrity.
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
         MMC_LOG_WARN("Drain rank timeout, rank=" << rank);
         return MMC_TIMEOUT;
     }
-    return BmUnregisterWithoutLock(rank, mediaType);
+    return BmUnregisterUnderRankStripe(rank, mediaType);
 }
 
-Result MmcMetaService::BmUnregisterWithoutLock(uint32_t rank, uint16_t mediaType, bool deadRank)
+Result MmcMetaService::BmUnregisterUnderRankStripe(uint32_t rank, uint16_t mediaType, bool deadRank)
 {
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
-        return MMC_NOT_STARTED;
+    // Caller already holds rankOpMutexes_[RankOpStripeIndex(rank)] and the shared registration gate.
+    // Reuse them in ClearResource's media loop. Still take stateMutex_ and rankBookMutex_ internally.
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started");
+            return MMC_NOT_STARTED;
+        }
     }
 
     MmcLocation loc{rank, static_cast<MediaType>(mediaType)};
-    MMC_RETURN_ERROR(metaMgrProxy_->Unmount(loc, deadRank),
-                     "Unmount loc { " << rank << ", " << mediaType << " } failed");
-    MMC_LOG_DEBUG("Unmount loc: " << loc << " finish");
-    if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() &&
-        rankMediaTypeMap_[rank].find(mediaType) != rankMediaTypeMap_[rank].end()) {
-        rankMediaTypeMap_[rank].erase(mediaType);
+    const auto unmountResult = metaMgrProxy_->Unmount(loc, deadRank);
+    if (unmountResult != MMC_OK) {
+        RebuildSessionAffinityTopology();
+        MMC_RETURN_ERROR(unmountResult, "Unmount loc { " << rank << ", " << mediaType << " } failed");
     }
-    if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() && rankMediaTypeMap_[rank].empty()) {
-        rankMediaTypeMap_.erase(rank);
+    MMC_LOG_DEBUG("Unmount loc: " << loc << " finish");
+    {
+        std::lock_guard<std::mutex> book(rankBookMutex_);
+        if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() &&
+            rankMediaTypeMap_[rank].find(mediaType) != rankMediaTypeMap_[rank].end()) {
+            rankMediaTypeMap_[rank].erase(mediaType);
+        }
+        if (rankMediaTypeMap_.find(rank) != rankMediaTypeMap_.end() && rankMediaTypeMap_[rank].empty()) {
+            rankMediaTypeMap_.erase(rank);
+        }
     }
     // Rank is not a cluster after all media has been removed: clean MetaManager registry
     EraseRankRegistryIfEmpty(rank);
+    RebuildSessionAffinityTopology();
     return MMC_OK;
 }
 
 void MmcMetaService::EraseRankRegistryIfEmpty(uint32_t rank)
 {
+    std::lock_guard<std::mutex> book(rankBookMutex_);
     auto it = rankMediaTypeMap_.find(rank);
     if (it == rankMediaTypeMap_.end()) {
         // Not in Map: Probably repeat paths, directly assure cleanness
@@ -341,22 +537,35 @@ void MmcMetaService::EraseRankRegistryIfEmpty(uint32_t rank)
 
 Result MmcMetaService::ClearResource(uint32_t rank)
 {
-    // 持锁与 BmRegister 串行，避免清理期间重连恢复的 SSD 元数据被误清
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+    // Check for Stop before cleanup to avoid starving exclusive waiters during disconnect storms.
+    if (stopping_.load(std::memory_order_acquire)) {
+        MMC_LOG_WARN("MetaService (" << name_ << ") is stopping, reject ClearResource for rank=" << rank);
         return MMC_NOT_STARTED;
     }
+    // Share the gate and serialize with BmRegister on this rank to avoid deleting recovered SSD metadata.
+    std::shared_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+            return MMC_NOT_STARTED;
+        }
+    }
+    std::lock_guard<std::mutex> stripe(rankOpMutexes_[RankOpStripeIndex(rank)]);
     if (!metaBackUpMgrPtr_->DrainRank(rank)) {
-        MMC_LOG_WARN("Drain rank timeout, rank=" << rank);
-        return MMC_TIMEOUT;
+        // Continue cleanup after timeout. ForceUnmount discards in-flight backups on dead ranks.
+        // A single timeout must not strand disconnected resources and stale metadata across remount.
+        MMC_LOG_WARN("Drain rank timeout, rank=" << rank << ", continue cleanup");
     }
     std::unordered_set<uint16_t> mediaTypes;
-    auto it = rankMediaTypeMap_.find(rank);
-    if (it == rankMediaTypeMap_.end()) {
-        MMC_LOG_DEBUG("Rank " << rank << " has no registered media types.");
-    } else {
-        mediaTypes = it->second;
+    {
+        std::lock_guard<std::mutex> book(rankBookMutex_);
+        auto it = rankMediaTypeMap_.find(rank);
+        if (it == rankMediaTypeMap_.end()) {
+            MMC_LOG_DEBUG("Rank " << rank << " has no registered media types.");
+        } else {
+            mediaTypes = it->second;
+        }
     }
 
     // SSD 数据由 UBS IO 管理，未注册为 allocator segment；断链时需单独清理容器中的 SSD blob。
@@ -371,7 +580,7 @@ Result MmcMetaService::ClearResource(uint32_t rank)
 
     for (const auto &mediaType : mediaTypes) {
         MMC_LOG_TRACE("Clear resource {rank, mediaType} -> { " << rank << ", " << mediaType << " }");
-        (void)BmUnregisterWithoutLock(rank, mediaType, true);
+        (void)BmUnregisterUnderRankStripe(rank, mediaType, true);
     }
     // 0G pure client rank no Unmount, registry cleanup here
     EraseRankRegistryIfEmpty(rank);
@@ -381,52 +590,121 @@ Result MmcMetaService::ClearResource(uint32_t rank)
     return MMC_OK;
 }
 
-Result MmcMetaService::ClearAllResources()
+void MmcMetaService::CollectResetRanks(std::vector<uint32_t> &ranks)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!started_) {
-        MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
-        return MMC_NOT_STARTED;
+    // Reset the union of the manager registry, updated on each BmRegister even mid-rebuild,
+    // and rankMediaTypeMap_, updated on each successful Mount to cover registry write failures.
+    // Using the service map alone previously missed ranks demoted during rebuild.
+    if (metaMgrProxy_ != nullptr) {
+        (void)metaMgrProxy_->GetRegisteredRanks(ranks);
     }
-
-    std::vector<uint32_t> ranks;
     for (const auto &entry : rankMediaTypeMap_) {
-        ranks.push_back(entry.first);
+        if (std::find(ranks.begin(), ranks.end(), entry.first) == ranks.end()) {
+            ranks.push_back(entry.first);
+        }
+    }
+}
+
+Result MmcMetaService::EraseContainerForReset()
+{
+    // Drop all container blob references as for dead ranks.
+    // Skip per-key FinalizeBlobs, backup removal and KV events. The publisher is off on standby.
+    // On failure abort reset and keep allocators. ForceUnmount with partial cleanup leaves dangling blobs.
+    // Retry on the next demotion or Stop to preserve correctness.
+    if (metaMgrProxy_ == nullptr) {
+        MMC_LOG_ERROR("ClearAllResources: metaMgrProxy_ is nullptr, abort reset");
+        return MMC_NOT_INITIALIZED;
+    }
+    const Result eraseRet = metaMgrProxy_->EraseAllForReset();
+    if (eraseRet != MMC_OK) {
+        MMC_LOG_ERROR("EraseAllForReset failed, ret=" << eraseRet << ", abort reset and keep allocators");
+        return eraseRet;
+    }
+    return MMC_OK;
+}
+
+void MmcMetaService::UnmountAllForReset(const std::vector<uint32_t> &ranks)
+{
+    // Stop, ForceUnmount and deregister storage per location, destroying O(ranks × media) trees.
+    // With container and reverse index empty, dead-rank removal in Unmount takes O(1).
+    // Union registry media, including ranks mid-rebuild, with the service media table.
+    for (uint32_t rank : ranks) {
+        std::vector<uint16_t> mediaTypes;
+        (void)metaMgrProxy_->GetRegisteredMediaTypes(rank, mediaTypes);
+        auto it = rankMediaTypeMap_.find(rank);
+        if (it != rankMediaTypeMap_.end()) {
+            for (const uint16_t mediaType : it->second) {
+                if (std::find(mediaTypes.begin(), mediaTypes.end(), mediaType) == mediaTypes.end()) {
+                    mediaTypes.push_back(mediaType);
+                }
+            }
+        }
+        for (const uint16_t mediaType : mediaTypes) {
+            MmcLocation loc{rank, static_cast<MediaType>(mediaType)};
+            const Result ret = metaMgrProxy_->Unmount(loc, true);
+            if (ret != MMC_OK) {
+                MMC_LOG_WARN("Reset unmount allocator failed, loc=" << loc << ", ret=" << ret);
+            }
+        }
     }
 
+    // Clear service and manager records and metrics in bulk.
     for (uint32_t rank : ranks) {
-        auto it = rankMediaTypeMap_.find(rank);
-        if (it == rankMediaTypeMap_.end()) {
-            continue;
-        }
-        std::unordered_set<uint16_t> mediaTypes = it->second;
-
-        // Same ClearResource: SSD cleanup must be executed before Unmount removes the rank memory
-        if (metaMgrProxy_ != nullptr) {
-            Result ret = metaMgrProxy_->CleanSsdBlobs(rank);
-            if (ret != MMC_OK) {
-                MMC_LOG_WARN("Clean SSD blobs failed for rank=" << rank << ", ret=" << ret);
-            }
-        }
-
-        for (const auto &mediaType : mediaTypes) {
-            Result ret = BmUnregisterWithoutLock(rank, mediaType);
-            if (ret != MMC_OK) {
-                MMC_LOG_WARN("ClearAllResources unmount failed, rank=" << rank << ", mediaType=" << mediaType
-                                                                       << ", ret=" << ret);
-            }
-        }
-        EraseRankRegistryIfEmpty(rank);
+        (void)metaMgrProxy_->UnregisterRank(rank);
         MmcClientMetricStore::GetInstance().Remove(rank);
     }
+}
 
-    MMC_LOG_INFO("ClearAllResources cleared all " << ranks.size() << " ranks");
+Result MmcMetaService::ClearAllResources()
+{
+    // During demotion or shutdown, take the exclusive gate and wait for registrations and cleanup before reset.
+    std::unique_lock<std::shared_mutex> gate(registrationGate_);
+    {
+        std::lock_guard<std::mutex> guard(stateMutex_);
+        if (!started_) {
+            MMC_LOG_ERROR("MetaService (" << name_ << ") is not started.");
+            return MMC_NOT_STARTED;
+        }
+    }
+
+    // OnBecomeStandby must first disable KV events with SetPublishActive(false)
+    // because full invalidation emits no cleared event.
+    // Fast full reset on demotion uses one EraseAll pass parallel across shards, then allocator cleanup by location.
+    // The old serial path ran CleanSsdBlobs per rank and drained indexes via RemoveBlobs per medium,
+    // visiting all blobs and paying per-key FinalizeBlobs and event costs.
+    // Invalidate the whole database in one pass without individual finalization.
+    // Ranks replay BmRegister on the new leader. This node also rebuilds fully if promoted again.
+
+    // 1. Collect ranks from the registry and service media table.
+    std::vector<uint32_t> ranks;
+    CollectResetRanks(ranks);
+
+    // 2. Mark backups draining and clear pending queues in O(ranks) without waiting.
+    //    Reset discards in-flight results. Completion callbacks keep shared_ptr ownership for safety.
+    //    ForceUnmount drops outstanding state and draining stops Add and Remove from queuing new backups.
+    if (metaBackUpMgrPtr_ == nullptr) {
+        MMC_LOG_ERROR("ClearAllResources: metaBackUpMgrPtr_ is nullptr, abort reset");
+        return MMC_NOT_INITIALIZED;
+    }
+    metaBackUpMgrPtr_->MarkRanksDraining(ranks);
+
+    // 3. Invalidate the container and retain allocators on failure.
+    MMC_RETURN_ERROR(EraseContainerForReset(), "EraseAllForReset failed, abort reset and keep allocators");
+
+    // 4. Finish allocators per location and clear registrations and metrics in bulk.
+    UnmountAllForReset(ranks);
+    rankMediaTypeMap_.clear();
+    // Publish empty session topology for readers between promotion and the first registration.
+    // Avoid stale pre-demotion ranks, consistent with Stop clearing and BmUnregister rebuilding snapshots.
+    RebuildSessionAffinityTopology();
+
+    MMC_LOG_INFO("ClearAllResources fast reset cleared " << ranks.size() << " ranks");
     return MMC_OK;
 }
 
 void MmcMetaService::SetPublishActive(bool active)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (metaMgrProxy_ != nullptr) {
         metaMgrProxy_->SetKvEventPublishActive(active);
     }
@@ -439,7 +717,7 @@ void MmcMetaService::SetPeriodicEvictActive(bool active)
 
 Result MmcMetaService::UpdateConfig(const mmc_meta_service_config_t &options)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (!started_) {
         MMC_LOG_WARN("MmcMetaService not started, cannot update config");
         return MMC_NOT_STARTED;
@@ -475,7 +753,7 @@ Result MmcMetaService::UpdateConfig(const mmc_meta_service_config_t &options)
 
 Result MmcMetaService::UpdateDefragEvictThreshold(uint16_t defragEvictThreshold)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(stateMutex_);
     if (!started_) {
         MMC_LOG_WARN("MmcMetaService not started, cannot update defrag evict waste percent threshold");
         return MMC_NOT_STARTED;
@@ -497,11 +775,15 @@ Result MmcMetaService::UpdateDefragEvictThreshold(uint16_t defragEvictThreshold)
 
 void MmcMetaService::Stop()
 {
-    // 持锁阶段：仅做状态翻转与快读，随即释锁。必须在 join 之前置 started_=false，
-    // 使 worker 线程在 ClearResource(213行)/BmUnregister(189行) 检查到未启动后早退，
-    // 避免持锁等待 join 而 worker 又反过等同一把 mutex_ 的死锁。
+    // Serialize with Start. Acquire lifecycleMutex_ before all other locks here.
+    std::lock_guard<std::mutex> lifecycleGuard(lifecycleMutex_);
+    // Set before requesting exclusive access so new readers cannot starve Stop. Start resets the flag.
+    stopping_.store(true, std::memory_order_release);
+    // Wait for in-flight registration and cleanup under the exclusive gate. Only change state before releasing it.
+    // Set started_=false before joining so workers exit without deadlocking on the same lock.
     {
-        std::lock_guard<std::mutex> guard(mutex_);
+        std::unique_lock<std::shared_mutex> gate(registrationGate_);
+        std::lock_guard<std::mutex> guard(stateMutex_);
         if (!started_) {
             MMC_LOG_WARN("MmcMetaService has not been started");
             return;
@@ -510,9 +792,12 @@ void MmcMetaService::Stop()
         UnregisterPeriodicTask("evict_check");
         UnregisterPeriodicTask("metrics_report");
         started_ = false;
+        std::atomic_store_explicit(&sessionAffinityTopology_, SessionAffinityTopologyPtr{}, std::memory_order_release);
+        // Reset runtime state to prevent stale standby across Stop and Start on the same object.
+        standby_.store(false, std::memory_order_release);
     }
-    // Unregistered brooken handler: The break-up does not trigger ClearResource (starded_=false) any longer during the stopover.
-    // But untie it here to avoid repeated access to ClearResource during the stopover.
+    // With started_=false release the gate before joining. Disconnect workers need shared access in
+    // ClearResource. Unregister the broken-link handler to avoid shutdown contention and callback crashes.
     if (confStore_ != nullptr) {
         confStore_->RegisterServerBrokenHandler(nullptr);
     }
@@ -525,9 +810,205 @@ void MmcMetaService::Stop()
     metaBackUpMgrPtr_->Stop();
     metaMgrProxy_->Stop();
     confStore_ = nullptr;
-    metadata_.clear();
+    {
+        std::lock_guard<std::mutex> guard(metadataMutex_);
+        metadata_.clear();
+    }
     ock::smem::StoreFactory::DestroyStore(options_.configStoreURL);
     MMC_LOG_TRACE("Stop MmcMetaServiceDefault (" << name_ << ") at " << options_.discoveryURL);
+}
+
+void MmcMetaService::PrepareAllocationOptions(AllocOptions &options, uint32_t callerRank)
+{
+    if (!options.sessionId_.empty()) {
+        options.preparationResult_ = ExpandSessionAffinityRanks(options);
+        return;
+    }
+    const uint32_t strategy = Options().allocStrategy;
+    if (strategy == ALLOC_ARRANGE || strategy == ALLOC_LOCAL_FIRST) {
+        options.flags_ = (options.flags_ & ~0xFFU) | strategy;
+    }
+    if ((options.flags_ & 0xFFU) == ALLOC_LOCAL_FIRST) {
+        metaMgrProxy_->ExpandLocalFirstRanks(options, callerRank);
+    }
+}
+
+void MmcMetaService::PrepareBatchAllocationOptions(std::vector<AllocOptions> &options, uint32_t callerRank)
+{
+    // All Session groups in this batch use one snapshot; grouped options remain owned by the request.
+    const auto topology = std::atomic_load_explicit(&sessionAffinityTopology_, std::memory_order_acquire);
+    if (topology == nullptr || topology->defaultMedia >= MEDIA_SSD) {
+        MMC_LOG_ERROR("Session topology is unavailable or has no memory media.");
+        for (auto &option : options) {
+            if (option.sessionId_.empty()) {
+                PrepareAllocationOptions(option, callerRank);
+            } else {
+                option.preparationResult_ = MMC_INVALID_PARAM;
+            }
+        }
+        return;
+    }
+
+    SessionAffinityBatchGroups groups;
+    GroupBatchAllocationOptions(options, callerRank, topology->defaultMedia, groups);
+    for (uint16_t media = MEDIA_HBM; media < MEDIA_SSD; ++media) {
+        PrepareSessionAffinityGroups(groups[media], topology->media[media], media);
+    }
+}
+
+// Group requests by medium and session.
+void MmcMetaService::GroupBatchAllocationOptions(std::vector<AllocOptions> &options, uint32_t callerRank,
+                                                 uint16_t defaultMedia, SessionAffinityBatchGroups &groups)
+{
+    for (auto &option : options) {
+        if (option.sessionId_.empty()) {
+            PrepareAllocationOptions(option, callerRank);
+        } else {
+            const uint16_t media = option.mediaType_ >= MEDIA_SSD ? defaultMedia : option.mediaType_;
+            groups[media][option.sessionId_].push_back(&option);
+        }
+    }
+}
+
+void MmcMetaService::PrepareSessionAffinityGroups(const SessionAffinityMediaGroups &groups,
+                                                  const SessionAffinityMediaTopology &nodes, uint16_t media)
+{
+    for (const auto &group : groups) {
+        std::vector<NodeScore> order;
+        const auto result = BuildSessionAffinityOrder(group.first, nodes, order);
+        for (auto *option : group.second) {
+            option->preparationResult_ = result;
+            if (result == MMC_OK) {
+                FillSessionAffinityOptions(*option, nodes, order, media);
+            }
+        }
+    }
+}
+
+void MmcMetaService::GroupSessionAffinityRanks(const std::vector<MmcLocation> &locations,
+                                               std::map<std::string, std::vector<uint32_t>> &nodeRanks)
+{
+    for (const auto &location : locations) {
+        const auto backendId = metaMgrProxy_->GetMetaManager()->GetBackendId(location.rank_);
+        if (!backendId.empty()) {
+            nodeRanks[backendId].push_back(location.rank_);
+        }
+    }
+}
+
+bool MmcMetaService::BuildSessionAffinityMediaTopology(uint16_t media, SessionAffinityMediaTopology &nodes)
+{
+    const auto locations = metaMgrProxy_->GetMetaManager()->GetSessionAllocationLocations(media);
+    std::map<std::string, std::vector<uint32_t>> nodeRanks;
+    GroupSessionAffinityRanks(locations, nodeRanks);
+    nodes.backendIds.reserve(nodeRanks.size());
+    nodes.ranks.reserve(nodeRanks.size());
+    for (auto &node : nodeRanks) {
+        nodes.backendIds.push_back(node.first);
+        nodes.rankCount += node.second.size();
+        nodes.ranks.push_back(std::move(node.second));
+    }
+    return !locations.empty();
+}
+
+std::shared_ptr<MmcMetaService::SessionAffinityTopology> MmcMetaService::BuildSessionAffinityTopology()
+{
+    auto topology = std::make_shared<SessionAffinityTopology>();
+    for (uint16_t media = MEDIA_HBM; media < MEDIA_SSD; ++media) {
+        const bool hasMedia = BuildSessionAffinityMediaTopology(media, topology->media[media]);
+        if (hasMedia && topology->defaultMedia == MEDIA_NONE) {
+            topology->defaultMedia = media;
+        }
+    }
+    return topology;
+}
+
+void MmcMetaService::LogSessionAffinityTopology(const SessionAffinityTopology &topology) const
+{
+    for (uint16_t media = MEDIA_HBM; media < MEDIA_SSD; ++media) {
+        const auto &nodes = topology.media[media];
+        MMC_LOG_DEBUG("Session topology published, media:" << static_cast<MediaType>(media)
+                                                           << ", backendCount:" << nodes.backendIds.size()
+                                                           << ", rankCount:" << nodes.rankCount << ".");
+        for (size_t index = 0; index < nodes.backendIds.size(); ++index) {
+            MMC_LOG_DEBUG("Session topology mapping, media:" << static_cast<MediaType>(media)
+                                                             << ", backendId:" << nodes.backendIds[index]
+                                                             << ", ranks:" << RanksToString(nodes.ranks[index]) << ".");
+        }
+    }
+}
+
+void MmcMetaService::RebuildSessionAffinityTopology()
+{
+    // Writers share the registration gate. Concurrent snapshot, build and publish sequences could lose updates.
+    // Serialize this section for eventual consistency. It only reads manager state, preserving lock order.
+    std::lock_guard<std::mutex> topologyGuard(topologyMutex_);
+    SessionAffinityTopologyPtr topology;
+    try {
+        topology = BuildSessionAffinityTopology();
+        std::atomic_store_explicit(&sessionAffinityTopology_, topology, std::memory_order_release);
+    } catch (const std::bad_alloc &) {
+        std::atomic_store_explicit(&sessionAffinityTopology_, SessionAffinityTopologyPtr{}, std::memory_order_release);
+        MMC_LOG_ERROR("Build Session topology failed, ret:" << MMC_MALLOC_FAILED << ".");
+        return;
+    }
+    LogSessionAffinityTopology(*topology);
+}
+
+Result MmcMetaService::ExpandSessionAffinityRanks(AllocOptions &options)
+{
+    const auto topology = std::atomic_load_explicit(&sessionAffinityTopology_, std::memory_order_acquire);
+    if (topology == nullptr || topology->defaultMedia >= MEDIA_SSD) {
+        MMC_LOG_ERROR("Session topology is unavailable or has no memory media.");
+        return MMC_INVALID_PARAM;
+    }
+    const uint16_t media = options.mediaType_ >= MEDIA_SSD ? topology->defaultMedia : options.mediaType_;
+    return BuildSessionAffinityOptions(options, topology->media[media], media);
+}
+
+Result MmcMetaService::BuildSessionAffinityOrder(const std::string &sessionId,
+                                                 const SessionAffinityMediaTopology &nodes,
+                                                 std::vector<NodeScore> &order)
+{
+    AffinityRequest request{sessionId, nodes.backendIds};
+    SessionAffinityLogger logger;
+    const auto status = BuildAffinityOrder(request, order, logger);
+    if (status != AffinityStatus::Ok) {
+        return status == AffinityStatus::ResourceExhausted ? MMC_MALLOC_FAILED : MMC_INVALID_PARAM;
+    }
+    return MMC_OK;
+}
+
+Result MmcMetaService::BuildSessionAffinityOptions(AllocOptions &options, const SessionAffinityMediaTopology &nodes,
+                                                   uint16_t media)
+{
+    std::vector<NodeScore> order;
+    const auto result = BuildSessionAffinityOrder(options.sessionId_, nodes, order);
+    if (result != MMC_OK) {
+        return result;
+    }
+    FillSessionAffinityOptions(options, nodes, order, media);
+    return MMC_OK;
+}
+
+void MmcMetaService::FillSessionAffinityOptions(AllocOptions &options, const SessionAffinityMediaTopology &nodes,
+                                                const std::vector<NodeScore> &order, uint16_t media)
+{
+    options.preferredRank_.clear();
+    options.preferredRank_.reserve(nodes.rankCount);
+    options.sessionNodeEnds_.clear();
+    options.sessionNodeEnds_.reserve(order.size());
+    options.mediaType_ = media;
+    options.flags_ = (options.flags_ & ~0xFFU) | ALLOC_SESSION_AFFINITY;
+    for (const auto &node : order) {
+        const auto &ranks = nodes.ranks[node.backendIndex];
+        const auto offset = static_cast<std::vector<uint32_t>::difference_type>(options.preferredRank_.size());
+        options.preferredRank_.insert(options.preferredRank_.end(), ranks.begin(), ranks.end());
+        if (offset == 0) {
+            std::shuffle(options.preferredRank_.begin() + offset, options.preferredRank_.end(), gExpandRanksRng);
+        }
+        options.sessionNodeEnds_.push_back(options.preferredRank_.size());
+    }
 }
 
 void MmcMetaService::StartMetricsReportTask()
@@ -579,7 +1060,7 @@ void MmcMetaService::OnAsyncFlushComplete(uint32_t rank,
 
 Result MmcMetaService::GetMetadata(const std::string &key, std::string &value, int64_t timeoutMs)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     auto it = metadata_.find(key);
     if (it == metadata_.end()) {
         return ock::smem::StoreErrorCode::NOT_EXIST;
@@ -591,14 +1072,14 @@ Result MmcMetaService::GetMetadata(const std::string &key, std::string &value, i
 
 Result MmcMetaService::PutMetadata(const std::string &key, const std::string &value)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     metadata_[key] = value;
     return ock::smem::StoreErrorCode::SUCCESS;
 }
 
 Result MmcMetaService::DeleteMetadata(const std::string &key)
 {
-    std::lock_guard<std::mutex> guard(mutex_);
+    std::lock_guard<std::mutex> guard(metadataMutex_);
     auto it = metadata_.find(key);
     if (it == metadata_.end()) {
         return ock::smem::StoreErrorCode::NOT_EXIST;
@@ -622,7 +1103,7 @@ void MmcMetaService::RegisterHaLeaderCallback()
     haStore->RegisterLeaderChangeCallback([this](const ock::smem::HaConfigStore::LeaderAddresses &addrs) {
         if (addrs.isLeader) {
             metaServiceAddr_ = addrs.metaServiceAddr;
-            OnBecomeLeader();
+            (void)OnBecomeLeader();
         } else {
             OnBecomeStandby();
         }
@@ -658,22 +1139,30 @@ void MmcMetaService::StopMetaNetServer()
     }
 }
 
-void MmcMetaService::OnBecomeLeader()
+Result MmcMetaService::OnBecomeLeader()
 {
     MMC_LOG_TRACE("HaConfigStore elected as leader, starting MetaNetServer and enabling KvEvents");
-    if (StartMetaNetServer() != MMC_OK) {
-        MMC_LOG_ERROR("Failed to start MetaNetServer after becoming leader");
-        return;
+    const Result startRet = StartMetaNetServer();
+    if (startRet != MMC_OK) {
+        // Stay on standby and reject registration until networking is ready. Correlate with BmRegister rejection logs.
+        // Promotion retries only on the next leader change. Even transient port or resource conflicts
+        // may need operator intervention using the logged error code.
+        MMC_LOG_ERROR("Failed to start MetaNetServer after becoming leader, ret=" << startRet);
+        return MMC_ERROR;
     }
     SetPublishActive(true);
     SetPeriodicEvictActive(true);
+    // Leave standby only after network startup succeeds. Reject registration until successful promotion.
+    standby_.store(false, std::memory_order_release);
     MMC_LOG_TRACE("MetaService leader ready, MetaNetServer listening on "
                   << netOptions_.ip << ":" << netOptions_.port << ", discoveryURL: " << options_.discoveryURL);
+    return MMC_OK;
 }
 
 void MmcMetaService::OnBecomeStandby()
 {
     MMC_LOG_TRACE("HaConfigStore became standby/follower, stopping MetaNetServer and disabling KvEvents");
+    standby_.store(true, std::memory_order_release);
     SetPeriodicEvictActive(false);
     SetPublishActive(false);
     StopMetaNetServer();

@@ -83,9 +83,17 @@ public:
 
     inline void SetExternalLogFunction(ExternalLog func, bool forceUpdate = false)
     {
-        if (logFunc_ == nullptr || forceUpdate) {
-            logFunc_ = func;
+        ExternalLog expected = nullptr;
+        if (forceUpdate) {
+            logFunc_.store(func);
+        } else {
+            logFunc_.compare_exchange_strong(expected, func);
         }
+    }
+
+    inline void ClearExternalLogFunction(ExternalLog expected)
+    {
+        logFunc_.compare_exchange_strong(expected, nullptr);
     }
 
     inline void SetExternalAuditLogFunction(ExternalAuditLog func, bool forceUpdate = false)
@@ -97,27 +105,31 @@ public:
 
     inline void LogNoCheckLevel(int level, const std::ostringstream &oss)
     {
-#ifndef UT_ENABLED
-        if (logFunc_ != nullptr) {
-            logFunc_(level, oss.str().c_str());
+#ifdef UT_ENABLED
+        std::cout << LogLevelDesc(level) << oss.str() << std::endl;
+#else
+        LogNoCheckLevel(level, oss.str().c_str());
+#endif
+    }
+
+    inline void LogNoCheckLevel(int level, const char *message)
+    {
+        if (auto callback = GetLogExtraFunc()) {
+            callback(level, message);
             return;
         }
 
         struct timeval tv {};
         char strTime[24];
-
         gettimeofday(&tv, nullptr);
         time_t timeStamp = tv.tv_sec;
         struct tm localTime {};
         if (strftime(strTime, sizeof strTime, "%Y-%m-%d %H:%M:%S.", localtime_r(&timeStamp, &localTime)) != 0) {
-            std::cout << strTime << std::setw(MICROSECOND_WIDTH) << std::setfill('0') << tv.tv_usec << " "
-                      << LogLevelDesc(level) << PID_TID << oss.str() << std::endl;
+            std::cout << strTime << std::setw(MICROSECOND_WIDTH) << std::setfill('0') << tv.tv_usec << " ";
         } else {
-            std::cout << " Invalid time " << LogLevelDesc(level) << PID_TID << oss.str() << std::endl;
+            std::cout << " Invalid time ";
         }
-#else
-        std::cout << LogLevelDesc(level) << oss.str() << std::endl;
-#endif
+        std::cout << LogLevelDesc(level) << PID_TID << message << std::endl;
     }
 
     inline void Log(int level, const std::ostringstream &oss)
@@ -172,7 +184,7 @@ private:
 
 private:
     std::atomic<LogLevel> logLevel_ = INFO_LEVEL;
-    ExternalLog logFunc_ = nullptr;
+    std::atomic<ExternalLog> logFunc_{nullptr};
     ExternalAuditLog auditLogFunc_ = nullptr;
 
     const char *logLevelDesc_[BUTT_LEVEL] = {"DEBUG", "INFO", "WARN", "ERROR", "FATAL", "TRACE"};

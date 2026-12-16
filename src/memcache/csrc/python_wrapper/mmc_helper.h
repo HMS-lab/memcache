@@ -12,8 +12,6 @@
 #ifndef MMC_HELPER_H
 #define MMC_HELPER_H
 
-#include <algorithm>
-
 #include "mmc_configuration.h"
 #include "mmc_logger.h"
 
@@ -40,14 +38,6 @@ inline std::string MetaLogLevelToString(const int32_t logLevel)
     }
 }
 
-inline int32_t MetaLogLevelFromString(const std::string &logLevel)
-{
-    std::string upperLevel = logLevel;
-    std::transform(upperLevel.begin(), upperLevel.end(), upperLevel.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return MmcOutLogger::Instance().GetLogLevel(upperLevel);
-}
-
 inline std::string MetaLogOutputTargetToString(const int32_t logOutputTarget)
 {
     switch (logOutputTarget) {
@@ -59,20 +49,6 @@ inline std::string MetaLogOutputTargetToString(const int32_t logOutputTarget)
         default:
             return "file";
     }
-}
-
-inline int32_t MetaLogOutputTargetFromString(const std::string &logOutputTarget)
-{
-    std::string upperTarget = logOutputTarget;
-    std::transform(upperTarget.begin(), upperTarget.end(), upperTarget.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    if (upperTarget == "SCREEN") {
-        return LOG_OUTPUT_TARGET_SCREEN;
-    }
-    if (upperTarget == "BOTH") {
-        return LOG_OUTPUT_TARGET_BOTH;
-    }
-    return LOG_OUTPUT_TARGET_FILE;
 }
 
 } // namespace mmc

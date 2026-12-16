@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <future>
 #include <iostream>
 #include <map>
@@ -31,6 +32,7 @@
 #include "mock_mmc_http_client.h"
 
 #include "mmc_blob_allocator.h"
+#include "mmc_client_metric_store.h"
 #include "mmc_meta_common.h"
 #include "mmc_http_server.h"
 #include "mmc_meta_metric_manager.h"
@@ -107,8 +109,10 @@ protected:
 
     void StartService();
     void MountSegments();
-    void PrepareAllocatedKey();
+    void PrepareAllocatedKey(const std::string &key = kHttpAllocKey, MediaType media = MEDIA_HBM,
+                             uint64_t size = SIZE_32K);
     void StartHttpServer();
+    std::shared_ptr<MmcHttpResponse> QueryDiskMetrics(const std::map<std::string, UbsioDiskHealthInfo> &disks);
 
 protected:
     uint16_t discoveryPort_{kHttpInvalidPort};
@@ -229,18 +233,18 @@ void MmcMetaServiceHttpTest::MountSegments()
     ASSERT_EQ(metaManager_->Mount(locations, initInfos, blobMap, StorageOptions{}), MMC_OK);
 }
 
-void MmcMetaServiceHttpTest::PrepareAllocatedKey()
+void MmcMetaServiceHttpTest::PrepareAllocatedKey(const std::string &key, MediaType media, uint64_t size)
 {
-    AllocRequest allocRequest(
-        kHttpAllocKey, AllocOptions(SIZE_32K, kHttpExpectedBlobCount, MEDIA_HBM, {kHttpRankId}, kHttpAllocOffset),
-        GenerateOperateId(kHttpRankId), kHttpRankId);
+    AllocRequest allocRequest(key, AllocOptions(size, kHttpExpectedBlobCount, media, {kHttpRankId}, kHttpAllocOffset),
+                              GenerateOperateId(kHttpRankId), kHttpRankId);
     AllocResponse allocResponse;
     ASSERT_EQ(metaMgrProxy_->Alloc(allocRequest, allocResponse), MMC_OK);
     ASSERT_EQ(allocResponse.numBlobs_, kHttpExpectedBlobCount);
     ASSERT_EQ(allocResponse.blobs_.size(), kHttpExpectedBlobCountSize);
 
     const auto &allocatedBlob = allocResponse.blobs_[kHttpFirstItemIndex];
-    UpdateRequest updateRequest(MMC_WRITE_OK, kHttpAllocKey, allocatedBlob.rank_, allocatedBlob.mediaType_,
+    ASSERT_EQ(allocatedBlob.mediaType_, media);
+    UpdateRequest updateRequest(MMC_WRITE_OK, key, allocatedBlob.rank_, allocatedBlob.mediaType_,
                                 allocRequest.operateId_);
     Response updateResponse;
     ASSERT_EQ(metaMgrProxy_->UpdateState(updateRequest, updateResponse), MMC_OK);
@@ -579,6 +583,209 @@ TEST_F(MmcMetaServiceHttpTest, QueryHitKeysCountsSingleBatchAndExports)
               std::string::npos);
 }
 
+namespace {
+constexpr uint32_t kHttpDiskMetricRank = 23;
+constexpr uint8_t kHttpCollectionFailures = 3;
+
+std::string DiskLabels(const std::string &path)
+{
+    return "{rank=\"" + std::to_string(kHttpDiskMetricRank) + "\",disk_path=\"" + path + "\"";
+}
+
+void ExpectDiskMetric(const std::string &body, const std::string &name, const std::string &labels, int value)
+{
+    const auto line = "\nmemcache_ubs_io_disk_" + name + labels + "} " + std::to_string(value) + "\n";
+    EXPECT_NE(body.find(line), std::string::npos) << line;
+}
+
+void ExpectNoDiskMetric(const std::string &body, const std::string &name, const std::string &labels)
+{
+    const auto prefix = "\nmemcache_ubs_io_disk_" + name + labels;
+    EXPECT_EQ(body.find(prefix), std::string::npos) << prefix;
+}
+
+void ExpectDiskSample(const std::string &body, const std::string &disk, const std::string &status, int failures)
+{
+    constexpr int currentStatus = 1;
+    ExpectDiskMetric(body, "sample_status", disk + ",status=\"" + status + "\"", currentStatus);
+    ExpectDiskMetric(body, "sample_failures", disk, failures);
+}
+
+void ExpectDiskAlert(const std::string &body, const std::string &disk, const std::string &rule,
+                     const std::string &severity, bool active, int observed = -1, int threshold = -1)
+{
+    const auto labels = disk + ",rule=\"" + rule + "\",severity=\"" + severity + "\"";
+    ExpectDiskMetric(body, "alert_active", labels, active);
+    if (observed < 0) {
+        ExpectNoDiskMetric(body, "alert_observed_percent", labels);
+        ExpectNoDiskMetric(body, "alert_threshold_percent", labels);
+        return;
+    }
+    ExpectDiskMetric(body, "alert_observed_percent", labels, observed);
+    ExpectDiskMetric(body, "alert_threshold_percent", labels, threshold);
+}
+} // namespace
+
+std::shared_ptr<MmcHttpResponse>
+MmcMetaServiceHttpTest::QueryDiskMetrics(const std::map<std::string, UbsioDiskHealthInfo> &disks)
+{
+    if (disks.size() > UBSIO_RESOURCE_MAX_DISK_NUM) {
+        ADD_FAILURE() << "Too many test disks: " << disks.size();
+        return nullptr;
+    }
+    StatsReportRequest request;
+    request.rank_ = kHttpDiskMetricRank;
+    for (const auto &[path, health] : disks) {
+        auto &disk = request.ubsIo_.perDisk[request.ubsIo_.perDiskCount++];
+        std::snprintf(disk.path, sizeof(disk.path), "%s", path.c_str());
+        disk.health = health;
+    }
+    request.ubsIo_.diskNum = request.ubsIo_.perDiskCount;
+    auto &store = MmcClientMetricStore::GetInstance();
+    EXPECT_EQ(store.Update(request), MMC_OK);
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    const auto response = WaitForResponse(client, "/metrics");
+    store.Remove(kHttpDiskMetricRank);
+    return response;
+}
+
+// Good samples emit endurance warnings and thresholds. Missing summaries keep disk status and omit SMART.
+TEST_F(MmcMetaServiceHttpTest, DiskHealthExportsEnduranceByPath)
+{
+    constexpr uint8_t percentageUsed = 85;
+    constexpr int warningThreshold = 80;
+    UbsioDiskHealthInfo warning{};
+    warning.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    warning.percentageUsed = percentageUsed;
+    warning.alarmFlags = UBSIO_DISK_ALARM_ENDURANCE_WARNING;
+    UbsioDiskHealthInfo absent{};
+    absent.sampleStatus = UBSIO_DISK_HEALTH_ABSENT;
+    const auto response = QueryDiskMetrics({{"d", warning}, {"x", absent}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    const auto disk = DiskLabels("d");
+    ExpectDiskSample(body, disk, "ok", 0);
+    ExpectDiskMetric(body, "percentage_used", disk, percentageUsed);
+    ExpectDiskAlert(body, disk, "endurance_warning", "warning", true, percentageUsed, warningThreshold);
+    ExpectDiskAlert(body, disk, "endurance_critical", "critical", false);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", false);
+    const auto missing = DiskLabels("x");
+    ExpectDiskMetric(body, "status", missing, 0);
+    for (const auto *name :
+         {"sample_status", "sample_failures", "alert_active", "alert_observed_percent", "alert_threshold_percent",
+          "percentage_used", "available_spare", "spare_threshold", "critical_warning"}) {
+        ExpectNoDiskMetric(body, name, missing);
+    }
+}
+
+// Failed samples retain prior readings and allow simultaneous critical endurance, low spare and collection alerts.
+TEST_F(MmcMetaServiceHttpTest, DiskHealthRetainsReadingsAndAlertsWhenStale)
+{
+    constexpr uint8_t percentageUsed = 105;
+    constexpr int criticalThreshold = 100;
+    constexpr uint8_t availableSpare = 8;
+    constexpr uint8_t spareThreshold = 10;
+    UbsioDiskHealthInfo health{};
+    health.sampleStatus = UBSIO_DISK_HEALTH_STALE;
+    health.percentageUsed = percentageUsed;
+    health.availableSpare = availableSpare;
+    health.spareThreshold = spareThreshold;
+    health.consecutiveFailures = kHttpCollectionFailures;
+    health.alarmFlags =
+        UBSIO_DISK_ALARM_ENDURANCE_EXHAUSTED | UBSIO_DISK_ALARM_SPARE_LOW | UBSIO_DISK_ALARM_COLLECTION_FAILURE;
+    const auto response = QueryDiskMetrics({{"stale", health}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    const auto disk = DiskLabels("stale");
+    ExpectDiskSample(body, disk, "stale", kHttpCollectionFailures);
+    ExpectDiskMetric(body, "percentage_used", disk, percentageUsed);
+    ExpectDiskMetric(body, "available_spare", disk, availableSpare);
+    ExpectDiskMetric(body, "spare_threshold", disk, spareThreshold);
+    ExpectDiskMetric(body, "critical_warning", disk, 0);
+    ExpectDiskAlert(body, disk, "endurance_critical", "critical", true, percentageUsed, criticalThreshold);
+    ExpectDiskAlert(body, disk, "endurance_warning", "warning", false);
+    ExpectDiskAlert(body, disk, "device_health", "warning", true, availableSpare, spareThreshold);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", true);
+    ExpectDiskAlert(body, disk, "temperature", "warning", false);
+    ExpectDiskAlert(body, disk, "media_errors", "warning", false);
+}
+
+// Distinguish temperature, reliability and media errors. Omit percentages for health alerts unrelated to spare.
+TEST_F(MmcMetaServiceHttpTest, DiskHealthSeparatesCriticalWarningBitsAndMediaErrors)
+{
+    constexpr uint8_t temperatureBit = 1U << 1;
+    constexpr uint8_t reliabilityBit = 1U << 2;
+    UbsioDiskHealthInfo temperature{};
+    temperature.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    temperature.criticalWarning = temperatureBit;
+    UbsioDiskHealthInfo reliability{};
+    reliability.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    reliability.criticalWarning = reliabilityBit;
+    UbsioDiskHealthInfo combined = reliability;
+    combined.criticalWarning |= temperatureBit;
+    combined.alarmFlags = UBSIO_DISK_ALARM_MEDIA_ERRORS;
+    UbsioDiskHealthInfo media{};
+    media.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    media.alarmFlags = UBSIO_DISK_ALARM_MEDIA_ERRORS;
+    const auto response =
+        QueryDiskMetrics({{"hot", temperature}, {"degraded", reliability}, {"media", media}, {"both", combined}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    ExpectDiskAlert(body, DiskLabels("hot"), "temperature", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("hot"), "device_health", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "temperature", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "device_health", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "media_errors", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("media"), "media_errors", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("media"), "temperature", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("media"), "device_health", "warning", false);
+    const auto disk = DiskLabels("both");
+    ExpectDiskMetric(body, "critical_warning", disk, combined.criticalWarning);
+    ExpectDiskAlert(body, disk, "temperature", "warning", true);
+    ExpectDiskAlert(body, disk, "device_health", "warning", true);
+    ExpectDiskAlert(body, disk, "media_errors", "warning", true);
+}
+
+// Before first success omit readings and report the collection failure rule only when active.
+TEST_F(MmcMetaServiceHttpTest, DiskHealthOmitsReadingsBeforeFirstSuccessfulSample)
+{
+    constexpr uint8_t firstFailure = 1;
+    UbsioDiskHealthInfo initializing{};
+    initializing.sampleStatus = UBSIO_DISK_HEALTH_INITIALIZING;
+    UbsioDiskHealthInfo unsupported{};
+    unsupported.sampleStatus = UBSIO_DISK_HEALTH_UNSUPPORTED;
+    UbsioDiskHealthInfo unavailable{};
+    unavailable.sampleStatus = UBSIO_DISK_HEALTH_UNAVAILABLE;
+    unavailable.consecutiveFailures = firstFailure;
+    auto failed = unavailable;
+    failed.consecutiveFailures = kHttpCollectionFailures;
+    failed.alarmFlags = UBSIO_DISK_ALARM_COLLECTION_FAILURE;
+    const auto response = QueryDiskMetrics(
+        {{"init", initializing}, {"unsupported", unsupported}, {"retry", unavailable}, {"failed", failed}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    ExpectDiskSample(body, DiskLabels("init"), "initializing", 0);
+    ExpectDiskSample(body, DiskLabels("unsupported"), "unsupported", 0);
+    ExpectDiskSample(body, DiskLabels("retry"), "unavailable", firstFailure);
+    const auto disk = DiskLabels("failed");
+    ExpectDiskSample(body, disk, "unavailable", kHttpCollectionFailures);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", true);
+    for (const auto *path : {"init", "unsupported", "retry"}) {
+        ExpectNoDiskMetric(body, "alert_active", DiskLabels(path));
+    }
+    const char *otherRules[] = {"endurance_warning", "endurance_critical", "device_health", "temperature",
+                                "media_errors"};
+    for (const auto *rule : otherRules) {
+        ExpectNoDiskMetric(body, "alert_active", disk + ",rule=\"" + rule + "\"");
+    }
+    for (const auto *path : {"init", "unsupported", "retry", "failed"}) {
+        for (const auto *name : {"percentage_used", "available_spare", "spare_threshold", "critical_warning",
+                                 "alert_observed_percent", "alert_threshold_percent"}) {
+            ExpectNoDiskMetric(body, name, DiskLabels(path));
+        }
+    }
+}
+
 TEST_F(MmcMetaServiceHttpTest, BusinessCountersIgnoreInternalEndpoints)
 {
     constexpr uint64_t queryRequestDelta = 3;
@@ -738,6 +945,7 @@ TEST_F(MmcMetaServiceHttpTest, AllocAndBatchAllocDoNotRequireSeparatedStorageLoo
     EXPECT_EQ(metaManager_->Remove(batchAllocKey), MMC_OK);
 }
 
+// A batch hit and miss update the counters and clear both reserved slots in a reused response.
 TEST_F(MmcMetaServiceHttpTest, ProxyGetCountersTrackAttempts)
 {
     constexpr uint64_t getRequestDelta = 4;
@@ -760,7 +968,11 @@ TEST_F(MmcMetaServiceHttpTest, ProxyGetCountersTrackAttempts)
     const std::string missingBatchGetKey = "http-contract-missing-batch-get-key";
     const BatchGetRequest batchGetRequest({kHttpAllocKey, missingBatchGetKey}, kHttpRankId,
                                           GenerateOperateId(kHttpRankId));
+    constexpr uint16_t previousHitProt = 0x1111;
+    constexpr uint16_t previousMissProt = 0x2222;
+    batchGetResponse.prots_ = {previousHitProt, previousMissProt};
     EXPECT_EQ(metaMgrProxy_->BatchGet(batchGetRequest, batchGetResponse), MMC_OK);
+    EXPECT_EQ(batchGetResponse.prots_, (std::vector<uint16_t>{0, 0}));
     ASSERT_EQ(batchGetResponse.results_.size(), kHttpExpectedSegmentCount);
     EXPECT_EQ(batchGetResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
     EXPECT_EQ(batchGetResponse.results_.at(kHttpSecondItemIndex), MMC_UNMATCHED_KEY);
@@ -930,6 +1142,35 @@ TEST_F(MmcMetaServiceHttpTest, ProxyBatchOpsTrackCounters)
     EXPECT_EQ(afterSnapshot.batchRemoveFailureCount, beforeSnapshot.batchRemoveFailureCount);
 }
 
+// Mixed, all-hit and empty batch promotions should return matching result counts in request order.
+TEST_F(MmcMetaServiceHttpTest, ProxyBatchPromoteResultsAlignedWithKeys)
+{
+    const std::string missingBatchPromoteKey = "http-contract-missing-batch-promote-key";
+
+    // Mixed results align with request keys, MMC_OK for hits and MMC_UNMATCHED_KEY for misses.
+    // Verify SyncPromote's contract for result size and individual statuses.
+    BatchPromoteResponse batchPromoteResponse;
+    EXPECT_EQ(
+        metaMgrProxy_->BatchPromote(
+            BatchPromoteRequest(std::vector<std::string>{kHttpAllocKey, missingBatchPromoteKey}), batchPromoteResponse),
+        MMC_OK);
+    ASSERT_EQ(batchPromoteResponse.results_.size(), kHttpExpectedSegmentCount);
+    EXPECT_EQ(batchPromoteResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
+    EXPECT_EQ(batchPromoteResponse.results_.at(kHttpSecondItemIndex), MMC_UNMATCHED_KEY);
+
+    // All hits return one MMC_OK per key.
+    BatchPromoteResponse allHitResponse;
+    EXPECT_EQ(metaMgrProxy_->BatchPromote(BatchPromoteRequest(std::vector<std::string>{kHttpAllocKey}), allHitResponse),
+              MMC_OK);
+    ASSERT_EQ(allHitResponse.results_.size(), 1U);
+    EXPECT_EQ(allHitResponse.results_.at(kHttpFirstItemIndex), MMC_OK);
+
+    // An empty batch returns MMC_OK with empty results_.
+    BatchPromoteResponse emptyResponse;
+    EXPECT_EQ(metaMgrProxy_->BatchPromote(BatchPromoteRequest(std::vector<std::string>{}), emptyResponse), MMC_OK);
+    EXPECT_TRUE(emptyResponse.results_.empty());
+}
+
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithoutLocations_RemovesKey)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);
@@ -957,7 +1198,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithoutLocations_RemovesKey)
     EXPECT_EQ(queryJson.at("error_message"), "Key not found");
 }
 
-TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithLocations_EvictsKey)
+// DRAM eviction should skip HBM-only objects and still allow soft pinning.
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictWithLocationsSkipsHbmOnly)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);
 
@@ -971,10 +1213,43 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_WithLocations_EvictsKey)
     ASSERT_EQ(response->status, kHttpStatusOk);
     auto responseJson = nlohmann::json::parse(response->body);
     EXPECT_EQ(responseJson.at("status"), "success");
-    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 1u);
+    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 0U);
+    std::vector<Result> results;
+    ASSERT_EQ(metaManager_->SoftPinAdd({kHttpAllocKey}, results), MMC_OK);
+    EXPECT_EQ(results, std::vector<Result>{MMC_OK});
+}
 
-    // Wait for async operation
-    usleep(100000U);
+// Count one release and one demotion, skip duplicates, misses, pins and leases, and zero counts on failure.
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictCountsDistinctEligibleDramKeys)
+{
+    constexpr uint64_t keyBytes = 8U * kBytesPerKilobyte, leaseTtlMs = 60000;
+    constexpr size_t expectedCount = 2;
+    const std::string dram = "dram", tiered = "tiered", pinned = "pinned", leased = "leased";
+    for (const auto &key : {dram, tiered, pinned, leased})
+        ASSERT_NO_FATAL_FAILURE(PrepareAllocatedKey(key, MEDIA_DRAM, keyBytes));
+    ASSERT_EQ(metaManager_->AddSsdBlob(tiered, {kHttpRankId, 0, keyBytes, MEDIA_SSD, READABLE, 0}), MMC_OK);
+    std::vector<Result> results;
+    ASSERT_EQ(metaManager_->SoftPinAdd({pinned}, results), MMC_OK);
+    ASSERT_EQ(results, std::vector<Result>{MMC_OK});
+    const auto leaseId = GenerateOperateId(kHttpRankId);
+    MemObjQueryInfo info;
+    ASSERT_EQ(metaManager_->AddLease(leased, leaseId, leaseTtlMs, info), MMC_OK);
+
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    nlohmann::json body{{"chunk_hashes", {dram, tiered, "missing", pinned, leased, tiered}},
+                        {"locations", {"LocalCPUBackend"}}};
+    auto response = client.Post("/memory/evict", body.dump(), "application/json");
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->status, kHttpStatusOk);
+    auto result = nlohmann::json::parse(response->body);
+    size_t count = result.at("num_evicted").get<size_t>();
+    EXPECT_EQ(count, expectedCount);
+    EXPECT_EQ(result.at("num_marked"), 0U);
+    EXPECT_EQ(metaManager_->ExistKey(dram), MMC_UNMATCHED_KEY);
+    EXPECT_EQ(metaManager_->ExistKey(tiered), MMC_OK);
+    EXPECT_EQ(metaManager_->RemoveLease(leased, leaseId), MMC_OK);
+    EXPECT_EQ(restApiFacade_->EvictKeys({}, MEDIA_DRAM, MEDIA_SSD, 0, &count), MMC_INVALID_PARAM);
+    EXPECT_EQ(count, 0U);
 }
 
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_NullLocations_RemovesKey)
@@ -1154,7 +1429,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_FlagsWithLocations_ReturnsError)
     EXPECT_EQ(responseJson.at("error_message"), "'flags' is only supported when 'locations' is absent");
 }
 
-TEST_F(MmcMetaServiceHttpTest, MemoryEvict_ZeroFlagsWithLocations_EvictsKeys)
+// Explicit flags=0 also preserves HBM-only objects.
+TEST_F(MmcMetaServiceHttpTest, MemoryEvictZeroFlagsWithLocationsSkipsHbmOnly)
 {
     MockMmcHttpClient client(kHttpLocalHost, httpPort_);
 
@@ -1169,9 +1445,8 @@ TEST_F(MmcMetaServiceHttpTest, MemoryEvict_ZeroFlagsWithLocations_EvictsKeys)
     ASSERT_EQ(response->status, kHttpStatusOk);
     auto responseJson = nlohmann::json::parse(response->body);
     EXPECT_EQ(responseJson.at("status"), "success");
-    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 1u);
-
-    usleep(100000U);
+    EXPECT_EQ(responseJson.at("num_evicted").get<size_t>(), 0U);
+    EXPECT_EQ(metaManager_->ExistKey(kHttpAllocKey), MMC_OK);
 }
 
 TEST_F(MmcMetaServiceHttpTest, MemoryEvict_LazyFlag_ReportsMarkedInsteadOfEvicted)
@@ -1391,9 +1666,10 @@ TEST_F(MmcMetaServiceHttpTest, DrainJob_MovesKeyAndQueryReturnsStats)
     const uint64_t totalBlobs = result.at("total_blobs").get<uint64_t>();
     EXPECT_GE(totalKeys, static_cast<uint64_t>(1));
     EXPECT_GE(totalBlobs, totalKeys); // A key, at least a copy of the source.
-    // Key-level results form a one-time division: subsumable + sskiped + failed + oom = = total_keys
+    // Each planned key contributes to exactly one final outcome.
     EXPECT_EQ(result.at("successful_keys").get<uint64_t>() + result.at("skipped_keys").get<uint64_t>() +
-                  result.at("failed_keys").get<uint64_t>() + result.at("oom_keys").get<uint64_t>(),
+                  result.at("failed_keys").get<uint64_t>() + result.at("oom_keys").get<uint64_t>() +
+                  result.at("evicted_keys").get<uint64_t>() + result.at("cancelled_keys").get<uint64_t>(),
               totalKeys);
     // blob level: the number of blobs successfully relocated does not exceed the number of planned moves (one task move one blob)
     EXPECT_LE(result.at("moved_blobs").get<uint64_t>(), totalBlobs);
@@ -1457,6 +1733,7 @@ TEST_F(MmcMetaServiceHttpTest, DrainRetriesOomBlobsInLruOrder)
         std::this_thread::sleep_for(std::chrono::milliseconds(kHttpWaitIntervalMs));
     }
     ASSERT_EQ(stats->status.load(), MmcDrainStats::DONE);
+    EXPECT_EQ(stats->evictedKeys.load(), 0U);    // Cold source and resident target were never moved.
     EXPECT_EQ(stats->successfulKeys.load(), 2U); // warm-source and preset HBM key
     EXPECT_EQ(stats->movedBlobs.load(), 2U);
     EXPECT_EQ(stats->skippedKeys.load(), 1U);
@@ -1467,6 +1744,50 @@ TEST_F(MmcMetaServiceHttpTest, DrainRetriesOomBlobsInLruOrder)
     EXPECT_EQ(metaManager_->ExistKey("warm-target"), MMC_OK);
     EXPECT_EQ(metaManager_->ExistKey("outside-1"), MMC_OK);
     EXPECT_EQ(metaManager_->ExistKey("outside-2"), MMC_OK);
+}
+
+// A fills the target, then the OOM retry for B evicts the copy of A just moved by this Drain.
+TEST_F(MmcMetaServiceHttpTest, DrainCountsMovedThenEvictedKey)
+{
+    constexpr uint32_t src = 1;
+    constexpr uint32_t dst = 2;
+    constexpr uint16_t highWatermark = 100;
+    constexpr uint64_t sizeA = SIZE_32K;
+    constexpr uint64_t sizeB = SIZE_32K / 2;
+    ASSERT_EQ(metaManager_->UpdateConfig(0, highWatermark, kHttpEvictThresholdLow), MMC_OK);
+    std::vector<std::pair<std::string, MmcMemBlobDesc>> blobMap;
+    ASSERT_EQ(metaManager_->Mount({{src, MEDIA_DRAM}, {dst, MEDIA_DRAM}}, {{0, kHttpSegmentCapacityBytes}, {0, sizeA}},
+                                  blobMap, {}),
+              MMC_OK);
+    // CollectDrainTasks groups keys in lexical order. One worker moves the older A first.
+    for (const auto &[key, bytes] : std::vector<std::pair<std::string, uint64_t>>{{"A", sizeA}, {"B", sizeB}}) {
+        const auto id = GenerateOperateId(src);
+        MmcMemMetaDesc desc;
+        ASSERT_EQ(metaManager_->Alloc(key, {bytes, 1, MEDIA_DRAM, {src}, ALLOC_FORCE_BY_RANK}, id, 0, desc), MMC_OK);
+        ASSERT_EQ(metaManager_->UpdateState(key, {src, MEDIA_DRAM}, MMC_WRITE_OK, id), MMC_OK);
+    }
+    auto client = MmcMakeRef<MetaNetClient>(metaServiceConfig_.discoveryURL, "drainTarget");
+    NetEngineOptions options;
+    options.name = "drainTarget";
+    options.threadCount = 2;
+    options.rankId = dst;
+    options.startListener = false;
+    options.tlsOption.tlsEnable = false;
+    client->RegisterRetryHandler(
+        nullptr, nullptr, [](const std::string &, const MmcMemBlobDesc &, const MmcMemBlobDesc &) { return MMC_OK; });
+    ASSERT_EQ(client->Start(options), MMC_OK);
+    ASSERT_EQ(client->Connect(metaServiceConfig_.discoveryURL), MMC_OK);
+
+    auto stats = std::make_shared<MmcDrainStats>();
+    ASSERT_EQ(metaManager_->Drain({dst}, {src}, 1, stats), MMC_OK);
+    EXPECT_EQ(stats->status.load(), MmcDrainStats::DONE);
+    EXPECT_EQ(stats->totalKeys.load(), 2U);
+    EXPECT_EQ(stats->successfulKeys.load(), 1U);
+    EXPECT_EQ(stats->evictedKeys.load(), 1U);
+    EXPECT_EQ(stats->movedBlobs.load(), 2U);
+    EXPECT_EQ(stats->movedBytes.load(), sizeA + sizeB);
+    EXPECT_NE(metaManager_->ExistKey("A"), MMC_OK);
+    EXPECT_EQ(metaManager_->ExistKey("B"), MMC_OK);
 }
 
 // The remaining rank is used when the target is omitted. When copies of both the source and the full target are leased, the re-test and two copies are retained.

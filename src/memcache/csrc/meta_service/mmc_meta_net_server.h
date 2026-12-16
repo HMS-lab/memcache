@@ -52,6 +52,8 @@ public:
     bool IsSameNode(uint32_t rankA, uint32_t rankB) const;
 
 private:
+    void RegisterRequestHandlers(const NetEnginePtr &server);
+
     std::string GetNodeIp(uint32_t rank) const;
 
     Result HandleNewLink(const NetLinkPtr &link);
@@ -61,6 +63,13 @@ private:
     Result HandleAlloc(const NetContextPtr &context);
 
     Result HandleBatchAlloc(const NetContextPtr &context);
+
+    /**
+     * @brief Decode, delegate to the metadata proxy, expand batch errors per key and send the response.
+     * @param context [in] Network context for request and response
+     * @return Decode error or result of sending the response
+     */
+    Result HandleBatchSoftPin(const NetContextPtr &context);
 
     Result HandleBmRegister(const NetContextPtr &context);
 

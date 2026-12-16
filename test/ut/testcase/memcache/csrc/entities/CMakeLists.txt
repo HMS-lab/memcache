@@ -1,5 +1,7 @@
 file(GLOB_RECURSE entities_src
         ${CMAKE_CURRENT_SOURCE_DIR}/test_lookup_map.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_meta_lease_manager.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/mmc_mem_obj_meta_wait_test.cpp
 )
 ADD_UNIT_TEST(test_entities
         FILES ${entities_src} ${TEST_SRC_PATHS}/ut_main.cpp

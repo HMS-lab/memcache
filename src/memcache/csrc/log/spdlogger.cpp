@@ -190,6 +190,13 @@ int SpdLogger::SetLogMinLevel(int minLevel)
     return -1;
 }
 
+void SpdLogger::Unregister()
+{
+    if (mSPDLogger != nullptr) {
+        spdlog::drop(mSPDLogger->name());
+    }
+}
+
 void SpdLogger::Flush(void)
 {
     if (mSPDLogger != nullptr) {

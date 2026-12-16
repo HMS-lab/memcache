@@ -16,7 +16,7 @@ This document lists the core environment variables for MemCache and their uses.
 |-----------|-------|------|
 | `MMC_META_CONFIG_PATH` | None (required) | Path to the MetaService configuration. Use the shared `mmc.conf` or your own separate MetaService file. MetaService requires this variable at startup. |
 | `MMC_LOCAL_CONFIG_PATH` | None (required) | Path to the LocalService configuration. Use the shared `mmc.conf` or your own separate LocalService file. LocalService reads it during initialization. |
-| `MMC_LOCAL_SERVICE_BACKEND_ID` | 无 | kv_event 后端标识（如 Pod IP）。配置项 `ock.mmc.local_service.backend_id` 为空时回退到此值。 |
+| `MMC_LOCAL_SERVICE_BACKEND_ID` | None | Backend ID for kv_event and node affinity, such as a pod IP. Use one stable ID across ranks on a storage node and distinct IDs across nodes. Used when `ock.mmc.local_service.backend_id` is empty. |
 | `MMC_LOCAL_SERVICE_NODE_LABEL` | None | The locally configured node_label is used for empty hours. Up to 63 bytes, the start of LocalService too long, failed. |
 | `MMC_LOCAL_SERVICE_ROLE` | `writer` | Node role: `writer` (P side, participates in write distribution) / `memory` (D side, provides memory only). Used when `ock.mmc.local_service.role` is not explicitly configured; meaningful only with `alloc_strategy = local_first`. |
 | `MMC_LOCAL_SERVICE_DRAM_SIZE` | None | Overrides `ock.mmc.local_service.dram.size`. For disaggregated deployments with a shared file, set it to `0` for inference and leave it unset for standalone LocalService. Accepted examples include `0`, `0GB`, and `600GB`. LocalService logs invalid values and falls back to the file’s setting. |

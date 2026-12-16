@@ -60,13 +60,11 @@ public:
      */
     Result Alloc(const AllocOptions &allocOpt, std::vector<MmcMemBlobPtr> &blobs)
     {
-        std::unordered_set<uint32_t> uniqueRanks(allocOpt.preferredRank_.begin(), allocOpt.preferredRank_.end());
         // ALLOC_LOCAL_FIRST: preferredRank_ contains candidate local ranks; numBlobs >= preferredRank_.size() is not
         // required.
         bool isLocalFirst = (allocOpt.flags_ & 0xFF) == ALLOC_LOCAL_FIRST;
-        if ((!isLocalFirst && allocOpt.numBlobs_ < allocOpt.preferredRank_.size()) ||
-            uniqueRanks.size() != allocOpt.preferredRank_.size()) {
-            MMC_LOG_ERROR("Invalid alloc option: " << allocOpt);
+        const bool isSession = (allocOpt.flags_ & 0xFFU) == ALLOC_SESSION_AFFINITY;
+        if (!HasValidPreferredRanks(allocOpt, isLocalFirst, isSession)) {
             return MMC_ERROR;
         }
 
@@ -75,102 +73,26 @@ public:
             allocReq.mediaType_ = static_cast<uint16_t>(GetTopLayerMediumType());
         }
         std::unordered_set<uint32_t> excludeRanks;
-        // ForceAssign does not receive extludeRans (see mMmcLocalityStrategy::ForceAssign) and can only be pre-rejected;
-        // The rest of the flag (ARRANGE/RANDOM/ LOCAL_FIRST) candidate filters were completed by extludeRanks inside InnerAlloc.
-        // You can't refuse here as a whole, otherwise a single candidate for the same node of LOCAL_FIRST will be killed by mistake.
-        if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
-            for (const auto rank : allocReq.preferredRank_) {
-                if (IsRankExcluded(rank, excludeRanks)) {
-                    // returns -3016 (short capacity) instead of MMC_ERROR:drain's workker retrying only -3016 for target,
-                    // "Target rank is automatically converted to another rank when it's marked as driving" during the migration.
-                    // Also block the window where the data is copied to rank, which is no longer moved by anyone.
-                    MMC_LOG_WARN("Alloc rejected: rank " << rank << " is draining, req: " << allocReq);
-                    return MMC_NOT_ENOUGH_MEMORY;
-                }
-            }
+        if (HasExcludedForcedRank(allocReq, excludeRanks)) {
+            return MMC_NOT_ENOUGH_MEMORY;
         }
-        globalAllocLock_.LockRead();
-        // ALLOC_LOCAL_FIRST: HandleAlloc has expanded preferredRank_ to all ranks on the same node.
-        if (isLocalFirst) {
-            auto ret = InnerAlloc(allocReq, blobs, excludeRanks);
-            if (ret == MMC_OK) {
-                globalAllocLock_.UnlockRead();
-                return ret;
-            }
-            // Allocation failed on every rank in the weighted target backendId (no space/rank offline); fall back to
-            // all ranks randomly.
-            // globalAllocLock_ is still read-locked here, and Free() -> Free(blob) calls LockRead() again.
-            // std::shared_mutex is not reentrant: a queued writer (Mount/Unmount) can deadlock with the second read
-            // lock.
-            // Unlock before freeing, then relock for fallback retry, consistent with other Free call sites in this
-            // file.
-            globalAllocLock_.UnlockRead();
-            Free(blobs);
+        if (isSession) {
             globalAllocLock_.LockRead();
-            excludeRanks.clear();
-            // Back to all ranks randomly avoids driving runk, otherwise the data will be written back to the source node during the drain
-            AllocOptions randomReq = allocReq;
-            randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
-            randomReq.preferredRank_.clear();
-            MmcMetaMetricManager::GetInstance().IncrementLocalFirstFallbackCounter();
-            MMC_LOG_WARN("ALLOC_LOCAL_FIRST: target backendId[" << allocReq.targetBackendId_ << "] alloc failed for "
-                                                                << "callerRank=" << allocReq.callerRank_
-                                                                << ", retry with ALLOC_RANDOM");
-            ret = InnerAlloc(randomReq, blobs, excludeRanks);
+            const auto ret = InnerAlloc(allocReq, blobs, excludeRanks);
             globalAllocLock_.UnlockRead();
             if (ret != MMC_OK) {
                 Free(blobs);
-                MMC_LOG_ERROR("Local first alloc failed, ret: " << ret << ", allocReq: " << allocReq);
             }
             return ret;
+        }
+        // For ALLOC_LOCAL_FIRST, HandleAlloc expanded preferredRank_ to all ranks on this node.
+        if (isLocalFirst) {
+            return AllocLocalFirst(allocReq, blobs, excludeRanks);
         }
         if (allocReq.preferredRank_.size() <= 1u) {
-            auto ret = InnerAlloc(allocReq, blobs, excludeRanks);
-            globalAllocLock_.UnlockRead();
-            if (ret != MMC_OK) {
-                Free(blobs);
-                if (ret == MMC_NOT_ENOUGH_MEMORY) {
-                    // Capacity failed (retryable): the caller retrys/replaces the target and cannot play ERRO here
-                    MMC_LOG_WARN("Simple alloc out of space, ret: " << ret << ", allocReq: " << allocReq);
-                } else {
-                    MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
-                }
-            }
-            return ret;
+            return AllocSingleCandidate(allocReq, blobs, excludeRanks);
         }
-        Result result{};
-        for (const uint32_t rank : allocReq.preferredRank_) {
-            AllocOptions tmpAllocReq = allocReq;
-            tmpAllocReq.preferredRank_ = {rank};
-            tmpAllocReq.numBlobs_ = 1u;
-            tmpAllocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
-            if ((result = InnerAlloc(tmpAllocReq, blobs, excludeRanks)) != MMC_OK) {
-                MMC_LOG_ERROR("Force alloc failed, result: " << result << ", allocReq: " << tmpAllocReq);
-                globalAllocLock_.UnlockRead();
-                Free(blobs);
-                return result;
-            }
-        }
-        excludeRanks.insert(allocReq.preferredRank_.begin(), allocReq.preferredRank_.end());
-        if (allocReq.numBlobs_ - allocReq.preferredRank_.size() > 0) {
-            AllocOptions tmpAllocReq = allocReq;
-            tmpAllocReq.numBlobs_ = allocReq.numBlobs_ - allocReq.preferredRank_.size();
-            tmpAllocReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
-            if ((result = InnerAlloc(tmpAllocReq, blobs, excludeRanks)) != MMC_OK) {
-                MMC_LOG_ERROR("Arrange alloc failed, result: " << result << ", allocReq: " << tmpAllocReq);
-                globalAllocLock_.UnlockRead();
-                Free(blobs);
-                return result;
-            }
-        }
-        globalAllocLock_.UnlockRead();
-        if (blobs.size() != allocReq.numBlobs_) {
-            MMC_LOG_ERROR("More alloc failed, " << allocReq << blobs);
-            Free(blobs);
-            return MMC_ERROR;
-        }
-        MMC_LOG_DEBUG("More alloc, " << allocReq << blobs);
-        return MMC_OK;
+        return AllocPreferredRanks(allocReq, blobs, excludeRanks);
     }
 
     void Free(std::vector<MmcMemBlobPtr> &blobs) noexcept
@@ -234,10 +156,15 @@ public:
         }
 
         MMC_LOG_INFO("GlobalAllocator Mount " << loc << " enableMaxValueMode:" << enableMaxValueMode);
-        enableMaxValueMode_.store(enableMaxValueMode, std::memory_order_relaxed);
         auto allocator = MmcBlobAllocator::Create(loc, localMemInitInfo, enableMaxValueMode, &maxAlignedSize_);
-        allocators_[loc] = allocator;
-        if (allocator != nullptr && static_cast<int>(loc.mediaType_) < MEDIA_NONE) {
+        if (allocator == nullptr) {
+            globalAllocLock_.UnlockWrite();
+            MMC_LOG_ERROR("Failed to create blob allocator, loc: " << loc);
+            return MMC_MALLOC_FAILED;
+        }
+        allocators_.emplace(loc, allocator);
+        enableMaxValueMode_.store(enableMaxValueMode, std::memory_order_relaxed);
+        if (static_cast<int>(loc.mediaType_) < MEDIA_NONE) {
             totalSize_[loc.mediaType_].fetch_add(allocator->GetUsageInfo().first, std::memory_order_relaxed);
         }
 
@@ -787,6 +714,127 @@ public:
     }
 
 private:
+    bool HasValidPreferredRanks(const AllocOptions &allocOpt, bool isLocalFirst, bool isSession) const
+    {
+        std::unordered_set<uint32_t> uniqueRanks(allocOpt.preferredRank_.begin(), allocOpt.preferredRank_.end());
+        if ((!isLocalFirst && !isSession && allocOpt.numBlobs_ < allocOpt.preferredRank_.size()) ||
+            uniqueRanks.size() != allocOpt.preferredRank_.size()) {
+            MMC_LOG_ERROR("Invalid alloc option: " << allocOpt);
+            return false;
+        }
+        return true;
+    }
+
+    Result AllocSingleCandidate(const AllocOptions &allocReq, std::vector<MmcMemBlobPtr> &blobs,
+                                std::unordered_set<uint32_t> &excludeRanks)
+    {
+        globalAllocLock_.LockRead();
+        auto ret = InnerAlloc(allocReq, blobs, excludeRanks);
+        globalAllocLock_.UnlockRead();
+        if (ret != MMC_OK) {
+            Free(blobs);
+            if (ret == MMC_NOT_ENOUGH_MEMORY) {
+                // Capacity failure is retryable. Avoid ERROR because callers can retry or change targets.
+                MMC_LOG_WARN("Simple alloc out of space, ret: " << ret << ", allocReq: " << allocReq);
+            } else {
+                MMC_LOG_ERROR("Simple alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+            }
+        }
+        return ret;
+    }
+
+    Result AllocPreferredRanks(const AllocOptions &allocReq, std::vector<MmcMemBlobPtr> &blobs,
+                               std::unordered_set<uint32_t> &excludeRanks)
+    {
+        globalAllocLock_.LockRead();
+        Result result{};
+        for (const uint32_t rank : allocReq.preferredRank_) {
+            AllocOptions tmpAllocReq = allocReq;
+            tmpAllocReq.preferredRank_ = {rank};
+            tmpAllocReq.numBlobs_ = 1u;
+            tmpAllocReq.flags_ = static_cast<uint32_t>(ALLOC_FORCE_BY_RANK);
+            if ((result = InnerAlloc(tmpAllocReq, blobs, excludeRanks)) != MMC_OK) {
+                MMC_LOG_ERROR("Force alloc failed, result: " << result << ", allocReq: " << tmpAllocReq);
+                globalAllocLock_.UnlockRead();
+                Free(blobs);
+                return result;
+            }
+        }
+        excludeRanks.insert(allocReq.preferredRank_.begin(), allocReq.preferredRank_.end());
+        if (allocReq.numBlobs_ - allocReq.preferredRank_.size() > 0) {
+            AllocOptions tmpAllocReq = allocReq;
+            tmpAllocReq.numBlobs_ = allocReq.numBlobs_ - allocReq.preferredRank_.size();
+            tmpAllocReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
+            if ((result = InnerAlloc(tmpAllocReq, blobs, excludeRanks)) != MMC_OK) {
+                MMC_LOG_ERROR("Arrange alloc failed, result: " << result << ", allocReq: " << tmpAllocReq);
+                globalAllocLock_.UnlockRead();
+                Free(blobs);
+                return result;
+            }
+        }
+        globalAllocLock_.UnlockRead();
+        if (blobs.size() != allocReq.numBlobs_) {
+            MMC_LOG_ERROR("More alloc failed, " << allocReq << blobs);
+            Free(blobs);
+            return MMC_ERROR;
+        }
+        MMC_LOG_DEBUG("More alloc, " << allocReq << blobs);
+        return MMC_OK;
+    }
+
+    Result AllocLocalFirst(const AllocOptions &allocReq, std::vector<MmcMemBlobPtr> &blobs,
+                           std::unordered_set<uint32_t> &excludeRanks)
+    {
+        globalAllocLock_.LockRead();
+        auto ret = InnerAlloc(allocReq, blobs, excludeRanks);
+        if (ret == MMC_OK) {
+            globalAllocLock_.UnlockRead();
+            return ret;
+        }
+        // If all ranks on the weighted backend lack space or go offline, retry randomly across ranks.
+        // We hold globalAllocLock_ for reading and Free() calls Free(blob), which takes LockRead() again.
+        // A queued Mount/Unmount writer can deadlock recursive reads on nonrecursive std::shared_mutex.
+        // Unlock before freeing and reacquire for fallback, as at other Free call sites.
+        globalAllocLock_.UnlockRead();
+        Free(blobs);
+        globalAllocLock_.LockRead();
+        excludeRanks.clear();
+        // Exclude draining ranks even on random fallback to avoid writing back to the source.
+        AllocOptions randomReq = allocReq;
+        randomReq.flags_ = static_cast<uint32_t>(ALLOC_RANDOM);
+        randomReq.preferredRank_.clear();
+        MmcMetaMetricManager::GetInstance().IncrementLocalFirstFallbackCounter();
+        MMC_LOG_WARN("ALLOC_LOCAL_FIRST: target backendId[" << allocReq.targetBackendId_ << "] alloc failed for "
+                                                            << "callerRank=" << allocReq.callerRank_
+                                                            << ", retry with ALLOC_RANDOM");
+        ret = InnerAlloc(randomReq, blobs, excludeRanks);
+        globalAllocLock_.UnlockRead();
+        if (ret != MMC_OK) {
+            Free(blobs);
+            MMC_LOG_ERROR("Local first alloc failed, ret: " << ret << ", allocReq: " << allocReq);
+        }
+        return ret;
+    }
+
+    bool HasExcludedForcedRank(const AllocOptions &allocReq, const std::unordered_set<uint32_t> &excludeRanks)
+    {
+        // MmcLocalityStrategy::ForceAssign lacks excludeRanks, so reject excluded targets here.
+        // InnerAlloc filters ARRANGE, RANDOM and LOCAL_FIRST candidates using excludeRanks.
+        // Rejecting a whole request here would lose good local ranks when only one is draining.
+        if ((allocReq.flags_ & 0xFF) == ALLOC_FORCE_BY_RANK && !allocReq.preferredRank_.empty()) {
+            for (const auto rank : allocReq.preferredRank_) {
+                if (IsRankExcluded(rank, excludeRanks)) {
+                    // Drain workers change targets only for capacity error -3016. Return it instead of MMC_ERROR
+                    // so another drain marking the destination mid-migration redirects the copy
+                    // and prevents stranded data on a draining rank.
+                    MMC_LOG_WARN("Alloc rejected: rank " << rank << " is draining, req: " << allocReq);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static bool IsRankFlagSet(const std::vector<std::atomic<bool>> &flags, uint32_t rank)
     {
         return rank < flags.size() && flags[rank].load(std::memory_order_acquire);
@@ -852,9 +900,10 @@ private:
                                                         unavailableFlags_);
                 break;
 
+            case ALLOC_SESSION_AFFINITY:
             case ALLOC_LOCAL_FIRST:
-                ret = MmcLocalityStrategy::LocalFirstAssign(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
-                                                            unavailableFlags_);
+                ret = MmcLocalityStrategy::AssignByRankOrder(allocators_, allocReq, blobs, excludeRanks, drainingFlags_,
+                                                             unavailableFlags_);
                 break;
 
             default:

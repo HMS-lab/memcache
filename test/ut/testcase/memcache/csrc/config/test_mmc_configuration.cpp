@@ -95,9 +95,8 @@ TEST_F(TestMmcConfiguration, NodeLabelBoundaries)
     EXPECT_FALSE(clientConfig.SetWithTypeAutoConvert(key, std::string("a\0b", 3)));
 }
 
-// (a) Discrepancies for independent deployment start-up: agreement to automatically fill host_shm prefix (LocalService consistent with Clarent 's side);
-// Visible configuration host_shm:xx or in_process maintains the original protocol.
-TEST_F(TestMmcConfiguration, StandaloneDeploymentPrefixedProtocol)
+// Standalone passes deployment mode separately and preserves protocol. MemFabric derives host_shm routing.
+TEST_F(TestMmcConfiguration, StandaloneDeploymentKeepsProtocol)
 {
     auto config = CreateLocalConfigWithCurrentDefaults();
     SafeCopy("device_rdma", config.protocol, sizeof(config.protocol));
@@ -107,11 +106,12 @@ TEST_F(TestMmcConfiguration, StandaloneDeploymentPrefixedProtocol)
     ASSERT_TRUE(clientConfig.Setup(&config));
     mmc_local_service_config_t serviceConfig{};
     clientConfig.GetLocalServiceConfig(serviceConfig);
-    EXPECT_STREQ(serviceConfig.dataOpType, "host_shm:device_rdma");
+    EXPECT_STREQ(serviceConfig.dataOpType, "device_rdma");
+    EXPECT_STREQ(serviceConfig.deploymentMode, "standalone");
 
     mmc_client_config_t clientConfigRes{};
     clientConfig.GetClientConfig(clientConfigRes);
-    EXPECT_STREQ(clientConfigRes.dataOpType, "host_shm:device_rdma");
+    EXPECT_STREQ(clientConfigRes.dataOpType, "device_rdma");
 
     auto explicitConfig = CreateLocalConfigWithCurrentDefaults();
     SafeCopy("host_shm:device_rdma", explicitConfig.protocol, sizeof(explicitConfig.protocol));
@@ -129,6 +129,7 @@ TEST_F(TestMmcConfiguration, StandaloneDeploymentPrefixedProtocol)
     mmc_local_service_config_t inProcessServiceConfig{};
     inProcessClientConfig.GetLocalServiceConfig(inProcessServiceConfig);
     EXPECT_STREQ(inProcessServiceConfig.dataOpType, "device_rdma");
+    EXPECT_STREQ(inProcessServiceConfig.deploymentMode, "in_process");
 }
 
 TEST_F(TestMmcConfiguration, ValidateTLSConfigTest)
@@ -411,26 +412,50 @@ TEST_F(TestMmcConfiguration, SmemBmProtocolAndRoleFlagsTest)
     EXPECT_FALSE(protocolValidator->Validate("::"));
 
     uint32_t flags = 0;
-    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma", 2U * 1024U * 1024U, 0, flags), MMC_OK);
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma", 2U * 1024U * 1024U, 0, flags, false), MMC_OK);
+    EXPECT_EQ(flags, 0U);
+
+    flags = 0;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma:device_urma", 0, 0, flags, false), MMC_OK);
+    EXPECT_EQ(flags, 0U);
+
+    flags = 0;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 2U * 1024U * 1024U, 0, flags, true), MMC_OK);
     EXPECT_EQ(flags, SMEM_BM_FLAG_MULTI_NPU_PROVIDER);
 
     flags = 0;
-    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma:device_urma", 0, 0, flags), MMC_OK);
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 0, 0, flags, true), MMC_OK);
     EXPECT_EQ(flags, SMEM_BM_FLAG_CREATE_FOR_PROXY);
 
+    flags = 0;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 2U * 1024U * 1024U, 0, flags, false), MMC_OK);
+    EXPECT_EQ(flags, 0U);
+
+    flags = 0;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_rdma", 0, 0, flags, true), MMC_OK);
+    EXPECT_EQ(flags, SMEM_BM_FLAG_CREATE_FOR_PROXY);
+
+    flags = 0;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_rdma", 2U * 1024U * 1024U, 0, flags, false), MMC_OK);
+    EXPECT_EQ(flags, 0U);
+
     flags = SMEM_BM_FLAG_MULTI_NPU_PROVIDER | SMEM_BM_FLAG_CREATE_FOR_PROXY;
-    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma", 2U * 1024U * 1024U, 0, flags),
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 2U * 1024U * 1024U, 0, flags, true),
               MMC_INVALID_PARAM);
 
     flags = SMEM_BM_FLAG_MULTI_NPU_PROVIDER;
-    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("host_shm:device_rdma", 0, 0, flags), MMC_INVALID_PARAM);
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 0, 0, flags, false), MMC_INVALID_PARAM);
+
+    flags = SMEM_BM_FLAG_MULTI_NPU_PROVIDER;
+    EXPECT_EQ(MmcSmemBmHelper::ResolveSmemBmFlags("device_rdma", 0, 0, flags, true), MMC_INVALID_PARAM);
 
     mmc_local_service_config_t config{};
     config.logLevel = INFO_LEVEL;
     config.accTlsConfig.tlsEnable = false;
     config.hcomTlsConfig.tlsEnable = false;
     config.configStoreTlsConfig.tlsEnable = false;
-    SafeCopy("host_shm:device_rdma", config.dataOpType, PROTOCOL_SIZE);
+    SafeCopy("device_rdma", config.dataOpType, PROTOCOL_SIZE);
+    SafeCopy("standalone", config.deploymentMode, PROTOCOL_SIZE);
     config.localDRAMSize = 2U * 1024U * 1024U;
     config.localMaxDRAMSize = 2U * 1024U * 1024U;
     config.localHBMSize = 2U * 1024U * 1024U;
@@ -742,12 +767,11 @@ TEST_F(TestMmcConfiguration, LogOutputTargetEnumConversionTest)
     metaConfig.GetMetaServiceConfig(config3);
     ASSERT_EQ(config3.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
 
-    // Default value (not explicitly set) should be "file" -> 1
     MetaServiceConfig defaultConfig;
     defaultConfig.LoadDefault();
     mmc_meta_service_config_t config4{};
     defaultConfig.GetMetaServiceConfig(config4);
-    ASSERT_EQ(config4.logOutputTarget, LOG_OUTPUT_TARGET_FILE);
+    ASSERT_EQ(config4.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
 
     // Case insensitivity: "SCREEN" and "Both" should work
     metaConfig.Set(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.first, std::string("SCREEN"));
@@ -1054,6 +1078,103 @@ TEST_F(TestMmcConfiguration, ClientConfigValidatesMetaServiceItems)
     EXPECT_TRUE(clientConfig.IsConfigured("ock.mmc.meta_service.metrics_url"));
     EXPECT_TRUE(clientConfig.ValidateConf().empty());
     std::remove(filePath.c_str());
+}
+
+// Meta, Local and Client should default to both stdout and files under a shared log root.
+TEST_F(TestMmcConfiguration, LogDefaultsByProcess)
+{
+    MetaServiceConfig meta;
+    ClientConfig client;
+    meta.LoadDefault();
+    client.LoadDefault();
+    mmc_meta_service_config_t metaOptions{};
+    mmc_local_service_config_t localOptions{};
+    meta.GetMetaServiceConfig(metaOptions);
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(metaOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_STREQ(localOptions.logPath, "/var/log/memcache_hybrid");
+    EXPECT_STREQ(localOptions.logPath, metaOptions.logPath);
+    EXPECT_EQ(localOptions.logRotationFileSize, ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE.second * MB_NUM);
+    EXPECT_EQ(localOptions.logRotationFileCount, ConfConstant::OCK_MMC_LOG_ROTATION_FILE_COUNT.second);
+
+    client.Set(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.first, std::string("Screen"));
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_SCREEN);
+}
+
+// Reject a dangling symlink as the shared log root.
+TEST_F(TestMmcConfiguration, LogRootRejectsDanglingSymlink)
+{
+    char root[] = "/tmp/mmc_log_root_XXXXXX";
+    ASSERT_NE(mkdtemp(root), nullptr);
+    const std::string path = std::string(root) + "/missing";
+    EXPECT_EQ(Configuration::ValidateLogPathConfig(path), MMC_OK);
+    ASSERT_EQ(symlink("missing_target", path.c_str()), 0);
+    EXPECT_NE(Configuration::ValidateLogPathConfig(path), MMC_OK);
+    unlink(path.c_str());
+    rmdir(root);
+}
+
+// Both processes should resolve explicit targets, relative directories and rotation settings identically.
+TEST_F(TestMmcConfiguration, SharedLogSettings)
+{
+    const auto path = WriteSharedConfigFile(std::string(SHARED_CONFIG_CONTENT) +
+                                            "ock.mmc.log_path=mmc_data\nock.mmc.log_output_target=both\n"
+                                            "ock.mmc.log_rotation_file_size=4\nock.mmc.log_rotation_file_count=3\n");
+    MetaServiceConfig meta;
+    ClientConfig client;
+    ASSERT_TRUE(meta.LoadFromFile(path));
+    ASSERT_TRUE(client.LoadFromFile(path));
+    std::remove(path.c_str());
+    ASSERT_TRUE(meta.ValidateConf().empty());
+    ASSERT_TRUE(client.ValidateConf().empty());
+    mmc_meta_service_config_t metaOptions{};
+    mmc_local_service_config_t localOptions{};
+    meta.GetMetaServiceConfig(metaOptions);
+    client.GetLocalServiceConfig(localOptions);
+    EXPECT_EQ(localOptions.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
+    EXPECT_EQ(localOptions.logOutputTarget, metaOptions.logOutputTarget);
+    EXPECT_STREQ(localOptions.logPath, metaOptions.logPath);
+    EXPECT_EQ(localOptions.logPath[0], '/');
+    const std::string resolved(localOptions.logPath);
+    const std::string suffix = "/mmc_data";
+    ASSERT_GE(resolved.size(), suffix.size());
+    EXPECT_EQ(resolved.substr(resolved.size() - suffix.size()), suffix);
+    EXPECT_EQ(localOptions.logRotationFileSize, 4 * MB_NUM);
+    EXPECT_EQ(localOptions.logRotationFileCount, 3);
+    EXPECT_EQ(localOptions.logRotationFileSize, metaOptions.logRotationFileSize);
+    EXPECT_EQ(localOptions.logRotationFileCount, metaOptions.logRotationFileCount);
+}
+
+// Programmatic file output should pass path, rotation size and count to the local service.
+TEST_F(TestMmcConfiguration, SetupLocalLogOptions)
+{
+    auto options = CreateLocalConfigWithCurrentDefaults();
+    SafeCopy("/data/mmc", options.log_path, sizeof(options.log_path));
+    SafeCopy("file", options.log_output_target, sizeof(options.log_output_target));
+    options.log_rotation_file_size = 2;
+    options.log_rotation_file_count = 7;
+    ClientConfig client;
+    ASSERT_TRUE(client.Setup(&options));
+    ASSERT_TRUE(client.ValidateConf().empty());
+    mmc_local_service_config_t local{};
+    client.GetLocalServiceConfig(local);
+    EXPECT_EQ(local.logOutputTarget, LOG_OUTPUT_TARGET_FILE);
+    EXPECT_STREQ(local.logPath, options.log_path);
+    EXPECT_EQ(local.logRotationFileSize, options.log_rotation_file_size * MB_NUM);
+    EXPECT_EQ(local.logRotationFileCount, options.log_rotation_file_count);
+}
+
+// Both processes should reject the removed separate trace directory option.
+TEST_F(TestMmcConfiguration, RejectSeparatePtracerPath)
+{
+    const auto path = WriteSharedConfigFile(std::string(SHARED_CONFIG_CONTENT) + "ock.mmc.ptracer_path=/data/trace\n");
+    MetaServiceConfig meta;
+    ClientConfig client;
+    EXPECT_FALSE(meta.LoadFromFile(path));
+    EXPECT_FALSE(client.LoadFromFile(path));
+    std::remove(path.c_str());
 }
 
 // scene: Unknown configuration items (e.g. spelling errors) that do not belong to any component appear in the shared configuration file.

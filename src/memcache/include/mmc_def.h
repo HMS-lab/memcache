@@ -12,6 +12,8 @@
 #ifndef __MEMFABRIC_MMC_DEF_H__
 #define __MEMFABRIC_MMC_DEF_H__
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define DISCOVERY_URL_SIZE               1024
@@ -148,7 +150,12 @@ typedef struct {
     char tag[MMC_TAG_SIZE];
     bool reserved; // Retains the local service configuration layout.
     // Add at the end: avoid damaging existing initialization
-    char nodeLabel[PROTOCOL_SIZE]; // Node label for drain (one label may cover several ranks)
+    char nodeLabel[PROTOCOL_SIZE];      // Node label for drain (one label may cover several ranks)
+    char deploymentMode[PROTOCOL_SIZE]; // Deployment mode: "in_process"(default), "standalone"
+    char logPath[PATH_MAX_SIZE];
+    int32_t logRotationFileSize; // bytes
+    int32_t logRotationFileCount;
+    int32_t logOutputTarget; // 0=screen, 1=file, 2=both
 } mmc_local_service_config_t;
 
 typedef struct {
@@ -179,28 +186,34 @@ typedef struct {
     uint64_t len;
 } mmc_buffer;
 
-enum affinity_policy : int {
-    NATIVE_AFFINITY = 0,
-};
+typedef enum affinity_policy
+#ifdef __cplusplus
+    : int
+#endif
+{ NATIVE_AFFINITY = 0,
+} affinity_policy;
 
 #define MAX_BLOB_COPIES 8
 
-constexpr uint32_t GET_KEY_INFO_FOR_LAYER_WISE = 1;
-constexpr uint32_t GET_DATA_FOR_LAYER_WISE = 1;
-constexpr uint32_t MMC_REMOVE_FLAG_LAZY = 1U << 0; /* Lazy deletion: mark for priority natural eviction in first-marked FIFO order. */
-/* Retain SSD replica: release only memory; demote key to SSD-only without deleting SSD data or metadata. */
-/* With LAZY also set: lazy-delete memory; eviction releases only memory and always retains the SSD replica. */
-constexpr uint32_t MMC_REMOVE_FLAG_KEEP_SSD = 1U << 1;
+#define GET_KEY_INFO_FOR_LAYER_WISE 1U
+#define GET_DATA_FOR_LAYER_WISE     1U
+#define MMC_REMOVE_FLAG_LAZY        (1U << 0) /* Lazy removal prioritizes natural eviction in FIFO order of first marking. */
+/* Immediate KEEP_SSD releases memory only, retaining SSD data and metadata. */
+/* With LAZY use normal memory eviction. Retain SSD only for immediate fallback such as SSD-only. */
+#define MMC_REMOVE_FLAG_KEEP_SSD (1U << 1)
 
 typedef struct {
     uint16_t mediaType;
     affinity_policy policy;
     uint16_t replicaNum; // Less than or equal to MAX_BLOB_COPIES=8
     int32_t preferredLocalServiceIDs[MAX_BLOB_COPIES];
+    const char *const *sessionIds; // Optional array of one C string per key, at most 128 bytes each.
+    size_t sessionIdCount;         // 0 if sessionIds is NULL, otherwise the number of keys.
 } mmc_put_options;
 
 typedef struct {
     uint64_t size;
+    /* Deprecated. Always zero for binary layout compatibility. Remove next major version. */
     uint16_t prot;
     uint8_t numBlobs;
     bool valid;

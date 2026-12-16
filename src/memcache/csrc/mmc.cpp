@@ -27,6 +27,7 @@
 #include "mmc_types.h"
 #include "mmc_meta_manager.h"
 #include "mmc_periodic_task.h"
+#include "spdlogger4c.h"
 
 using namespace ock::mmc;
 static mmc_local_service_t g_localService;
@@ -34,7 +35,7 @@ static mmc_local_service_t g_localService;
 static std::mutex gMmcMutex;
 static bool g_mmcSetup = false;
 static bool mmcInit = false;
-static ClientConfig g_clientConfig{};
+static mmc_client_config_t g_clientConfig{};
 static mmc_local_service_config_t g_localServiceConfig{};
 
 // Process-wide config file polling: reloads hot-reloadable settings (log_level and client
@@ -71,10 +72,10 @@ mmc_meta_service_config_t create_default_meta_config()
     SafeCopy("http://127.0.0.1:8000", config.httpURL, sizeof(config.httpURL));
     config.haEnable = false;
     config.logLevel = INFO_LEVEL;
-    SafeCopy("/var/log/memcache_hybrid", config.logPath, sizeof(config.logPath));
-    config.logRotationFileSize = 20 * MB_NUM;
-    config.logRotationFileCount = 50;
-    config.logOutputTarget = LOG_OUTPUT_TARGET_FILE;
+    SafeCopy(ConfConstant::OCK_MMC_LOG_PATH.second, config.logPath, sizeof(config.logPath));
+    config.logRotationFileSize = ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE.second * MB_NUM;
+    config.logRotationFileCount = ConfConstant::OCK_MMC_LOG_ROTATION_FILE_COUNT.second;
+    config.logOutputTarget = ParseLogOutputTarget(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.second);
     config.evictThresholdHigh = 90U;
     config.evictThresholdLow = 80U;
     config.defragEvictThreshold = static_cast<uint16_t>(ConfConstant::OKC_MMC_DEFRAG_EVICT_THRESHOLD.second);
@@ -167,7 +168,11 @@ local_config create_default_local_config()
     // Leave empty by default: the configuration layer (ock.mmc.local_service.role) supplies the actual writer default.
     // Otherwise a Python writer default would silently override memory from a configuration file/environment variable.
     SafeCopy("", cfg.role, sizeof(cfg.role));
-    SafeCopy("info", cfg.log_level, sizeof(cfg.log_level));
+    SafeCopy(ConfConstant::OCK_MMC_LOG_LEVEL.second, cfg.log_level, sizeof(cfg.log_level));
+    SafeCopy(ConfConstant::OCK_MMC_LOG_PATH.second, cfg.log_path, sizeof(cfg.log_path));
+    SafeCopy(ConfConstant::OCK_MMC_LOG_OUTPUT_TARGET.second, cfg.log_output_target, sizeof(cfg.log_output_target));
+    cfg.log_rotation_file_size = ConfConstant::OCK_MMC_LOG_ROTATION_FILE_SIZE.second;
+    cfg.log_rotation_file_count = ConfConstant::OCK_MMC_LOG_ROTATION_FILE_COUNT.second;
     cfg.world_size = 256UL;
     SafeCopy("host_rdma", cfg.protocol, sizeof(cfg.protocol));
     SafeCopy("tcp://127.0.0.1:7000", cfg.hcom_url, sizeof(cfg.hcom_url));
@@ -189,32 +194,8 @@ local_config create_default_local_config()
     return cfg;
 }
 
-std::string local_config_to_string(const local_config &config)
+static void AppendLocalTlsConfig(std::ostringstream &oss, const local_config &config)
 {
-    std::ostringstream oss;
-    oss << "LocalConfig {\n";
-    oss << "  meta_service_url: " << config.meta_service_url << "\n";
-    oss << "  config_store_url: " << config.config_store_url << "\n";
-    oss << "  backend_id: " << config.backend_id << "\n";
-    const std::string nodeLabel(config.node_label, strnlen(config.node_label, sizeof(config.node_label)));
-    oss << "  node_label: " << nodeLabel << "\n";
-    oss << "  deployment_mode: " << config.deployment_mode << "\n";
-    oss << "  role: " << config.role << "\n";
-    oss << "  log_level: " << config.log_level << "\n";
-    oss << "  world_size: " << config.world_size << "\n";
-    oss << "  protocol: " << config.protocol << "\n";
-    oss << "  tag: " << config.tag << "\n";
-    oss << "  hcom_url: " << config.hcom_url << "\n";
-    oss << "  dram_size: " << config.dram_size << "\n";
-    oss << "  hbm_size: " << config.hbm_size << "\n";
-    oss << "  max_dram_size: " << config.max_dram_size << "\n";
-    oss << "  max_hbm_size: " << config.max_hbm_size << "\n";
-    oss << "  client_retry_milliseconds: " << config.client_retry_milliseconds << "\n";
-    oss << "  client_timeout_seconds: " << config.client_timeout_seconds << "\n";
-    oss << "  read_thread_pool_size: " << config.read_thread_pool_size << "\n";
-    oss << "  write_thread_pool_size: " << config.write_thread_pool_size << "\n";
-    oss << "  aggregate_io: " << (config.aggregate_io ? "true" : "false") << "\n";
-    oss << "  aggregate_num: " << config.aggregate_num << "\n";
     oss << "  tls_enable: " << (config.tls_enable ? "true" : "false") << "\n";
     oss << "  tls_ca_path: " << config.tls_ca_path << "\n";
     oss << "  tls_ca_crl_path: " << config.tls_ca_crl_path << "\n";
@@ -238,6 +219,39 @@ std::string local_config_to_string(const local_config &config)
     oss << "  hcom_tls_key_path: " << config.hcom_tls_key_path << "\n";
     oss << "  hcom_tls_key_pass_path: " << config.hcom_tls_key_pass_path << "\n";
     oss << "  hcom_tls_decrypter_path: " << config.hcom_tls_decrypter_path << "\n";
+}
+
+std::string local_config_to_string(const local_config &config)
+{
+    std::ostringstream oss;
+    oss << "LocalConfig {\n";
+    oss << "  meta_service_url: " << config.meta_service_url << "\n";
+    oss << "  config_store_url: " << config.config_store_url << "\n";
+    oss << "  backend_id: " << config.backend_id << "\n";
+    const std::string nodeLabel(config.node_label, strnlen(config.node_label, sizeof(config.node_label)));
+    oss << "  node_label: " << nodeLabel << "\n";
+    oss << "  deployment_mode: " << config.deployment_mode << "\n";
+    oss << "  role: " << config.role << "\n";
+    oss << "  log_level: " << config.log_level << "\n";
+    oss << "  log_path: " << config.log_path << "\n";
+    oss << "  log_output_target: " << config.log_output_target << "\n";
+    oss << "  log_rotation_file_size: " << config.log_rotation_file_size << "\n";
+    oss << "  log_rotation_file_count: " << config.log_rotation_file_count << "\n";
+    oss << "  world_size: " << config.world_size << "\n";
+    oss << "  protocol: " << config.protocol << "\n";
+    oss << "  tag: " << config.tag << "\n";
+    oss << "  hcom_url: " << config.hcom_url << "\n";
+    oss << "  dram_size: " << config.dram_size << "\n";
+    oss << "  hbm_size: " << config.hbm_size << "\n";
+    oss << "  max_dram_size: " << config.max_dram_size << "\n";
+    oss << "  max_hbm_size: " << config.max_hbm_size << "\n";
+    oss << "  client_retry_milliseconds: " << config.client_retry_milliseconds << "\n";
+    oss << "  client_timeout_seconds: " << config.client_timeout_seconds << "\n";
+    oss << "  read_thread_pool_size: " << config.read_thread_pool_size << "\n";
+    oss << "  write_thread_pool_size: " << config.write_thread_pool_size << "\n";
+    oss << "  aggregate_io: " << (config.aggregate_io ? "true" : "false") << "\n";
+    oss << "  aggregate_num: " << config.aggregate_num << "\n";
+    AppendLocalTlsConfig(oss, config);
     oss << "  dynamic_config_enable: " << (config.dynamic_config_enable ? "true" : "false") << "\n";
     oss << "  dynamic_config_interval: " << config.dynamic_config_interval << "\n";
     oss << "}";
@@ -246,12 +260,13 @@ std::string local_config_to_string(const local_config &config)
 
 static int32_t LoadAndValidateConfig(const local_config *config)
 {
-    if (!g_clientConfig.Setup(config)) {
+    ClientConfig settings;
+    if (!settings.Setup(config)) {
         MMC_LOG_ERROR("Failed to setup config");
         return MMC_ERROR;
     }
 
-    const std::vector<std::string> validationError = g_clientConfig.ValidateConf();
+    const std::vector<std::string> validationError = settings.ValidateConf();
     if (!validationError.empty()) {
         MMC_LOG_ERROR("Wrong configuration because of following mistakes:");
         for (auto &item : validationError) {
@@ -260,8 +275,8 @@ static int32_t LoadAndValidateConfig(const local_config *config)
         return MMC_INVALID_PARAM;
     }
 
-    g_localServiceConfig.flags = 0;
-    g_clientConfig.GetLocalServiceConfig(g_localServiceConfig);
+    g_localServiceConfig = {};
+    settings.GetLocalServiceConfig(g_localServiceConfig);
     // Python API override: if role is explicitly set in local_config, use it
     if (config->role[0] != '\0' && std::string(config->role) != std::string(g_localServiceConfig.role)) {
         SafeCopy(config->role, g_localServiceConfig.role, PROTOCOL_SIZE);
@@ -274,22 +289,21 @@ static int32_t LoadAndValidateConfig(const local_config *config)
     if (config->config_path[0] != '\0') {
         SafeCopy(config->config_path, g_localServiceConfig.configFilePath, PATH_MAX_SIZE);
     }
-    if (g_clientConfig.ValidateLocalServiceConfig(g_localServiceConfig) != MMC_OK) {
+    if (ClientConfig::ValidateLocalServiceConfig(g_localServiceConfig) != MMC_OK) {
         MMC_LOG_ERROR("Invalid local service config");
         return MMC_INVALID_PARAM;
     }
 
     MMC_RETURN_ERROR(MmcOutLogger::Instance().SetLogLevel(static_cast<LogLevel>(g_localServiceConfig.logLevel)),
                      "failed to set log level " << g_localServiceConfig.logLevel);
-    if (g_localServiceConfig.logFunc != nullptr) {
-        MmcOutLogger::Instance().SetExternalLogFunction(g_localServiceConfig.logFunc);
-    }
+    g_clientConfig = {};
+    settings.GetClientConfig(g_clientConfig);
 
     // Record the fixed baseline (initialized config values + built-in defaults)
     // for non-hot-reloadable change reporting.
-    SetNonHotReloadableBaseline(g_clientConfig.GetAllItems());
+    SetNonHotReloadableBaseline(settings.GetAllItems());
     // Skip peer-component settings during hot reload to avoid spurious warnings.
-    SetIgnoredConfPrefixes(g_clientConfig.GetIgnoredConfPrefixes());
+    SetIgnoredConfPrefixes(settings.GetIgnoredConfPrefixes());
     return MMC_OK;
 }
 
@@ -344,16 +358,20 @@ MMC_API int32_t mmc_init(const mmc_init_config *config)
     if (config->initBm) {
         g_localService = mmcs_local_service_start(&g_localServiceConfig);
         MMC_VALIDATE_RETURN(g_localService != nullptr, "failed to create or start local service", MMC_ERROR);
+    } else {
+        MMC_RETURN_ERROR(InitClientLogger(g_localServiceConfig), "Failed to initialize client logging");
     }
 
     // 3. init client sdk
-    mmc_client_config_t clientConfig{};
-    g_clientConfig.GetClientConfig(clientConfig);
-    auto ret = mmcc_init(&clientConfig);
+    g_clientConfig.logFunc = MmcOutLogger::Instance().GetLogExtraFunc();
+    auto ret = mmcc_init(&g_clientConfig);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("mmcc init failed, ret:" << ret);
-        mmcs_local_service_stop(g_localService);
-        g_localService = nullptr;
+        if (g_localService != nullptr) {
+            mmcs_local_service_stop(g_localService);
+            g_localService = nullptr;
+        }
+        CloseLocalLogger();
         return ret;
     }
     mmcInit = true;
@@ -366,7 +384,7 @@ MMC_API int32_t mmc_set_extern_logger(void (*func)(int level, const char *msg))
     if (func == nullptr) {
         return MMC_INVALID_PARAM;
     }
-    ock::mmc::MmcOutLogger::Instance().SetExternalLogFunction(func);
+    ock::mmc::MmcOutLogger::Instance().SetExternalLogFunction(func, true);
     return MMC_OK;
 }
 
@@ -394,6 +412,7 @@ MMC_API void mmc_uninit()
         g_localService = nullptr;
     }
     mmcc_uninit();
+    CloseLocalLogger();
     g_mmcSetup = false;
     mmcInit = false;
 }

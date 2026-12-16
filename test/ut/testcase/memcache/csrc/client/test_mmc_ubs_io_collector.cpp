@@ -61,6 +61,21 @@ TEST_F(TestMmcUbsIoCollector, CollectReturnsAllZerosWhenProxyUnstarted)
     EXPECT_EQ(snap.ubsIo.perDiskCount, 999U);
 }
 
+// A mock disk without SMART data should replace stale snapshot readings with absent status.
+TEST_F(TestMmcUbsIoCollector, CollectClearsMissingDiskHealth)
+{
+    UbsIoCollector collector;
+    ClientMetricSnapshot snap;
+    auto &health = snap.ubsIo.perDisk[0].health;
+    health.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    health.alarmFlags = UBSIO_DISK_ALARM_ENDURANCE_WARNING;
+    collector.Collect(snap);
+
+    ASSERT_EQ(snap.ubsIo.perDiskCount, 1U);
+    EXPECT_EQ(health.sampleStatus, UBSIO_DISK_HEALTH_ABSENT);
+    EXPECT_EQ(health.alarmFlags, 0U);
+}
+
 TEST_F(TestMmcUbsIoCollector, ResetIsNoop)
 {
     UbsIoCollector collector;

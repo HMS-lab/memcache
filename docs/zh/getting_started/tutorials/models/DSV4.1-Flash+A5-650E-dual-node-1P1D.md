@@ -320,7 +320,7 @@ if __name__ == "__main__":
 
 ### Prepare to deploy scripts run_dp_template.sh
 
-> `nic_name`, `local_ip`, `MODEL_PATH` of two scripts need to be changed to the actual environment: `nic_name` uses `ifconfig` to query the actual NIC name, `local_ip` to fill in the actual IP (P node for example `100.100.135.84`, D for example for `100.100.135.85`), `MODEL_PATH` for the actual weighting directory. These values directly affect the initialization of HCCL/Gloo, and the copying of the illustrative values will result in failure to start or connection overtime.
+> In both scripts, find `nic_name` with `ifconfig`, set `local_ip` to the node IP (`<P_node_ip>` for P or `<D_node_ip>` for D), and set `MODEL_PATH` to the weights directory. Copying example values can break HCCL/Gloo initialization or cause connection timeouts.
 >
 > <span style="color:red">**High-speed NICs must be used: `nic_name` must fill high-speed NICs (such as Bond0, Data0 etc.) that carry data surface communications between nodes, `local_ip` must fill the IPs on the high-speed NIC; access to IPs for management cards (BMCs/outputs, management floors) is strictly prohibited. P/D nodes need to be selected in a consistent manner, otherwise they will lead to bandwidth deficiencies, reduced performance and even failure of communication.**</span>
 
@@ -340,7 +340,7 @@ Creates an example of the P-node vllm deployment script to save as `/data/32.0rc
 
 # Replace these example values with the actual NIC name and local IP address.
 nic_name="bond0"
-local_ip="100.100.135.84"
+local_ip="<P_node_ip>"
 MODEL_PATH="/data/deepseek-ai/DeepSeek-V4.1-Flash"
 
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -352,7 +352,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1024
 export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=2040
+export HCCL_EXEC_TIMEOUT=3600
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
@@ -447,7 +447,7 @@ Creates an example of D-node vllm deployment script to save as `/data/32.0rc1-ds
 
 # Replace these example values with the actual NIC name and local IP address.
 nic_name="bond0"
-local_ip="100.100.135.85"
+local_ip="<D_node_ip>"
 MODEL_PATH="/data/deepseek-ai/DeepSeek-V4.1-Flash"
 
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -459,7 +459,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1600
 export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=2040
+export HCCL_EXEC_TIMEOUT=3600
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export OMP_PROC_BIND=false
 export OMP_NUM_THREADS=10
@@ -556,7 +556,7 @@ nohup python3 launch_online_dp.py \
 --tp-size 1 \
 --dp-size-local 8 \
 --dp-rank-start 0 \
---dp-address 100.100.135.84 \
+--dp-address "<P_node_ip>" \
 --dp-rpc-port 12321 \
 --vllm-start-port 7100 \
 > "$SCRIPT_DIR/prefill.launcher.log" 2>&1 &
@@ -573,7 +573,7 @@ nohup python3 launch_online_dp.py \
 --tp-size 1 \
 --dp-size-local 8 \
 --dp-rank-start 0 \
---dp-address 100.100.135.85 \
+--dp-address "<D_node_ip>" \
 --dp-rpc-port 12321 \
 --vllm-start-port 7100 \
 > "$SCRIPT_DIR/decode.launcher.log" 2>&1 &
@@ -608,7 +608,7 @@ Create a script for proxy_1p1d.sh, pull up the proxy forwarding service, which r
 
 ```bash
 #!/bin/bash
-# proxy：/data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log，8 P（.84:7100-7107）+ 8 D（.85:7100-7107）
+# Proxy log /data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log, 8 P (P node 7100-7107) + 8 D (D node 7100-7107)
 
 unset ftp_proxy
 unset https_proxy
@@ -618,12 +618,12 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
     --host 0.0.0.0 \
     --port 1999 \
     --prefiller-hosts \
-        100.100.135.84 100.100.135.84 100.100.135.84 100.100.135.84 \
-        100.100.135.84 100.100.135.84 100.100.135.84 100.100.135.84 \
+        "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" \
+        "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" "<P_node_ip>" \
     --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
     --decoder-hosts \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
+        "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" \
+        "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" "<D_node_ip>" \
     --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
     > /data/32.0rc1-dsv41-1p1d-deploy/mmc-rt-visible/proxy.log 2>&1 &
 ```
@@ -631,8 +631,8 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
 P/ D's launcher is activated by `nohup ... &` backstage and the model is still loaded. Proxy only rounds `--max-waiting-retries` (default 3 times) and `--waiting-retry-interval` (default 10s) on the backend `/models`, and unprepared backends are discarded and not retrying again, so it is necessary to wait until P, D and each of the eight examples are ready and then pull up proxy. The following commands can be executed in the container:
 
 ```bash
-prefiller_ip=100.100.135.84   # Change to P Node Actual IP
-decoder_ip=100.100.135.85     # Change to D Node Actual IP
+prefiller_ip="<P_node_ip>"   # Replace with the P node IP.
+decoder_ip="<D_node_ip>"     # Replace with the D node IP.
 for port in 7100 7101 7102 7103 7104 7105 7106 7107; do
     until curl -sf "http://$prefiller_ip:$port/models" > /dev/null; do
         echo "waiting for prefill $port ..."
@@ -653,7 +653,7 @@ bash proxy_1p1d.sh
 
 ## Performance test
 
-The benchmark uses DeepSeek-V4.1-Flash-1017 on two Atlas 650E servers, with eight prefill cards and eight decode cards. Half as many prefix types as concurrent requests and 90% prefix repetition simulate multiple AI coding users. Prefixes were warmed with `--dp 1`.
+Four scenarios tested MemCache prefix caching with DeepSeek-V4.1-Flash-1017 on two 650E hosts (8 Prefill and 8 Decode cards). Warmup used `dp-size 8` with half as many distinct prefixes as concurrent requests and 90% prefix repetition. Load tests simulated multiple AI coding users and prefixes.
 
 | Scenario | Input length | Actual concurrency | Cache | TTFT(ms) | TPOT(ms) | Output throughput (token/s) |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -25,7 +25,7 @@ PATTERN = re.compile(
 )
 
 # pymdown only parses indented `!!!` when nested under lists/blockquotes with enough indent.
-# Few leading spaces (e.g. alignment under **接口格式**) are not real nesting—strip so `!!!` is valid.
+# Strip alignment spaces (e.g. under **Interface format**) so that MkDocs recognizes the admonition.
 MIN_NEST_INDENT_WIDTH = 4
 
 

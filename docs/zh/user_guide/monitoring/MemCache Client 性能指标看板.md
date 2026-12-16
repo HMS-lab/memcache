@@ -180,6 +180,27 @@ scrape_configs:
    - View the `memcache_client_ubs_io_disk_status` indicator to determine the specific malfunction disk.
 4. Handling measures: Login to the corresponding node, check the state of the corresponding piece of equipment under `/dev/` and replace the hardware as necessary.
 
+**Scenario 5. Investigate NVMe SMART alerts**
+
+1. Query `memcache_ubs_io_disk_alert_active == 1` in Prometheus. Locate the path by `rank` and `disk_path` and check `rule` and `severity`.
+2. Inspect `memcache_ubs_io_disk_sample_status` and `memcache_ubs_io_disk_sample_failures` for that path. When `stale`, endurance and spare use the last good reading. Check report age with `memcache_metric_stale`.
+3. On the rank’s node run `bioServer show diskalarm` in the UBS IO process. Use the configured path to find controller, serial number, alert start time, error code and previous, current and incremental media error counts.
+
+#### SMART sampling permission denied
+
+Query the following Prometheus expression and locate affected processes and disks by `rank` and `disk_path`.
+
+```promql
+memcache_ubs_io_disk_sample_status{status="permission_denied"} == 1
+```
+
+All controllers denied the first read and the SMART thread exited. `sample_failures` stays at 1. `alert_active` cannot detect this condition. The disk may still function normally.
+
+1. Search LocalService UBS IO logs (`ubsio.log.path`, default `/var/log/ubsio`) for `Disk SMART sampling disabled: reason=permission`. `first_error=-13` means `EACCES` and `first_error=-1` means `EPERM`. Both indicate restricted permissions. Neither proves whether the container is privileged.
+2. Use `bioServer show diskalarm` to find the controller and per-disk errors. Replace `/dev/nvmeX` with the actual controller and run `nvme smart-log /dev/nvmeX` on the host and in the container with LocalService credentials. If the host also fails check the device and host policy first.
+3. For container-only failures have the administrator check read-only character device mapping and user read access. If opening succeeds but admin commands fail, check `NVME_IOCTL_ADMIN_CMD` authorization. [Docker `rwm`](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) controls only device reads, writes and node creation. [Some kernels](https://github.com/torvalds/linux/blob/v4.19/drivers/nvme/host/core.c#L1143-L1153) also check `CAP_SYS_ADMIN`. Have an administrator evaluate that risk or monitor SMART independently on the host if policy prohibits access.
+4. After the container query succeeds restart the affected LocalService. Wait for a new report and verify `status="ok"` equals 1 and `sample_failures` equals 0 on the same disk. Permission changes and dashboard refreshes alone cannot restart sampling.
+
 ## 6. 注意事项
 
 1. **编译要求**：Client 指标采集默认开启，无需额外配置开关。

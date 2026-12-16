@@ -138,13 +138,30 @@ public:
     int BatchRemoveLease(const std::vector<std::string> &keys) override;
 
     std::vector<uintptr_t> BatchMalloc(const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
-                                       uint16_t media, uint64_t leaseTtlMs = 0) override;
+                                       uint16_t media, uint64_t leaseTtlMs = 0,
+                                       const ReplicateConfig &replicateConfig = {}) override;
 
     int BatchCopy(std::vector<void *> &gvas, std::vector<void *> &buffers, std::vector<size_t> &sizes,
                   const int32_t direct = 3, uint32_t flag = 0) override;
 
     std::vector<int> BatchWriteFinish(const std::vector<std::string> &keys,
                                       const std::vector<int32_t> &writeResults) override;
+
+    /**
+     * @brief Add a soft pin reference per key, processing duplicates in order.
+     * @param keys  [in] Ordered object keys including duplicates
+     * @param ttlMs [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @return Ordered per-key statuses, zero on success or negative on failure. Repeat batch errors per key.
+     */
+    std::vector<int> SoftPinAdd(const std::vector<std::string> &keys,
+                                uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS) override;
+
+    /**
+     * @brief Release one reference per key. Last release restores ordinary eviction eligibility.
+     * @param keys [in] Ordered keys including duplicates
+     * @return Ordered per-key statuses, zero on success or negative on failure. Repeat batch errors per key.
+     */
+    std::vector<int> SoftPinDec(const std::vector<std::string> &keys) override;
 
     // bellow only python api use
     mmc_buffer Get(const std::string &key);
@@ -163,6 +180,10 @@ private:
     void GetBufferArrays(size_t batchSize, uint32_t type, const std::vector<std::vector<void *>> &bufferLists,
                          const std::vector<std::vector<size_t>> &sizeLists,
                          std::vector<ock::mmc::MmcBufferArray> &bufferArrays);
+
+    Result ResolveLayerMedia(int32_t direct, const std::vector<void *> *buffers, uint32_t &type);
+    bool ValidLayerBatch(const std::vector<std::string> &keys, const std::vector<std::vector<void *>> &buffers,
+                         const std::vector<std::vector<size_t>> &sizes);
 
     bool IsInHybmDeviceRange(uint64_t va);
 

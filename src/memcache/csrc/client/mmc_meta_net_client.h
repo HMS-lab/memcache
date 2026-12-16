@@ -16,7 +16,9 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <type_traits>
 
+#include "mmc_types.h"
 #include "mmc_local_common.h"
 #include "mmc_net_engine.h"
 #include "mmc_blob_common.h"
@@ -30,18 +32,19 @@ constexpr int SYNC_CALL_INTERVAL = 200;
 constexpr int FIRST_RETRY = 1;
 constexpr int RETRY_LOG_INTERVAL = 10;
 
+struct MetaReplicateRequest;
+struct BatchSoftPinRequest;
 using ClientRetryHandler = std::function<int32_t(void)>;
-using ClientReplicateHandler =
-    std::function<int32_t(const std::vector<uint32_t> &ops, const std::vector<std::string> &keys,
-                          const std::vector<MmcMemBlobDesc> &blobs, std::vector<Result> &keyResults)>;
+using ClientReplicateHandler = std::function<Result(const MetaReplicateRequest &, std::vector<Result> &)>;
 using ClientBlobCopyHandler =
     std::function<int32_t(const std::string &key, const MmcMemBlobDesc &src, const MmcMemBlobDesc &dst)>;
 using ClientBlobDeleteHandler = std::function<int32_t(const std::string &key, const MmcMemBlobDesc &blob)>;
 using ClientBatchBlobCopyHandler =
     std::function<std::vector<Result>(const std::vector<std::string> &keys, const std::vector<MmcMemBlobDesc> &srcBlobs,
                                       const std::vector<MmcMemBlobDesc> &dstBlobs)>;
-using ClientBatchStorageStatHandler = std::function<Result(const std::vector<std::string> &keys,
-                                                           std::vector<Result> &results, std::vector<uint64_t> &sizes)>;
+using ClientBatchStorageStatHandler =
+    std::function<Result(const std::vector<std::string> &keys, std::vector<Result> &results,
+                         std::vector<StorageObjectInfo> &infos, bool withSession)>;
 using UrlResolver = std::function<bool(const std::string &url, std::string &ip, uint16_t &port)>;
 using DiscoverUrlFunc = std::function<std::string()>;
 class MetaNetClient : public MmcReferable {
@@ -156,7 +159,9 @@ public:
         Result ret = MMC_ERROR;
         MMC_ASSERT_LOG_AND_RETURN(engine_.Get() != nullptr, "engine_.Get() is nullptr", ret);
 
-        auto start = std::chrono::high_resolution_clock::now();
+        constexpr bool softPin = std::is_same_v<REQ, BatchSoftPinRequest>;
+        using Clock = std::conditional_t<softPin, std::chrono::steady_clock, std::chrono::high_resolution_clock>;
+        auto start = Clock::now();
         // 预计算超时时间点（开始时间 + 超时毫秒数）
         const auto timeoutTime = start + std::chrono::milliseconds(timeoutInMilliSecond);
         int retryCount = 0; // 记录重试次数
@@ -165,9 +170,13 @@ public:
             if (ret != MMC_LINK_NOT_FOUND && ret != MMC_TIMEOUT) {
                 break;
             }
+            // With zero budget send once even if the wall clock moves backward.
+            if (timeoutInMilliSecond <= 0) {
+                break;
+            }
 
             // 检查是否已超时（避免无效休眠）
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = Clock::now();
             if (now >= timeoutTime) {
                 break;
             }
@@ -180,9 +189,10 @@ public:
             if (retryCount == FIRST_RETRY || retryCount % RETRY_LOG_INTERVAL == 0) {
                 MMC_LOG_DEBUG("SyncCall retry " << retryCount << ", ret=" << ret);
             }
-        } while (true);
+            // Recheck after sleeping because SoftPin replay depends on the retry deadline.
+        } while (!softPin || Clock::now() < timeoutTime);
 
-        auto now = std::chrono::high_resolution_clock::now();
+        auto now = Clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
         MMC_RETURN_ERROR(ret,
                          "SyncCall failed, retry " << retryCount << ", and last for " << duration << " milliseconds");

@@ -129,7 +129,7 @@
     max-width: 100%;
   }
 
-  /* 文档主标题(H1)与次级标题(H2)的视觉区分：加粗 + 主题色底部粗线 */
+  /* Distinguish H1 from H2 with bold type and a thick underline in the theme color. */
   .md-typeset h1 {
     font-weight: 700;
     padding-bottom: 0.35em;
@@ -137,7 +137,7 @@
     margin-bottom: 0.85em;
   }
 
-  /* 侧边栏：一级目录标题（特性指南、部署指南、模型教程等）加粗加黑 */
+  /* Use bold black text for top-level sidebar headings such as features, deployment and models. */
   .md-sidebar .md-nav[data-md-level="1"] > .md-nav__list > .md-nav__item--nested > .md-nav__link,
   .md-sidebar .md-nav[data-md-level="1"] > .md-nav__list > .md-nav__item--nested > .md-nav__container > .md-nav__link {
     font-weight: 700;
@@ -145,14 +145,14 @@
     color: var(--md-default-fg-color);
   }
 
-  /* 侧边栏：二级目录标题（多级池化、DSV4-Flash、GLM-4.7 等）不加粗，仅稍大字号 */
+  /* Use slightly larger regular text for second-level headings such as tiered pooling, DSV4-Flash and GLM-4.7. */
   .md-sidebar .md-nav[data-md-level="2"] > .md-nav__list > .md-nav__item--nested > .md-nav__link,
   .md-sidebar .md-nav[data-md-level="2"] > .md-nav__list > .md-nav__item--nested > .md-nav__container > .md-nav__link {
     font-weight: 400;
     font-size: 0.85rem;
   }
 
-  /* 侧边栏：当前激活页面更大更醒目 */
+  /* Highlight the active page with larger text. */
   .md-sidebar .md-nav__link--active {
     font-weight: 700;
     font-size: 0.82rem;

@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <dlfcn.h>
+#include <string>
 #include "dl_ubsio_api.h"
 #include "mmc_ubs_io_proxy.h"
 
@@ -286,17 +287,19 @@ TEST_F(TestUbsIoProxy, BatchStatReturnsSizesAndPerKeyResults)
     result_ = proxy_->Put(keys.front(), value.data(), value.size());
     ASSERT_EQ(result_, MMC_OK);
 
-    std::vector<uint64_t> sizes;
+    std::vector<StorageObjectInfo> infos;
     std::vector<Result> results;
-    result_ = proxy_->BatchStat(keys, sizes, results);
+    result_ = proxy_->BatchStat(keys, infos, results);
 
     ASSERT_EQ(result_, MMC_OK);
-    ASSERT_EQ(sizes.size(), keys.size());
+    ASSERT_EQ(infos.size(), keys.size());
     ASSERT_EQ(results.size(), keys.size());
     EXPECT_EQ(results.front(), MMC_OK);
-    EXPECT_EQ(sizes.front(), value.size());
+    EXPECT_EQ(infos.front().size, value.size());
+    EXPECT_TRUE(infos.front().sessionId.empty());
     EXPECT_EQ(results.back(), MMC_UNMATCHED_KEY);
-    EXPECT_EQ(sizes.back(), 0U);
+    EXPECT_EQ(infos.back().size, 0U);
+    EXPECT_TRUE(infos.back().sessionId.empty());
 }
 
 namespace {
@@ -323,6 +326,11 @@ struct MetadataExitSymbol {
     using Type = ubsioKvCacheExitFunc *;
     friend Type MetadataMember(MetadataExitSymbol);
 };
+struct ResourceQuerySymbol {
+    using Type = ubsioGetResourceInfoFunc *;
+    friend Type MetadataMember(ResourceQuerySymbol);
+};
+template struct MetadataProxyAccessor<ResourceQuerySymbol, &DlUbsioApi::pUbsioGetResourceInfo>;
 template struct MetadataProxyAccessor<MetadataQuerySymbol, &DlUbsioApi::pUbsioGetInitInfo>;
 template struct MetadataProxyAccessor<MetadataInitSymbol, &DlUbsioApi::pUbsioClientInit>;
 template struct MetadataProxyAccessor<MetadataCallbackSymbol, &DlUbsioApi::pUbsioRegisterMetaEventCallback>;
@@ -389,6 +397,27 @@ void InstallMetadataProxyStubs()
 }
 
 } // namespace
+
+// Resource queries should return disk capacity with the corresponding SMART endurance summary.
+TEST_F(TestUbsIoProxy, ResourceInfoIncludesDiskHealth)
+{
+    constexpr uint64_t diskCapacity = 4096;
+    constexpr uint8_t percentageUsed = 82;
+    *MetadataMember(ResourceQuerySymbol{}) = [](UbsioResourceInfo *out) -> int32_t {
+        out->diskCap = diskCapacity;
+        out->diskNum = 1;
+        out->disks[0].health.sampleStatus = UBSIO_DISK_HEALTH_OK;
+        out->disks[0].health.percentageUsed = percentageUsed;
+        return MMC_OK;
+    };
+    UbsioResourceInfo info{};
+    ASSERT_EQ(proxy_->GetResourceInfo(info), MMC_OK);
+    EXPECT_EQ(info.diskCap, diskCapacity);
+    ASSERT_EQ(info.diskNum, 1U);
+    const auto &health = info.disks[0].health;
+    EXPECT_EQ(health.sampleStatus, UBSIO_DISK_HEALTH_OK);
+    EXPECT_EQ(health.percentageUsed, percentageUsed);
+}
 
 TEST(MetadataProxyTest, RegistersDeleteCallbackForAllUnderFsTypes)
 {

@@ -9,23 +9,20 @@
 下文路径均以仓库根目录为基准。
 
 ```text
-readthedocs/
+memcache/
 ├── mkdocs.yml                    # MkDocs 主配置（主题、插件、extensions、extra_css/js 等）
 ├── .readthedocs.yaml             # Read the Docs 在线构建（Python 版本、依赖安装、fail_on_warning）
 ├── requirements/
 │   └── mkdocs.txt                # 文档构建专用 pip 依赖
+├── .mkdocs/
+│   └── hooks/                    # Build hooks such as on_page_markdown
 ├── docs/
-│   ├── mkdocs/                   # 文档工程资源（hooks、自定义样式与脚本），逻辑上的「canonical」目录
-│   │   ├── hooks/                # on_page_markdown 等钩子（见下文）
-│   │   ├── stylesheets/
-│   │   │   └── extra.css         # 全局额外样式（由 mkdocs.yml 的 extra_css 引用）
-│   │   └── javascripts/
-│   │       └── mathjax.js        # MathJax 配置脚本（由 mkdocs.yml 的 extra_javascript 引用）
 │   └── zh/                       # MkDocs 的文档根目录（mkdocs.yml 中的 docs_dir）
-│       ├── mkdocs/               # → 指向 ../mkdocs 的符号链接，便于 extra_css/js 路径落在 docs_dir 内并被正确拷贝
 │       ├── .nav.yaml             # 侧边栏导航树（awesome-nav）
 │       ├── index.md              # 站点首页
-│       ├── assets/               # 主题引用的静态资源（如 logo、favicon，见 mkdocs.yml）
+│       ├── assets/               # Logos, favicons, site styles and scripts
+│       │   ├── extra.css         # Additional global styles
+│       │   └── mathjax.js        # MathJax settings
 │       ├── source/               # 正文引用的图片等静态资源
 │       ├── getting_started/      # 快速开始（概述、首跑、教程、FAQ）
 │       │   ├── tutorials/        # 教程（features/特性教程、models/模型案例、evaluation/评测）
@@ -44,8 +41,8 @@ readthedocs/
 说明要点：
 
 - **正文 Markdown** 一律放在 **`docs/zh/`** 下（含子目录）；MkDocs 只会把该目录树当作文档源扫描（再配合 `.nav.yaml` 决定导航）。
-- **`docs/mkdocs/`** 存放与「文档站点工程」相关的脚本与静态资源；**`docs/zh/mkdocs`** 链到 **`docs/mkdocs`**，这样 `extra_css` / `extra_javascript` 可使用形如 **`mkdocs/stylesheets/extra.css`** 的路径（相对于 **`docs/zh`**），构建产物中的静态 URL 才能正确对应。**若在 Windows 克隆仓库且符号链接异常**，需在 **`docs/zh`** 下自行维护等价链接或拷贝，保证上述路径下文件存在。
-- **`docs/mkdocs/hooks/`** 中的 Python 文件在 **`mkdocs.yml` 的 `hooks:`** 中注册；不属于 Markdown 页面，也不会出现在导航里。
+- **`docs/zh/assets/`** contains static site resources. MkDocs copies them to the output directory during the build.
+- Register the Python files in **`.mkdocs/hooks/`** under **`hooks:`** in **`mkdocs.yml`**. These files stay outside page navigation.
 
 ## 新增一篇 Markdown 文档时要做什么
 
@@ -62,7 +59,7 @@ readthedocs/
    - 可使用 **`mkdocs serve --strict`** 或 **`mkdocs build --strict`**，将链接失效、缺失锚点等告警暴露出来。
 
 4. **可选：配图与其它静态文件**
-   图片等若放在 **`docs/zh`** 下，请使用相对当前 Markdown 的路径引用；若使用 **`docs/mkdocs/hooks/img_width.py`** 支持的 HTML `<img width="...">` 写法，构建时会转为 Material 可用的属性语法。
+   Reference images and other files under **`docs/zh`** relative to the current Markdown file. During the build, **`.mkdocs/hooks/img_width.py`** converts supported HTML `<img width="...">` tags to Material attribute syntax.
 
 ## 导航配置（`.nav.yaml`）
 
@@ -91,7 +88,7 @@ nav:
 
 - **Python**：建议 **3.11**（与 **`.readthedocs.yaml`** 在线构建一致）。
 - **依赖清单**：**`requirements/mkdocs.txt`**，主要包括 **`mkdocs`**、**`mkdocs-material`**、**`mkdocs-awesome-nav`**、**`mkdocs-glightbox`**、**`mkdocs-git-revision-date-localized-plugin`**、**`mkdocs-minify-plugin`**、**`pymdown-extensions`**。
-- **钩子**：根目录 **`docs/mkdocs/hooks/`**（在 **`mkdocs.yml`** 的 **`hooks:`** 中启用）：
+- **Hooks** in **`.mkdocs/hooks/`** at the repository root are enabled under **`hooks:`** in **`mkdocs.yml`**.
     - **`github_admonition.py`**：把 GitHub/Obsidian 风格的 **`>[!NOTE]`** / **`> [!NOTE]`** 引用块转成 pymdown 的 **`!!! note`**，便于 Material 渲染提示框；引用块内若嵌套 **` ``` `** 代码围栏，请避免 **`>` 与围栏之间多空格**，以免闭合围栏错位导致 **`#` 注释行被当成 Markdown 标题**。
     - **`img_width.py`**：把 **`<img src="..." width="...">`** 转为 **`![](){ width="..." }`** 以便控制宽度。
 
@@ -99,7 +96,7 @@ nav:
 
 - **围栏代码语言**： fenced 代码块语言标识请使用 Pygments 支持的名称（例如纯文本使用 **`text`**，不要使用 **`Plain Text`**）。
 - **Material 专有语法**：源码中的 **`!!! note`** 仅在 MkDocs 中渲染；若希望 GitHub 等通用预览也可读，可优先使用 **`>[!NOTE]`** 交给钩子转换（避免仅两个空格之类的「装饰缩进」贴在 **`>[!NOTE]`** 前，否则可能影响解析）。
-- **`extra_css` / `extra_javascript`**：在 **`mkdocs.yml`** 中配置为相对于 **`docs/zh`** 的路径（当前为 **`mkdocs/stylesheets/extra.css`**、**`mkdocs/javascripts/mathjax.js`**），依赖 **`docs/zh/mkdocs`** 指向 **`docs/mkdocs`**。
+- **`extra_css` and `extra_javascript`** in **`mkdocs.yml`** use paths relative to **`docs/zh`**. The current paths are **`assets/extra.css`** and **`assets/mathjax.js`**.
 
 ## 安装依赖
 
@@ -172,7 +169,7 @@ pip install -r requirements/mkdocs.txt
 
 ### `extra.css` / `mathjax.js` 预览 404
 
-若 **`mkdocs/stylesheets/extra.css`** 或 **`mkdocs/javascripts/mathjax.js`** 请求返回 **404**，请确认 **`docs/zh/mkdocs`** 是否为指向 **`docs/mkdocs`** 的有效符号链接，且 **`mkdocs.yml`** 中的路径相对于 **`docs/zh`** 无误。
+If requests for **`assets/extra.css`** or **`assets/mathjax.js`** return **404**, check the files in **`docs/zh/assets/`** and the paths relative to **`docs/zh`** in **`mkdocs.yml`**.
 
 ### 站内链接门禁报错「本地路径无法访问」
 

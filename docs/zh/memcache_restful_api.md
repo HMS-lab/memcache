@@ -242,7 +242,7 @@ none
 
 ### Purpose
 
-Export MemCache monitoring metrics in Prometheus text format. Fields that are currently unavailable allow export with placeholder values ​​such as `0` or `false`.
+Export MemCache capacity, operations, KV events, client bandwidth and UBS IO disk health in Prometheus text format.
 
 ### curl
 
@@ -250,11 +250,19 @@ Export MemCache monitoring metrics in Prometheus text format. Fields that are cu
 curl "http://127.0.0.1:8000/metrics"
 ```
 
+Filter the result by labels to see rank 0 reporting status and disk metrics for `/data/disk0`.
+
+```bash
+curl -s "http://127.0.0.1:8000/metrics" | grep -F -e 'memcache_metric_stale{rank="0"}' -e '{rank="0",disk_path="/data/disk0"'
+```
+
 ### Request parameters
 
 none
 
 ### Successful Examples
+
+In this excerpt, `/data/disk0` on `rank="0"` sampled successfully. The disk is healthy but has used 85% of its rated life, triggering an endurance warning. Reports from `rank="1"` are stale.
 
 `text/plain; version=0.0.4`:
 
@@ -271,39 +279,49 @@ memcache_segment_fragmentation_bytes{segment="rank-0-hbm"} 4096
 # HELP memcache_total_capacity_bytes Total capacity by medium in bytes
 # TYPE memcache_total_capacity_bytes gauge
 memcache_total_capacity_bytes{medium="hbm"} 5368709120
+memcache_total_capacity_bytes{medium="dram"} 0
+memcache_total_capacity_bytes{medium="ssd"} 107374182400
 # HELP memcache_allocated_bytes Allocated bytes by medium
 # TYPE memcache_allocated_bytes gauge
 memcache_allocated_bytes{medium="hbm"} 368640
+memcache_allocated_bytes{medium="dram"} 0
+memcache_allocated_bytes{medium="ssd"} 26843545600
+# HELP memcache_local_first_fallback_total Total number of Alloc fallbacks when local-first ranks unavailable
+# TYPE memcache_local_first_fallback_total counter
+memcache_local_first_fallback_total 0
 # HELP memcache_get_requests_total Total number of Get requests
 # TYPE memcache_get_requests_total counter
 memcache_get_requests_total 68
 # HELP memcache_get_successes_total Total number of Get successes
 # TYPE memcache_get_successes_total counter
-memcache_get_successes_total 68
+memcache_get_successes_total 66
 # HELP memcache_get_failures_total Total number of Get failures
 # TYPE memcache_get_failures_total counter
-memcache_get_failures_total 0
+memcache_get_failures_total 1
 # HELP memcache_get_not_found_total Total number of Get not found results
 # TYPE memcache_get_not_found_total counter
-memcache_get_not_found_total 0
+memcache_get_not_found_total 1
 # HELP memcache_evict_operations_total Total number of eviction operations
 # TYPE memcache_evict_operations_total counter
 memcache_evict_operations_total 0
 # HELP memcache_evict_running Whether eviction (GC) is currently running (1=yes, 0=no)
 # TYPE memcache_evict_running gauge
 memcache_evict_running 0
-# HELP memcache_flush_blobs_total Total number of blobs flushed to SSD asynchronously
+# HELP memcache_flush_blobs_total Total number of SSD blobs registered via async flush
 # TYPE memcache_flush_blobs_total counter
 memcache_flush_blobs_total 0
-# HELP memcache_flush_bytes_total Total bytes flushed to SSD asynchronously
+# HELP memcache_flush_bytes_total Total bytes flushed to SSD via async flush
 # TYPE memcache_flush_bytes_total counter
 memcache_flush_bytes_total 0
 # HELP memcache_get_hits_dram_total Total number of Get hits served from DRAM
 # TYPE memcache_get_hits_dram_total counter
-memcache_get_hits_dram_total 0
+memcache_get_hits_dram_total 66
 # HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (direct read or rewarm)
 # TYPE memcache_get_hits_ssd_total counter
 memcache_get_hits_ssd_total 0
+# HELP memcache_query_hit_keys_total Total number of keys hit by Query and BatchQuery
+# TYPE memcache_query_hit_keys_total counter
+memcache_query_hit_keys_total 2
 # HELP memcache_rewarm_total Total number of SSD->DRAM rewarm operations
 # TYPE memcache_rewarm_total counter
 memcache_rewarm_total 0
@@ -325,9 +343,14 @@ memcache_kv_events_published_total 0
 # HELP memcache_kv_events_published_by_type_total Total KV cache events published by event type
 # TYPE memcache_kv_events_published_by_type_total counter
 memcache_kv_events_published_by_type_total{type="stored"} 0
+memcache_kv_events_published_by_type_total{type="removed"} 0
+memcache_kv_events_published_by_type_total{type="cleared"} 0
 # HELP memcache_kv_events_published_by_medium_total Total KV cache events published by storage medium
 # TYPE memcache_kv_events_published_by_medium_total counter
 memcache_kv_events_published_by_medium_total{medium="hbm"} 0
+memcache_kv_events_published_by_medium_total{medium="dram"} 0
+memcache_kv_events_published_by_medium_total{medium="ssd"} 0
+memcache_kv_events_published_by_medium_total{medium="unknown"} 0
 # HELP memcache_kv_events_dropped_total Total KV cache events dropped on queue pressure
 # TYPE memcache_kv_events_dropped_total counter
 memcache_kv_events_dropped_total 0
@@ -355,30 +378,63 @@ memcache_kv_events_last_sequence 0
 # HELP memcache_metric_stale Client metric stale status (1 = stale, 0 = fresh)
 # TYPE memcache_metric_stale gauge
 memcache_metric_stale{rank="0"} 0
+memcache_metric_stale{rank="1"} 1
+# HELP memcache_ubs_io_disk_alert_active Whether the disk alarm rule is active (1 = active, 0 = inactive)
+# TYPE memcache_ubs_io_disk_alert_active gauge
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 1
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="device_health",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="temperature",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="media_errors",severity="warning"} 0
+# HELP memcache_ubs_io_disk_alert_observed_percent Observed disk endurance or spare capacity (%)
+# TYPE memcache_ubs_io_disk_alert_observed_percent gauge
+memcache_ubs_io_disk_alert_observed_percent{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 85
+# HELP memcache_ubs_io_disk_alert_threshold_percent Threshold for the active disk alarm (%)
+# TYPE memcache_ubs_io_disk_alert_threshold_percent gauge
+memcache_ubs_io_disk_alert_threshold_percent{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 80
+# HELP memcache_ubs_io_disk_available_spare Remaining NVMe spare capacity in percent
+# TYPE memcache_ubs_io_disk_available_spare gauge
+memcache_ubs_io_disk_available_spare{rank="0",disk_path="/data/disk0"} 100
+# HELP memcache_ubs_io_disk_critical_warning NVMe SMART critical warning bit mask
+# TYPE memcache_ubs_io_disk_critical_warning gauge
+memcache_ubs_io_disk_critical_warning{rank="0",disk_path="/data/disk0"} 0
+# HELP memcache_ubs_io_disk_percentage_used Estimated percentage of rated NVMe endurance used
+# TYPE memcache_ubs_io_disk_percentage_used gauge
+memcache_ubs_io_disk_percentage_used{rank="0",disk_path="/data/disk0"} 85
+# HELP memcache_ubs_io_disk_sample_failures Consecutive SMART sample failures (up to 255)
+# TYPE memcache_ubs_io_disk_sample_failures gauge
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 0
+# HELP memcache_ubs_io_disk_sample_status Current SMART sample status (1 for the named status)
+# TYPE memcache_ubs_io_disk_sample_status gauge
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="ok"} 1
+# HELP memcache_ubs_io_disk_spare_threshold NVMe available spare threshold in percent
+# TYPE memcache_ubs_io_disk_spare_threshold gauge
+memcache_ubs_io_disk_spare_threshold{rank="0",disk_path="/data/disk0"} 10
 # HELP memcache_bandwidth_bytes Client bandwidth window bytes transferred
 # TYPE memcache_bandwidth_bytes gauge
-memcache_bandwidth_bytes{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes{rank="0",operation="batch_put"} 65536
 # HELP memcache_bandwidth_duration_ms Client bandwidth window duration in milliseconds
 # TYPE memcache_bandwidth_duration_ms gauge
-memcache_bandwidth_duration_ms{rank="0",operation="batch_put"} 0
+memcache_bandwidth_duration_ms{rank="0",operation="batch_put"} 125
 # HELP memcache_bandwidth_bytes_cum_total Client bandwidth cumulative bytes transferred
 # TYPE memcache_bandwidth_bytes_cum_total counter
-memcache_bandwidth_bytes_cum_total{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes_cum_total{rank="0",operation="batch_put"} 262144
 # HELP memcache_bandwidth_duration_ms_cum_total Client bandwidth cumulative duration in milliseconds
 # TYPE memcache_bandwidth_duration_ms_cum_total counter
-memcache_bandwidth_duration_ms_cum_total{rank="0",operation="batch_put"} 0
+memcache_bandwidth_duration_ms_cum_total{rank="0",operation="batch_put"} 500
 # HELP memcache_bandwidth_latency_seconds Client bandwidth operation latency in seconds
-# HELP memcache_bandwidth_latency_seconds Client bandwidth operation latency in seconds
-# HELP memcache_bandwidth_latency_seconds Client bandwidth operation latency in seconds
+# TYPE memcache_bandwidth_latency_seconds gauge
+memcache_bandwidth_latency_seconds{rank="0",operation="batch_put",quantile="Avg"} 0.125
 # HELP memcache_bandwidth_bytes_per_sec Client bandwidth instantaneous bytes per second
 # TYPE memcache_bandwidth_bytes_per_sec gauge
-memcache_bandwidth_bytes_per_sec{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes_per_sec{rank="0",operation="batch_put"} 524288
 # HELP memcache_ubs_io_disk_capacity_bytes Client UBS IO SSD total capacity in bytes
 # TYPE memcache_ubs_io_disk_capacity_bytes gauge
-memcache_ubs_io_disk_capacity_bytes{rank="0"} 0
+memcache_ubs_io_disk_capacity_bytes{rank="0"} 107374182400
 # HELP memcache_ubs_io_disk_used_bytes Client UBS IO SSD used bytes
 # TYPE memcache_ubs_io_disk_used_bytes gauge
-memcache_ubs_io_disk_used_bytes{rank="0"} 0
+memcache_ubs_io_disk_used_bytes{rank="0"} 26843545600
 # HELP memcache_ubs_io_mem_capacity_bytes Client UBS IO memory total capacity in bytes
 # TYPE memcache_ubs_io_mem_capacity_bytes gauge
 memcache_ubs_io_mem_capacity_bytes{rank="0"} 0
@@ -387,7 +443,7 @@ memcache_ubs_io_mem_capacity_bytes{rank="0"} 0
 memcache_ubs_io_mem_used_bytes{rank="0"} 0
 # HELP memcache_ubs_io_disk_num Client UBS IO total disk count
 # TYPE memcache_ubs_io_disk_num gauge
-memcache_ubs_io_disk_num{rank="0"} 0
+memcache_ubs_io_disk_num{rank="0"} 1
 # HELP memcache_ubs_io_fault_disk_num Client UBS IO fault disk count
 # TYPE memcache_ubs_io_fault_disk_num gauge
 memcache_ubs_io_fault_disk_num{rank="0"} 0
@@ -396,88 +452,233 @@ memcache_ubs_io_fault_disk_num{rank="0"} 0
 memcache_ubs_io_disk_status{rank="0",disk_path="/data/disk0"} 0
 # HELP memcache_ubs_io_disk_read_bandwidth_bytes_per_sec Client UBS IO per-disk read bandwidth
 # TYPE memcache_ubs_io_disk_read_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_read_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_read_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 1048576
 # HELP memcache_ubs_io_disk_write_bandwidth_bytes_per_sec Client UBS IO per-disk write bandwidth
 # TYPE memcache_ubs_io_disk_write_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_write_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_write_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 524288
 # HELP memcache_ubs_io_disk_total_bandwidth_bytes_per_sec Client UBS IO per-disk total bandwidth
 # TYPE memcache_ubs_io_disk_total_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 1572864
 ```
 
 **Explanation**
 
 | Content | Meaning | Source |
 |---|---|---|
-| Prometheus text | Returns Prometheus exposition text | Successfully returns the convention |
-| Successful example | Successful example uses one row of representative values ​​for each indicator to cover most indicators and label fields, not a complete example line by line; for label values, see the indicator description table below | Monitoring indicator contract |
-| output sequence | indicators are output in groups. The main grouping sequence is: capacity → business call → eviction/warming/hit → `stored_keys` → KV event → client indicator | Monitoring indicator contract |
-| Result semantics | `successes_total` indicates `MMC_OK`; `failures_total` indicates real errors (including `MMC_DUPLICATED_OBJECT`); `not_found_total` indicates `MMC_UNMATCHED_KEY` and is excluded from failures. Batch metrics count API calls, and batch sub-operations also contribute to the corresponding non-batch metrics. For a batch call, real errors take precedence; increment Batch `not_found_total` only when there is no real error and a sub-operation returns `MMC_UNMATCHED_KEY`. | Monitoring metric contract |
-| placeholder value strategy | Indicators that currently cannot provide real values ​​are still retained in the success body, and `0` or `false` placeholders can be used | downgrade rule |
+| `# HELP` / `# TYPE` | Metric description and type. A `counter` accumulates and a `gauge` reflects current or last reported values. A group with just `# HELP` and `# TYPE` has no qualifying samples | Prometheus text format |
+| Metric row | Labels appear in braces and values at the end. Each label combination has separate statistics. `memcache_get_requests_total 68` includes 66 successes, 1 failure and 1 miss | Operations |
+| Client reports | `memcache_metric_stale{rank="0"} 0` indicates current data. Rank 1 reports `1`, so its bandwidth, UBS IO resources and disk metrics are omitted | `MmcClientMetricStore` |
+| Disk status | For a given `rank` and `disk_path`, `disk_status` of `0` means healthy. `sample_status{status="ok"}` of `1` indicates successful SMART sampling. `alert_active` independently indicates alerts | UBS IO disk and SMART status |
+| Disk alerts | Identify disks by `rank` and `disk_path` and match alerts, readings and thresholds by `rule` and `severity`. Here `rule="endurance_warning"` has `alert_active` of `1` with 85% observed and an 80% threshold. The other five rules show `0` | UBS IO per-disk health summary |
 
 **Indicator Description**
 
-The following table explains each item in order of output.
+Tables follow output order. Server rank details default to off. Set `MMC_ENABLE_PER_RANK_METRICS` to `1`, `true`, `ON` or `on` to prepend nonzero details for valid ranks on supported metrics. For example, `memcache_get_requests_total{rank="0"} 30` counts 30 requests already in the total. Client metrics always include `rank`.
+
+**Capacity**
 
 | indicator | type | label | data source | meaning |
 |---|---|---|---|---|
-| `memcache_segment_capacity_bytes` | gauge | `segment` | `RestSegmentSnapshot::totalBytes` | segment total capacity |
-| `memcache_segment_allocated_bytes` | gauge | `segment` | `RestSegmentSnapshot::usedBytes` | segment allocated capacity |
+| `memcache_segment_capacity_bytes` | gauge | `segment` | `RestSegmentSnapshot::totalBytes` | Segment capacity in bytes. `segment` uses `rank-<rank>-<medium>`, e.g. `rank-0-hbm` |
+| `memcache_segment_allocated_bytes` | gauge | `segment` | `RestSegmentSnapshot::usedBytes` | Allocated segment bytes |
 | `memcache_segment_fragmentation_bytes` | gauge | `segment` | `RestSegmentSnapshot::fragmentationBytes` | segment internal fragmentation (total block size minus the sum of active blob logical request bytes, including alignment and max mode amplification) |
-| `memcache_total_capacity_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::totalBytes` | Total capacity grouped by medium. `ssd` is included only when SSD capacity or usage is non-zero. |
-| `memcache_allocated_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::usedBytes` | summarizes allocated capacity by medium; `ssd` same as |
-| `memcache_<op>_requests_total` | counter | — | `MmcMetaMetricSnapshot::<op>RequestCount` | `<op>` Total number of interface calls; `<op>` ∈ {alloc, batch_alloc, get, batch_get, remove, batch_remove, remove_all, update_state, batch_update_state, query, batch_query, get_all_keys, exist_key, batch_exist_key, mount, unmount}; supports per-rank (when `IsPerRankEnabled()` is turned on, the `{rank}` label details with the same name will also be output) |
-| `memcache_<op>_successes_total` | counter | — | `MmcMetaMetricSnapshot::<op>SuccessCount` | `<op>` Number of successes (`MMC_OK`); support per-rank |
-| `memcache_<op>_failures_total` | counter | — | `MmcMetaMetricSnapshot::<op>FailureCount` | `<op>` Number of failures (real errors, including `MMC_DUPLICATED_OBJECT`); support per-rank |
-| `memcache_<op>_not_found_total` | counter | — | `MmcMetaMetricSnapshot::<op>NotFoundCount` | `<op>` Number of misses (`MMC_UNMATCHED_KEY`), not included in failure; only `get`/`batch_get`/`remove`/`batch_remove`/`update_state`/`batch_update_state`/`query`/`batch_query`/`exist_key`/`batch_exist_key` output; supports per-rank |
-| `memcache_evict_operations_total` | counter | — | `MmcMetaMetricSnapshot::evictCount` | Total number of eviction operations; supports per-rank |
+| `memcache_total_capacity_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::totalBytes` | Total bytes per medium. Always show `hbm` and `dram`. Aggregate `ssd` across current reports and show it only for nonzero capacity or usage |
+| `memcache_allocated_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::usedBytes` | Allocated bytes per medium under the same conditions as `memcache_total_capacity_bytes` |
+
+**Operations**
+
+`<op>` names the operation. Count requests, successes and failures separately per operation, with misses for some operations.
+
+| Operation | `<op>` values | Emits `not_found_total` |
+|---|---|---|
+| Allocation | `alloc`, `batch_alloc` | No |
+| Read and delete | `get`, `batch_get`, `remove`, `batch_remove` | Yes |
+| Update and query | `update_state`, `batch_update_state`, `query`, `batch_query` | Yes |
+| Key existence | `exist_key`, `batch_exist_key` | Yes |
+| Delete all, list keys, mount and unmount | `remove_all`, `get_all_keys`, `mount`, `unmount` | No |
+
+Count each batch call once and include items in individual metrics. Any item outside `MMC_OK` and `MMC_UNMATCHED_KEY` fails the batch. Otherwise even all misses count as batch success. A `BatchGet` with two hits and one miss increments `memcache_batch_get_requests_total` and `memcache_batch_get_successes_total` by 1 each, `memcache_get_requests_total` by 3, `memcache_get_successes_total` by 2 and `memcache_get_not_found_total` by 1.
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
+| `memcache_<op>_requests_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::<op>RequestCount` | Total calls, including corresponding batch items for individual metrics |
+| `memcache_<op>_successes_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::<op>SuccessCount` | Successes, counting individual `MMC_OK` responses |
+| `memcache_<op>_failures_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::<op>FailureCount` | Failures including `MMC_DUPLICATED_OBJECT`, excluding `MMC_UNMATCHED_KEY` |
+| `memcache_<op>_not_found_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::<op>NotFoundCount` | Misses. `MMC_UNMATCHED_KEY` counts toward individual misses only when aggregating batch items |
+| `memcache_local_first_fallback_total` | counter | — | `MmcMetaMetricSnapshot::localFirstFallbackCount` | Random allocation retries after local-first failure, regardless of outcome |
+
+**Eviction, flushing, hits and restoration**
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
+| `memcache_evict_operations_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::evictCount` | Total evictions |
 | `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | Whether eviction is running (1 = yes, 0 = no) |
-| `memcache_flush_blobs_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | Asynchronous flush The total number of blobs written to SSD; supports per-rank |
-| `memcache_flush_bytes_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | Asynchronous flush The total number of bytes written to SSD; supports per-rank |
-| `memcache_get_hits_dram_total` | counter | — | `MmcMetaMetricSnapshot::getHitDramCount` | Get The number of keys returned by directly hitting the readable block (HBM/DRAM) without triggering warm-up; supports per-rank |
-| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Number of SSD Get hits that obtained a direct-read lease or successfully moved the key back to memory. Available per rank. |
-| `memcache_rewarm_total` | counter | — | `MmcMetaMetricSnapshot::rewarmCount` | Total number of SSD→DRAM rewarming operations; support per-rank |
-| `memcache_rewarm_failed_total` | counter | — | `MmcMetaMetricSnapshot::rewarmFailCount` | Number of failed warm-up operations; supports per-rank |
-| `memcache_rewarm_bytes_total` | counter | — | `MmcMetaMetricSnapshot::rewarmBytesCount` | Cumulative number of recovery bytes; supports per-rank |
-| `memcache_rewarm_bytes_current` | gauge | — | `MmcMetaMetricSnapshot::rewarmBytesCurrent` | Current number of recovery bytes in transit; supports per-rank |
+| `memcache_flush_blobs_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | Blobs asynchronously flushed to SSD |
+| `memcache_flush_bytes_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | Bytes asynchronously flushed to SSD |
+| `memcache_get_hits_dram_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::getHitDramCount` | Get keys served directly from readable HBM or DRAM without restoration |
+| `memcache_get_hits_ssd_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::getHitSsdCount` | Get keys successfully leased for direct SSD access or restored after SSD hits |
+| `memcache_query_hit_keys_total` | counter | — | `MmcMetaMetricSnapshot::queryHitKeysCount` | Valid key results from `Query` and `BatchQuery`, potentially several per batch |
+| `memcache_rewarm_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::rewarmCount` | SSD to DRAM restorations |
+| `memcache_rewarm_failed_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::rewarmFailCount` | Failed restorations |
+| `memcache_rewarm_bytes_total` | counter | Optional `rank` | `MmcMetaMetricSnapshot::rewarmBytesCount` | Cumulative restored bytes |
+| `memcache_rewarm_bytes_current` | gauge | Optional `rank` | `MmcMetaMetricSnapshot::rewarmBytesCurrent` | Bytes currently held by restored data, decremented on release |
 | `memcache_stored_keys` | gauge | — | `MmcMetaMetricSnapshot::keyCount` | Currently stored key number |
+
+**KV events**
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
 | `memcache_kv_events_published_total` | counter | — | `KvEventStats::publishedEvents` | Total number of published KV events |
-| `memcache_kv_events_published_by_type_total` | counter | `type`=`stored`\|`removed`\|`cleared` | `KvEventStats::publishedStoredEvents` etc. | Number of publications grouped by event type |
-| `memcache_kv_events_published_by_medium_total` | counter | `medium`=`hbm`\|`dram`\|`ssd`\|`unknown` | `KvEventStats::publishedHbmEvents` etc. | Number of releases grouped by storage medium |
-| `memcache_kv_events_dropped_total` | counter | — | `KvEventStats::droppedEvents` | Total number of queue full discard events |
-| `memcache_kv_events_dropped_stored_total` | counter | — | `KvEventStats::droppedStoredEvents` | Number of discarded stored type events |
-| `memcache_kv_events_dropped_high_priority_total` | counter | — | `KvEventStats::droppedHighPriorityEvents` | Number of discarded high priority (removed/cleared) events |
-| `memcache_kv_events_skipped_unparsed_total` | counter | — | `KvEventStats::skippedUnparsedKeys` | The number of keys that cannot be parsed into hash |
+| `memcache_kv_events_published_by_type_total` | counter | `type`=`stored`\|`removed`\|`cleared` | `KvEventStats::publishedStoredEvents` and related fields | Published events by type (stored, removed or cleared) |
+| `memcache_kv_events_published_by_medium_total` | counter | `medium`=`hbm`\|`dram`\|`ssd`\|`unknown` | `KvEventStats::publishedHbmEvents` and related fields | Published events by medium. Omit missing media and count unrecognized nonempty values as `unknown` |
+| `memcache_kv_events_dropped_total` | counter | — | `KvEventStats::droppedEvents` | Events dropped under queue pressure or on send failure |
+| `memcache_kv_events_dropped_stored_total` | counter | — | `KvEventStats::droppedStoredEvents` | Dropped `stored` events |
+| `memcache_kv_events_dropped_high_priority_total` | counter | — | `KvEventStats::droppedHighPriorityEvents` | Dropped high-priority events (`removed`, `cleared`) |
+| `memcache_kv_events_skipped_unparsed_total` | counter | — | `KvEventStats::skippedUnparsedKeys` | Failures to parse `block_hashes` from keys. Events can still be published |
 | `memcache_kv_events_queue_size` | gauge | — | `KvEventStats::queueSize` | Current number of queue events |
-| `memcache_kv_events_queue_capacity` | gauge | — | `KvEventStats::queueCapacity` | Queue soft capacity upper limit (configured value) |
-| `memcache_kv_events_publisher_active` | gauge | — | `KvEventStats::publisherActive` | Is the publishing thread running (1/0) |
-| `memcache_kv_events_last_sequence` | gauge | — | `KvEventStats::lastSequence` | Last released ZMQ serial number |
-| `memcache_metric_stale` | gauge | `rank` | `RankMetricView::stale` | Whether the client metric is expired (1=expired, 0=online); the client metric is only output when there is an online `RankMetricView` |
-| `memcache_bandwidth_bytes` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::totalBytes` | Number of bytes transmitted in the bandwidth window (sliding window value) |
-| `memcache_bandwidth_duration_ms` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::totalDurationMs` | Bandwidth window duration (ms, sliding window value) |
+| `memcache_kv_events_queue_capacity` | gauge | — | `KvEventStats::queueCapacity` | Soft queue limit. Drop new `stored` events at capacity but admit high-priority events even beyond it |
+| `memcache_kv_events_publisher_active` | gauge | — | `KvEventStats::publisherActive` | Publisher active (1) or inactive (0) |
+| `memcache_kv_events_last_sequence` | gauge | — | `KvEventStats::lastSequence` | Last attempted ZMQ batch sequence, initially 0 |
+
+**Client reporting status**
+
+Clients report every 30 seconds. Meta records the last receipt per rank. Ranks without reports or with removed records have no client metrics. If all reports expire, only `memcache_metric_stale` remains among client metrics.
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
+| `memcache_metric_stale` | gauge | `rank` | `RankMetricView::stale` | 1 if the last report is over 90 seconds old, otherwise 0. Only current ranks emit the following client metrics |
+
+**Disk health and alerts**
+
+`disk_path` identifies the configured disk on a rank. The prefix is `memcache_ubs_io_disk_`. Labels `status`, `rule` and `severity` identify SMART sample status, alert rule and severity.
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
+| `memcache_ubs_io_disk_alert_active` | gauge | `rank`,`disk_path`,`rule`,`severity` | `alarmFlags`, `criticalWarning` | Active rule (1) or inactive (0). Multiple rules can trigger on one disk |
+| `memcache_ubs_io_disk_alert_observed_percent` | gauge | `rank`,`disk_path`,`rule`,`severity` | `percentageUsed`, `availableSpare` | Active alert reading as percentage of life used or spare capacity remaining |
+| `memcache_ubs_io_disk_alert_threshold_percent` | gauge | `rank`,`disk_path`,`rule`,`severity` | Endurance threshold or `spareThreshold` | Matching threshold (%) for the same `rank`, `disk_path`, `rule` and `severity` |
+| `memcache_ubs_io_disk_available_spare` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::availableSpare` | Remaining available spare (%) |
+| `memcache_ubs_io_disk_critical_warning` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::criticalWarning` | Raw decimal NVMe SMART Critical Warning value. Multiple bits can be set |
+| `memcache_ubs_io_disk_percentage_used` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::percentageUsed` | Estimated rated life used, possibly above 100%. Here 85% of life is used while rank SSD usage is 25% (25 GiB / 100 GiB) |
+| `memcache_ubs_io_disk_sample_failures` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::consecutiveFailures` | Consecutive sample failures capped at 255 |
+| `memcache_ubs_io_disk_sample_status` | gauge | `rank`,`disk_path`,`status` | `UbsioDiskHealthInfo::sampleStatus` | Emit only the current status with value 1. Internal success code 0 emits `status="ok"` with value 1 |
+| `memcache_ubs_io_disk_spare_threshold` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::spareThreshold` | Device-reported available spare threshold (%) |
+
+**Disk sampling status**
+
+UBS IO normally samples every 5 minutes. Consecutive failures count SMART samples, independent of `/metrics` queries. `memcache_metric_stale` tracks client reports and `memcache_ubs_io_disk_sample_status` tracks the latest per-disk SMART sample. A disk may be `stale` even while its client reports.
+
+| `status` | Meaning | Output |
+|---|---|---|
+| `initializing` | No sample yet | Status and consecutive failures |
+| `unsupported` | Device or path lacks SMART support | Status and consecutive failures |
+| `permission_denied` | All controllers denied the first sample. Polling stopped | Per-disk status and failure count fixed at 1. No readings or rules |
+| `unavailable` | Retrying after failure without a successful reading | Status, consecutive failures and `collection_failure` if active |
+| `ok` | Latest sample succeeded | Status, consecutive failures, four readings and six rule states |
+| `stale` | Latest sample failed after earlier success | Keep four last good readings and corresponding alerts. Update consecutive failures and collection alert |
+| No health summary | Missing snapshot or unmatched path | Omit SMART metrics for this disk, including `status="absent"`. Disk status and bandwidth remain available |
+
+The four SMART readings are `percentage_used`, `available_spare`, `spare_threshold` and `critical_warning`. `alert_active` of `0` means inactive. A missing row means no rule state was available.
+
+**SMART sampling permission denied**
+
+UBS IO stops polling when all configured paths pass revalidation and every NVMe controller initially returns `-EACCES` (-13) or `-EPERM` (-1). Until the hosting process restarts the client reports permission status per disk. Disk status, capacity and bandwidth remain available.
+
+```text
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="permission_denied"} 1
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 1
+```
+
+Monitor `memcache_ubs_io_disk_sample_status{status="permission_denied"} == 1` immediately. This condition bypasses the three-failure threshold and `collection_failure`. Partial denial, path changes, missing device nodes, I/O errors, timeouts and later permission loss still use normal retries.
+
+This state uses health summary code 6 without changing message length. Older MetaService versions ignore it. During rolling upgrades update MetaService before LocalService running the new UBS IO. See [MemCache client metrics dashboard](user_guide/monitoring/MemCache%20Client%20%E6%80%A7%E8%83%BD%E6%8C%87%E6%A0%87%E7%9C%8B%E6%9D%BF.md#smart-sampling-permission-denied) for recovery.
+
+**Disk alert rules**
+
+| `rule` | `severity` | Trigger and recovery | Reading / threshold (%) |
+|---|---|---|---|
+| `collection_failure` | `warning` | Three consecutive failures. Success resets the count and clears the alert | — |
+| `endurance_warning` | `warning` | Two consecutive successful samples with life used at least 80% and below 100%. Clears below 80% or on escalation | Life used / 80 |
+| `endurance_critical` | `critical` | Immediate at 100% life used. Clears below 100% | Life used / 100 |
+| `device_health` | `warning` | Spare below device threshold or any `critical_warning` bit 0, 2, 3, 4 or 5 set. Clears when all conditions resolve | Remaining spare / device threshold only for low spare |
+| `temperature` | `warning` | Follows bit 1 of `critical_warning` | — |
+| `media_errors` | `warning` | Cumulative media errors increase. Clears after two successful samples without increase. Establish baseline on first sample or counter rollback | — |
+
+Emit `alert_observed_percent` and `alert_threshold_percent` together only for endurance or low spare alerts. With 8% spare and a 10% threshold, `device_health` reports `8` and `10`.
+
+| `critical_warning` bit | Decimal value | Meaning | Rule |
+|---|---|---|---|
+| bit 0 | `1` | Available spare below threshold | `device_health` |
+| bit 1 | `2` | Abnormal temperature | `temperature` |
+| bit 2 | `4` | Reduced reliability | `device_health` |
+| bit 3 | `8` | Read-only media | `device_health` |
+| bit 4 | `16` | Volatile memory backup failure | `device_health` |
+| bit 5 | `32` | Read-only or unreliable persistent memory region | `device_health` |
+
+A `critical_warning` of `6` sets bits 1 and 2, activating `temperature` and `device_health`. With sufficient spare neither emits percentages. Use `bioServer show diskalarm` in the corresponding process for serial number, sample time and media error delta.
+
+The following SMART metrics show three consecutive failures before any success, omitting `# HELP` and `# TYPE`.
+
+```text
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 1
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 3
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="unavailable"} 1
+```
+
+After an earlier success, three consecutive failures report `stale` and activate `collection_failure` while retaining prior endurance readings and alerts. This excerpt shows 100% life used on the last good sample with both critical endurance and collection failure alerts.
+
+```text
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 1
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 1
+memcache_ubs_io_disk_alert_observed_percent{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 100
+memcache_ubs_io_disk_alert_threshold_percent{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 100
+memcache_ubs_io_disk_percentage_used{rank="0",disk_path="/data/disk0"} 100
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 3
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="stale"} 1
+```
+
+**Client bandwidth and latency**
+
+`operation` is `batch_put`, `batch_get` or `batch_exist`. Successful reports reset window bytes, duration and call count. Failures accumulate until the next report. Zero cumulative bytes suppress `memcache_bandwidth_bytes`, `memcache_bandwidth_bytes_cum_total` and `memcache_bandwidth_bytes_per_sec` for that operation. `batch_exist` tracks only duration and latency.
+
+Here `batch_put` transferred 65536 bytes in 125 ms total, giving `65536 / 0.125 = 524288` B/s.
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
+| `memcache_bandwidth_bytes` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::totalBytes` | Bytes successfully transferred in the window |
+| `memcache_bandwidth_duration_ms` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::totalDurationMs` | Sum of call durations in the window in milliseconds, dropping fractional milliseconds |
 | `memcache_bandwidth_bytes_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::cumTotalBytes` | Cumulative number of bytes transferred (cumulative since startup) |
-| `memcache_bandwidth_duration_ms_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::cumTotalDurationMs` | Accumulated time (ms, accumulated since startup) |
-# HELP memcache_bandwidth_latency_seconds Client bandwidth operation latency in seconds
-| `memcache_bandwidth_bytes_per_sec` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::bytesPerSec` | Instantaneous bandwidth (B/s) |
+| `memcache_bandwidth_duration_ms_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::cumTotalDurationMs` | Cumulative call duration in milliseconds since startup |
+| `memcache_bandwidth_latency_seconds` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist`,`quantile`=`P50`\|`P90`\|`P99`\|`Avg` | `BandwidthMetricData::latencyP50`/`P90`/`P99`/`Avg` | Latency in seconds. `P50`, `P90` and `P99` are sample percentiles and `Avg` is the window mean |
+| `memcache_bandwidth_bytes_per_sec` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::bytesPerSec` | Successful window bytes divided by cumulative call seconds (B/s), or 0 for zero duration |
+
+**UBS IO resources and per-disk bandwidth**
+
+Capacity and usage aggregate by rank in bytes. When UBS IO is unavailable or resource lookup fails all six totals are zero and disk samples are absent. Each rank reports up to 16 disks. Invalid bandwidth can also appear as zero. The API omits `bandwidthValid`.
+
+| Metric | Type | Labels | Source | Meaning |
+|---|---|---|---|---|
 | `memcache_ubs_io_disk_capacity_bytes` | gauge | `rank` | `UbsIoMetricData::diskCap` | SSD total capacity |
 | `memcache_ubs_io_disk_used_bytes` | gauge | `rank` | `UbsIoMetricData::diskUsed` | SSD used capacity |
 | `memcache_ubs_io_mem_capacity_bytes` | gauge | `rank` | `UbsIoMetricData::memCap` | Total memory capacity |
 | `memcache_ubs_io_mem_used_bytes` | gauge | `rank` | `UbsIoMetricData::memUsed` | Memory used capacity |
 | `memcache_ubs_io_disk_num` | gauge | `rank` | `UbsIoMetricData::diskNum` | Total number of disks |
-| `memcache_ubs_io_fault_disk_num` | gauge | `rank` | `UbsIoMetricData::faultDiskNum` | Number of failed disks |
-| `memcache_ubs_io_disk_status` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::status` | Single disk status (0=normal) |
-| `memcache_ubs_io_disk_read_bandwidth_bytes_per_sec` | gauge | `rank`, `disk_path` | `UbsIoPerDiskMetric::readBandwidth` | Single disk read bandwidth |
-| `memcache_ubs_io_disk_write_bandwidth_bytes_per_sec` | gauge | `rank`, `disk_path` | `UbsIoPerDiskMetric::writeBandwidth` | Single disk write bandwidth |
-| `memcache_ubs_io_disk_total_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::totalBandwidth` | Total bandwidth of single disk |
+| `memcache_ubs_io_fault_disk_num` | gauge | `rank` | `UbsIoMetricData::faultDiskNum` | Disks with nonzero status. SMART alerts alone do not count as disk failures |
+| `memcache_ubs_io_disk_status` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::status` | UBS IO disk status (0 healthy, 1 faulty). Any nonzero value counts as a fault |
+| `memcache_ubs_io_disk_read_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::readBandwidth` | Disk read bandwidth (B/s) |
+| `memcache_ubs_io_disk_write_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::writeBandwidth` | Disk write bandwidth (B/s) |
+| `memcache_ubs_io_disk_total_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::totalBandwidth` | Combined disk read and write bandwidth (B/s) |
 
 ### Error example
+
+Failures such as segment or key count lookup still return `HTTP 200` with a JSON body. Missing client reports or failed disk SMART samples leave other metrics available.
 
 `application/json; charset=utf-8`:
 
 ```json
 {
   "success": false,
-  "error_message": "actual error reason",
+  "error_message": "Internal server error",
   "timestamp": 0
 }
 ```
@@ -487,8 +688,8 @@ The following table explains each item in order of output.
 | Field | Meaning | Source |
 |---|---|---|
 | `success` | Whether the request is successful; the error scenario is fixed to `false` | Global unified error return rule |
-| `error_message` | Actual error cause; here is only a format example | Global error return format rules |
-| `timestamp` | Timestamp field in error return format | Global error return format rules |
+| `error_message` | `Internal server error` on metric generation failure | Global error format |
+| `timestamp` | Unix seconds when generating the error response. `0` is a placeholder | Global error format |
 
 ## 6 `GET /metrics/summary`
 
@@ -837,7 +1038,7 @@ curl "http://127.0.0.1:8000/query_key?key=key_a"
 |---|---|---|
 | `key` | Current query key | HTTP interface return field |
 | `size` | Total object size | `MemObjQueryInfo::size_` |
-| `prot` | Object access property | `MemObjQueryInfo::prot_` |
+| `prot` | Deprecated, always 0 | `MemObjQueryInfo::prot_` |
 | `numBlobs` | Number of blobs corresponding to the current object | `MemObjQueryInfo::numBlobs_` |
 | `valid` | Is the current key valid? | `MemObjQueryInfo::valid_` |
 | `blobs` | blob description information list | `MemObjQueryInfo::blobs_` |
@@ -929,7 +1130,7 @@ curl "http://127.0.0.1:8000/batch_query_keys?keys=key_a,key_b"
 | `data` | Query result array returned in request order | Success body contract |
 | `data[].key` | The key | corresponding to the current result is consistent with `/query_key` |
 | `data[].size` | The total size of the object | is consistent with `/query_key` |
-| `data[].prot` | Object access properties | are consistent with `/query_key` |
+| `data[].prot` | Deprecated, always 0 | Matches `/query_key` |
 | `data[].numBlobs` | The number of blobs corresponding to the current object | is consistent with `/query_key` |
 | `data[].valid` | Is the current key valid? | is consistent with `/query_key` |
 | `data[].blobs` | blob description information list | is consistent with `/query_key` |
@@ -987,7 +1188,7 @@ curl -X DELETE "http://127.0.0.1:8000/key?key=demo_key&flags=2"
 | Parameter name | Type | Required | Description |
 |---|---|---|---|
 | `key` | String | Yes | Business KV Cache key to delete |
-| `flags` | UInt32 | No | Deletion flags; default `0`. `1` requests lazy deletion (`MMC_REMOVE_FLAG_LAZY`); `2` retains the SSD replica (`MMC_REMOVE_FLAG_KEEP_SSD`). Unknown bits return an error. With both set, memory receives priority lazy eviction and only memory is released; SSD data and metadata are retained. SSD-only keys return success without deletion; memory-only keys behave like ordinary lazy deletion. With sharded LRU (`lruType=sharded_lru`), lazy keys still precede normal keys, but first-marked order applies only within each shard; neither cross-shard nor candidate-list processing guarantees strict FIFO. |
+| `flags` | UInt32 | No | Default `0`. `1` enables lazy deletion (`MMC_REMOVE_FLAG_LAZY`), `2` retains SSD on immediate deletion (`MMC_REMOVE_FLAG_KEEP_SSD`). Unknown bits fail. Combined flags use ordinary `LAZY` eviction for memory keys. `KEEP_SSD` takes effect only on immediate fallback such as SSD-only, which succeeds. Sharded LRU (`lruType=sharded_lru`) prioritizes lazy keys in first-marked order within a shard. Cross-shard and candidate list paths cannot guarantee strict FIFO |
 
 ### Successful Examples
 
@@ -1375,7 +1576,8 @@ For a single `drain_id`, each statistic is a top-level field.
   "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
   "status": "done",
   "total_keys": 8,
-  "successful_keys": 8,
+  "successful_keys": 7,
+  "evicted_keys": 1,
   "skipped_keys": 0,
   "failed_keys": 0,
   "oom_keys": 0,
@@ -1408,7 +1610,8 @@ Omit `drain_id` to list all jobs.
       "drain_id": "3f2a9c1d-7b4e-4a51-9c02-8d1f6e5b0a73",
       "status": "done",
       "total_keys": 8,
-      "successful_keys": 8,
+      "successful_keys": 7,
+      "evicted_keys": 1,
       "skipped_keys": 0,
       "failed_keys": 0,
       "oom_keys": 0,
@@ -1443,7 +1646,8 @@ Example with no recorded jobs and no draining ranks
 | `status` | `submitted` means queued or running. `done` means the migration process finished. `failed` means the job failed. `cancelled` means the job stopped after cancellation. | `MmcDrainStats::status` |
 | `total_keys` / `total_blobs` | Keys and blobs scheduled for migration, counting source HBM and DRAM replicas only | Snapshot and migration plan |
 | `moved_blobs` / `moved_bytes` | Blobs and bytes already moved, available while the job runs | Migration progress |
-| `successful_keys` | Keys whose planned replicas all migrated | Final totals |
+| `successful_keys` | Keys with all planned replicas migrated and no subsequent whole-key removal by this task’s OOM retries | At completion |
+| `evicted_keys` | Fully migrated keys subsequently removed in full by this task’s OOM retries. Exclude partial releases. Count each key once and keep transferred blobs and bytes in totals | At completion |
 | `skipped_keys` | Keys skipped because source replicas disappeared or for similar reasons | Final totals |
 | `failed_keys` | Keys that failed for reasons other than insufficient space, such as no eligible target or a copy error | Final totals |
 | `oom_keys` | Keys that remained unmigrated for lack of space after evicting cold replicas in LRU order on target and draining ranks and retrying | Final totals |
@@ -1847,7 +2051,7 @@ none
 Evict the specified KV cache. Determine behavior based on the `locations` field:
 
 - **`locations` or `locations` is not specified as `null`**: Delete key globally (all levels)
-- **`locations` is specified**: Move the key down one level from the current level (such as DRAM → SSD)
+- **With non-null `locations`**, only DRAM to SSD eviction is supported. Release DRAM directly if SSD space is insufficient. Skip missing keys, keys without eligible DRAM replicas, active soft pins and active DRAM read/write leases. Unfinished DRAM writes alone are reclaimable after write lease expiry.
 
 ### curl
 
@@ -1862,7 +2066,7 @@ curl -X POST "http://127.0.0.1:8000/memory/evict" \
   -H "Content-Type: application/json" \
   -d '{"chunk_hashes": ["a1b2c3d4..."], "flags": 1}'
 
-# Move down one tier (locations specified)
+# Evict DRAM replicas with locations specified
 curl -X POST "http://127.0.0.1:8000/memory/evict" \
   -H "Content-Type: application/json" \
   -d '{"chunk_hashes": ["a1b2c3d4..."], "locations": ["LocalCPUBackend"]}'
@@ -1875,8 +2079,8 @@ The request body is in JSON format:
 | Parameter name | Type | Required | Description |
 |---|---|---|---|
 | `chunk_hashes` | Array[String] | Yes | List of chunk hashes to evict |
-| `locations` | Array[String] | No | Target locations; omitted or `null` requests global deletion |
-| `flags` | UInt32 | No | Deletion flags used only when `locations` is omitted (global deletion); default `0`. `1` requests lazy deletion; `2` retains the SSD replica. Unknown bits return an error. With both set, memory receives priority lazy eviction; eviction releases only memory and retains the SSD replica. A nonzero value with `locations` returns an error (explicit `0` is equivalent to omission). With sharded LRU, first-marked order applies only within each shard; strict FIFO is not guaranteed across shards. |
+| `locations` | Array[String] | No | Omit or set to `null` for global removal. Only non-null presence selects eviction mode. List contents do not select media |
+| `flags` | UInt32 | No | Global deletion only. Default `0`, `1` lazy, `2` retain SSD. Unknown bits fail. Combined flags preserve ordinary lazy eviction for memory and keep SSD only on immediate fallback such as SSD-only. Nonzero flags with `locations` fail. Explicit `0` equals omission. Lazy FIFO follows first marking within each shard only |
 
 ### Successful Examples
 
@@ -1895,8 +2099,8 @@ The request body is in JSON format:
 | Field | Meaning | Source |
 |---|---|---|
 | `status` | Operation status; always `success` on success | Successful response contract |
-| `num_evicted` | Number of chunks actually evicted (released or demoted). Includes memory released by `KEEP_SSD`, but excludes keys merely marked for lazy deletion. Counts actual results: lazy deletion of an SSD-only key becomes immediate full deletion and is included here. Repeating `KEEP_SSD` (including with `LAZY`) on an SSD-only key releases nothing and increments neither counter. | Successful response contract |
-| `num_marked` | Number of chunks only marked for lazy deletion. These keys remain accessible until natural eviction under memory pressure. Counts actual results: only lazy deletion of memory-tier keys increments this counter. | Successful response contract |
+| `num_evicted` | With non-null `locations`, count distinct keys accepted for release or demotion, excluding skips even if asynchronous work remains. Global deletion counts memory released by `KEEP_SSD` and full immediate deletion on SSD-only lazy fallback. Repeating `KEEP_SSD` on SSD-only with or without `LAZY` changes neither count | Success response |
+| `num_marked` | Memory chunks marked lazy only. They remain accessible until pressure causes natural eviction. Always `0` with non-null `locations` | Success response |
 
 ### Error example
 

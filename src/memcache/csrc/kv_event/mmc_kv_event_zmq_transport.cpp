@@ -11,9 +11,14 @@
 */
 #include "mmc_kv_event_zmq_transport.h"
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <zmq.h>
 
+#include <cerrno>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "mmc_kv_event.h"
@@ -30,25 +35,111 @@ constexpr int K_ZMQ_IPV6_ENABLED = 1;
 constexpr size_t K_CURVE_KEY_BIN_SIZE = 32;
 constexpr size_t K_CURVE_KEY_Z85_LEN = 40;
 
-void ApplyCurveServer(void *socket, const KvEventConfig &config)
+/**
+ * @brief Use the first matching local interface with a valid index to supply the IPv6 scope for libzmq.
+ * @param endpoint [in/out] Bracketed link-local IPv6 endpoint without a scope. On success, the interface
+ *                          index is inserted before the closing bracket, e.g. tcp://[fe80::1%5]:5557.
+ * @param target   [in] Binary IPv6 address from the endpoint to match against local interface addresses.
+ * @return true if the scope was added, false if interface enumeration failed or no usable match was found.
+ */
+bool AddLinkLocalScope(std::string &endpoint, const in6_addr &target)
 {
-    if (!config.curveEnable) {
-        return;
+    const auto end = endpoint.rfind(']');
+    ifaddrs *interfaces = nullptr;
+    if (getifaddrs(&interfaces) != 0) {
+        const int error = errno;
+        MMC_LOG_ERROR("kv_events: cannot list local interfaces for "
+                      << endpoint << ": " << std::strerror(error)
+                      << ". Specify the interface in ock.mmc.kv_events.endpoint, e.g. " << endpoint.substr(0, end)
+                      << "%eth0" << endpoint.substr(end) << " for eth0.");
+        return false;
     }
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> guard(interfaces, freeifaddrs);
+    for (auto *ifa = interfaces; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET6) {
+            continue;
+        }
+        const auto *local = reinterpret_cast<const sockaddr_in6 *>(ifa->ifa_addr);
+        if (!IN6_ARE_ADDR_EQUAL(&local->sin6_addr, &target)) {
+            continue;
+        }
+        const auto index = if_nametoindex(ifa->ifa_name);
+        if (index != 0) {
+            endpoint.insert(end, "%" + std::to_string(index));
+            return true;
+        }
+    }
+    MMC_LOG_ERROR("kv_events: no usable local interface for "
+                  << endpoint
+                  << ". Check /proc/net/if_inet6 and set ock.mmc.kv_events.endpoint to a local IPv6 address.");
+    return false;
+}
+
+/**
+ * @brief Check that the TCP host is an IPv4 address or a bracketed IPv6 address before calling zmq_bind.
+ * @param endpoint [in/out] Bind endpoint. Only link-local IPv6 addresses without an explicit scope are
+ *                          updated. Non-TCP endpoints pass through unchanged.
+ * @return true to proceed with binding, false if the host is invalid or the scope cannot be resolved.
+ */
+bool PrepareBindEndpoint(std::string &endpoint)
+{
+    constexpr std::string_view prefix = "tcp://";
+    if (endpoint.compare(0, prefix.size(), prefix) != 0) {
+        return true;
+    }
+    const auto hostPort = endpoint.substr(prefix.size());
+    const auto host = hostPort.substr(0, hostPort.rfind(':'));
+    in_addr ipv4{};
+    if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
+        return true;
+    }
+    if (host.empty() || host.front() != '[' || host.back() != ']') {
+        MMC_LOG_ERROR("kv_events disabled: invalid ock.mmc.kv_events.endpoint "
+                      << endpoint
+                      << ". Use an IPv4 address or enclose IPv6 in square brackets, e.g. "
+                         "tcp://0.0.0.0:5557 or tcp://[fe80::1]:5557. Meta Service will continue starting.");
+        return false;
+    }
+
+    constexpr size_t bracketCount = 2;
+    const auto address = host.substr(1, host.size() - bracketCount);
+    const auto zone = address.find('%');
+    in6_addr ipv6{};
+    if (inet_pton(AF_INET6, address.substr(0, zone).c_str(), &ipv6) != 1) {
+        MMC_LOG_ERROR("kv_events disabled: invalid IPv6 address in ock.mmc.kv_events.endpoint "
+                      << endpoint << ". Use a local IPv6 address, e.g. tcp://[fe80::1]:5557.");
+        return false;
+    }
+    if (zone != std::string::npos || !IN6_IS_ADDR_LINKLOCAL(&ipv6)) {
+        return true;
+    }
+    return AddLinkLocalScope(endpoint, ipv6);
+}
+
+bool ValidateCurveServerKeys(const KvEventConfig &config)
+{
     if (config.curveServerPublicKey.empty() || config.curveServerSecretKey.empty()) {
         MMC_LOG_ERROR("kv_events: curve_enable=true but server key is missing, FALLBACK TO PLAINTEXT");
-        return;
+        return false;
     }
     if (config.curveServerPublicKey.size() != K_CURVE_KEY_Z85_LEN ||
         config.curveServerSecretKey.size() != K_CURVE_KEY_Z85_LEN) {
         MMC_LOG_ERROR("kv_events: curve key length must be " << K_CURVE_KEY_Z85_LEN
                                                              << " Z85 chars, FALLBACK TO PLAINTEXT");
-        return;
+        return false;
     }
     uint8_t dummy[K_CURVE_KEY_BIN_SIZE] = {0};
     if (zmq_z85_decode(dummy, config.curveServerPublicKey.c_str()) == nullptr ||
         zmq_z85_decode(dummy, config.curveServerSecretKey.c_str()) == nullptr) {
         MMC_LOG_ERROR("kv_events: invalid CURVE key, FALLBACK TO PLAINTEXT");
+        return false;
+    }
+    return true;
+}
+
+void ApplyCurveServer(void *socket, const KvEventConfig &config)
+{
+    if (!config.curveEnable || !ValidateCurveServerKeys(config)) {
         return;
     }
     int on = 1;
@@ -177,6 +268,11 @@ std::unique_ptr<IKvEventTransport> MakeZmqPubTransport(const KvEventConfig &conf
         return nullptr;
     }
 
+    auto endpoint = config.bindEndpoint;
+    if (!PrepareBindEndpoint(endpoint)) {
+        return nullptr;
+    }
+
     void *context = zmq_ctx_new();
     if (context == nullptr) {
         MMC_LOG_ERROR("kv_events: failed to create ZMQ context");
@@ -193,22 +289,20 @@ std::unique_ptr<IKvEventTransport> MakeZmqPubTransport(const KvEventConfig &conf
     (void)zmq_setsockopt(socket, ZMQ_SNDHWM, &hwm, sizeof(hwm));
     int linger = K_ZMQ_LINGER_MS;
     (void)zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
-    // ZMQ_IPV6 must be set before bind. Enabling it makes the socket dual-stack:
-    // it accepts connections from both IPv4 and IPv6 hosts (see ZMQ_IPV6 in the
-    // zmq_setsockopt docs), so binding "tcp://*:port" covers both families.
+    // Enable dual-stack support before bind for both IPv4 and IPv6 endpoints.
     int ipv6 = K_ZMQ_IPV6_ENABLED;
     (void)zmq_setsockopt(socket, ZMQ_IPV6, &ipv6, sizeof(ipv6));
 
     ApplyCurveServer(socket, config);
 
-    if (zmq_bind(socket, config.bindEndpoint.c_str()) != 0) {
-        MMC_LOG_ERROR("kv_events: zmq_bind failed for " << config.bindEndpoint << ": " << zmq_strerror(zmq_errno()));
+    if (zmq_bind(socket, endpoint.c_str()) != 0) {
+        MMC_LOG_ERROR("kv_events: zmq_bind failed for " << endpoint << ": " << zmq_strerror(zmq_errno()));
         zmq_close(socket);
         zmq_ctx_destroy(context);
         return nullptr;
     }
 
-    MMC_LOG_TRACE("kv_events publisher bound on " << config.bindEndpoint << " topic=" << config.topic << " model_name="
+    MMC_LOG_TRACE("kv_events publisher bound on " << endpoint << " topic=" << config.topic << " model_name="
                                                   << config.modelName << " tenant_id=" << config.tenantId);
     return std::make_unique<ZmqPubTransport>(context, socket, config.topic);
 }

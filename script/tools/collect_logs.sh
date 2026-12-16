@@ -16,7 +16,7 @@
 #   1. Environment: kernel/OS/HDK/CANN/memcache/memfabric/vllm_ascend versions
 #   2. Logs:
 #      - ptracer/telemetry: /var/log/memfabric_hybrid/
-#      - meta service:      /var/log/memcache_hybrid/
+#      - MemCache logs and traces: configured log_path/{logs,ptrace}/
 #      - Ascend plog:       /root/ascend/log/debug/plog
 #      - kernel ring buf:   dmesg
 #
@@ -57,6 +57,7 @@ readonly ARCHIVE_PREFIX="memcache_log_dump"
 
 # ---- Options (mutable) -----------------------------------------------------
 OUTPUT_DIR="${DEFAULT_OUTPUT_DIR}"
+EXTRA_LOG_ROOTS=()
 COLLECT_PLOG="y"
 COLLECT_DMESG="y"
 MAX_SIZE_MB="${DEFAULT_MAX_SIZE_MB}"
@@ -75,6 +76,7 @@ One-click collection of MemCache environment info and logs for troubleshooting.
 
 Options:
   --output-dir=<dir>   Output directory for the tar.gz archive (default: current dir)
+  --log-path=<dir>     Also collect logs/ and ptrace/ from this absolute path (repeatable)
   --no-plog            Skip Ascend plog collection (useful when plog is huge)
   --no-dmesg           Skip kernel dmesg collection
   --max-size=<MB>      Max size (MB) per log directory, skip if larger (default: ${DEFAULT_MAX_SIZE_MB})
@@ -88,7 +90,7 @@ Collected items:
     - NPU device info, running processes, disk/memory usage
   Logs:
     - ptracer/telemetry:  ${MEMFABRIC_LOG_DIR}/
-    - meta service:       ${MEMCACHE_LOG_DIR}/
+    - MemCache logs and traces: configured log_path (default: ${MEMCACHE_LOG_DIR})
     - Ascend plog:         ${PLOG_DIR}/
     - kernel ring buffer:  dmesg
 
@@ -102,6 +104,10 @@ parse_args() {
         case "$1" in
         --output-dir=*)
             OUTPUT_DIR="${1#*=}"
+            shift
+            ;;
+        --log-path=/*)
+            EXTRA_LOG_ROOTS+=("${1#*=}")
             shift
             ;;
         --no-plog)
@@ -336,6 +342,57 @@ collect_log_dir() {
     fi
 }
 
+# Match the configuration parser: trim whitespace and split on the first '='.
+configured_log_root() {
+    local cfg="$1"
+    [[ -f "$cfg" ]] || return 0
+    awk '/^[[:space:]]*ock\.mmc\.log_path[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        sub(/[[:space:]]+$/, "")
+        print
+        exit
+    }' "$cfg"
+}
+
+collect_memcache_logs() {
+    local dest="$1" cfg root exe subdir name
+    local -a roots=("$MEMCACHE_LOG_DIR" "${EXTRA_LOG_ROOTS[@]}")
+    local -A seen=()
+    local default_cfg="$MEMCACHE_INSTALL_DIR/latest/config/mmc.conf"
+    for cfg in "${MMC_META_CONFIG_PATH:-$default_cfg}" "${MMC_LOCAL_CONFIG_PATH:-$default_cfg}"; do
+        root=$(configured_log_root "$cfg")
+        [[ -n "$root" ]] || continue
+        if [[ "$root" == /* ]]; then
+            roots+=("$root")
+            continue
+        fi
+        # Relative paths use the parent of the process executable's bin directory.
+        for exe in "$(command -v python3)" "$(command -v mmc_meta_service)" \
+                   "$MEMCACHE_INSTALL_DIR/latest/$(uname -m)-linux/bin/mmc_meta_service"; do
+            [[ -x "$exe" ]] || continue
+            exe=$(realpath -e -- "$exe") || continue
+            roots+=("$(dirname "$(dirname "$exe")")/$root")
+        done
+        print_info "relative log_path in $cfg: use --log-path for a different executable"
+    done
+
+    for root in "${roots[@]}"; do
+        [[ -d "$root" && ! -L "$root" ]] || continue
+        root=$(realpath -e -- "$root") || continue
+        [[ -z "${seen[$root]:-}" ]] || continue
+        name=memcache_hybrid
+        if (( ${#seen[@]} )); then
+            name="memcache_hybrid_${#seen[@]}"
+        fi
+        seen[$root]=1
+        # A custom root can be a shared volume. Never copy its unrelated contents.
+        for subdir in logs ptrace; do
+            [[ -d "$root/$subdir" && ! -L "$root/$subdir" ]] || continue
+            collect_log_dir "$root/$subdir" "$dest/$name/$subdir" "$root/$subdir"
+        done
+    done
+}
+
 # ---- dmesg collection -------------------------------------------------------
 collect_dmesg() {
     local out_file="$1"
@@ -383,7 +440,7 @@ main() {
     # 3. Log directories
     echo ""
     collect_log_dir "$MEMFABRIC_LOG_DIR" "${staging_dir}/logs/memfabric_hybrid" "memfabric_hybrid"
-    collect_log_dir "$MEMCACHE_LOG_DIR"  "${staging_dir}/logs/memcache_hybrid"  "memcache_hybrid"
+    collect_memcache_logs "${staging_dir}/logs"
 
     if [[ "$COLLECT_PLOG" == "y" ]]; then
         collect_log_dir "$PLOG_DIR" "${staging_dir}/logs/plog" "plog"

@@ -32,9 +32,9 @@ constexpr const char *EXCEEDS_LIMIT_LOG = "exceeds limit";
 constexpr const char *PACKER_LOG_TAG = "mmc_msg_packer.h";
 } // namespace
 
-class TestMmcMetaService : public testing::Test {
+class TestMmcMetaServiceNet : public testing::Test {
 public:
-    TestMmcMetaService();
+    TestMmcMetaServiceNet();
 
     void SetUp() override;
 
@@ -42,14 +42,14 @@ public:
 
 protected:
 };
-TestMmcMetaService::TestMmcMetaService() {}
+TestMmcMetaServiceNet::TestMmcMetaServiceNet() {}
 
-void TestMmcMetaService::SetUp()
+void TestMmcMetaServiceNet::SetUp()
 {
     cout << "this is NetEngine TEST_F setup:" << endl;
 }
 
-void TestMmcMetaService::TearDown()
+void TestMmcMetaServiceNet::TearDown()
 {
     cout << "this is NetEngine TEST_F teardown" << endl;
 }
@@ -62,7 +62,8 @@ static void UrlStringToChar(std::string &urlString, char *urlChar)
     urlChar[urlString.length()] = '\0';
 }
 
-TEST_F(TestMmcMetaService, Init)
+// After service startup the allocation RPC should return one blob of the requested size.
+TEST_F(TestMmcMetaServiceNet, Init)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -113,7 +114,8 @@ TEST_F(TestMmcMetaService, Init)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, ExistRequest)
+// Single-key existence requests should distinguish a committed key from a missing key.
+TEST_F(TestMmcMetaServiceNet, ExistRequest)
 {
     GTEST_SKIP() << "stuck for long time, skipping test";
     std::string metaUrl = "tcp://127.0.0.1:5678";
@@ -136,7 +138,8 @@ TEST_F(TestMmcMetaService, ExistRequest)
     auto metaService = MmcMakeRef<MmcMetaService>("testMetaService");
     ASSERT_TRUE(metaService->Start(metaServiceConfig) == MMC_OK);
     mmc_local_service_config_t localServiceConfig = {
-        "", 0, 0, 1, "", "", "", "", 0, "device_sdma", 0, 0, 104857600, 104857600, 0, 0, {}, 0, nullptr, {}, {}};
+        "",        0,         0, 1, "", "", "",      "", 0,  "device_sdma", 0, 0,
+        104857600, 104857600, 0, 0, {}, 0,  nullptr, {}, {}, "in_process"};
     localServiceConfig.logLevel = INFO_LEVEL;
     localServiceConfig.accTlsConfig.tlsEnable = false;
     UrlStringToChar(metaUrl, localServiceConfig.discoveryURL);
@@ -175,7 +178,7 @@ TEST_F(TestMmcMetaService, ExistRequest)
 // Exercise the full TCP and serialization/deserialization path through MmcClientDefault::IsExist.
 // Verify hit/miss results and the absence of deserialization ERROR logs in the capture window. The old bug parsed
 // IsExistResponse as Response and incorrectly logged "Deserialize container size: 0 exceeds limit" on stream exhaustion.
-TEST_F(TestMmcMetaService, IsExistClientRoundTrip)
+TEST_F(TestMmcMetaServiceNet, IsExistClientRoundTrip)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -263,7 +266,8 @@ TEST_F(TestMmcMetaService, IsExistClientRoundTrip)
         << "IsExist triggered packer error log: " << capturedLogs;
 }
 
-TEST_F(TestMmcMetaService, BatchExistRequest)
+// Batch existence should return the expected status for each input in order.
+TEST_F(TestMmcMetaServiceNet, BatchExistRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -341,7 +345,8 @@ TEST_F(TestMmcMetaService, BatchExistRequest)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, QueryRequest)
+// A query should return valid size and replica data for a hit and invalid metadata for a miss.
+TEST_F(TestMmcMetaServiceNet, QueryRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";
@@ -403,7 +408,8 @@ TEST_F(TestMmcMetaService, QueryRequest)
     metaService->Stop();
 }
 
-TEST_F(TestMmcMetaService, BatchQueryRequest)
+// Batch queries should preserve order, sizes and replica counts and report zero protection fields.
+TEST_F(TestMmcMetaServiceNet, BatchQueryRequest)
 {
     std::string metaUrl = "tcp://127.0.0.1:5678";
     std::string bmUrl = "tcp://127.0.0.1:5681";

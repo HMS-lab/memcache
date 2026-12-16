@@ -22,6 +22,31 @@ public:
     void TearDown() override {}
 };
 
+// The current message should carry all bandwidth entries and per-disk SMART samples in order.
+TEST_F(TestProtoMsg, StatsReportRequest_DiskHealthRoundTrip)
+{
+    constexpr uint8_t percentageUsed = 82;
+    constexpr uint64_t existBytes = 4096;
+    constexpr auto existIndex = static_cast<size_t>(MetricOp::BATCH_EXIST);
+    StatsReportRequest req;
+    req.bandwidths_[existIndex].totalBytes = existBytes;
+    req.ubsIo_.perDiskCount = 1;
+    auto &health = req.ubsIo_.perDisk[0].health;
+    health.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    health.percentageUsed = percentageUsed;
+    health.alarmFlags = UBSIO_DISK_ALARM_ENDURANCE_WARNING;
+    NetMsgPacker packer;
+    ASSERT_EQ(req.Serialize(packer), MMC_OK);
+    StatsReportRequest decoded;
+    NetMsgUnpacker unpacker(packer.String());
+    ASSERT_EQ(decoded.Deserialize(unpacker), MMC_OK);
+    EXPECT_EQ(decoded.bandwidths_[existIndex].totalBytes, existBytes);
+    ASSERT_EQ(decoded.ubsIo_.perDiskCount, 1U);
+    EXPECT_EQ(decoded.ubsIo_.perDisk[0].health.sampleStatus, UBSIO_DISK_HEALTH_OK);
+    EXPECT_EQ(decoded.ubsIo_.perDisk[0].health.percentageUsed, percentageUsed);
+    EXPECT_EQ(decoded.ubsIo_.perDisk[0].health.alarmFlags, UBSIO_DISK_ALARM_ENDURANCE_WARNING);
+}
+
 // BlobDeleteRequest serialization/deserialization
 TEST_F(TestProtoMsg, BlobDeleteRequest_SerializeDeserialize)
 {
@@ -106,6 +131,10 @@ TEST_F(TestProtoMsg, BmRegisterRequestStorageEnabledRoundTrips)
         request.role_ = "memory";
         request.storageEnabled_ = true;
         request.ssdMetadataSeparated_ = separated;
+        request.blobList_.emplace_back("recover_key", MmcMemBlobDesc{});
+        if (separated) {
+            request.sessionIds_ = {"recover_session"};
+        }
         NetMsgPacker packer;
         ASSERT_EQ(request.Serialize(packer), MMC_OK);
         BmRegisterRequest decoded;
@@ -116,6 +145,7 @@ TEST_F(TestProtoMsg, BmRegisterRequestStorageEnabledRoundTrips)
         EXPECT_EQ(decoded.role_, request.role_);
         EXPECT_TRUE(decoded.storageEnabled_);
         EXPECT_EQ(decoded.ssdMetadataSeparated_, separated);
+        EXPECT_EQ(decoded.sessionIds_, request.sessionIds_);
     }
 }
 
@@ -221,17 +251,19 @@ TEST_F(TestProtoMsg, BatchStorageStatMessagesRoundTrip)
 {
     constexpr int16_t batchStorageStatMsgId = 29;
     const std::vector<std::string> keys = {"stat_first", "stat_second"};
-    BatchStorageStatRequest request(keys);
+    BatchStorageStatRequest request(keys, false);
     NetMsgPacker requestPacker;
     ASSERT_EQ(request.Serialize(requestPacker), MMC_OK);
     BatchStorageStatRequest decodedRequest;
     NetMsgUnpacker requestUnpacker(requestPacker.String());
     ASSERT_EQ(decodedRequest.Deserialize(requestUnpacker), MMC_OK);
     EXPECT_EQ(decodedRequest.keys_, keys);
+    EXPECT_FALSE(decodedRequest.withSession_);
 
     const std::vector<Result> results = {MMC_OK, MMC_UNMATCHED_KEY};
     const std::vector<uint64_t> sizes = {4096U, 0U};
-    BatchStorageStatResponse response(results, sizes);
+    const std::vector<std::string> sessionIds = {"stat-session", ""};
+    BatchStorageStatResponse response(results, sizes, sessionIds);
     NetMsgPacker responsePacker;
     ASSERT_EQ(response.Serialize(responsePacker), MMC_OK);
     BatchStorageStatResponse decodedResponse;
@@ -239,6 +271,7 @@ TEST_F(TestProtoMsg, BatchStorageStatMessagesRoundTrip)
     ASSERT_EQ(decodedResponse.Deserialize(responseUnpacker), MMC_OK);
     EXPECT_EQ(decodedResponse.results_, results);
     EXPECT_EQ(decodedResponse.sizes_, sizes);
+    EXPECT_EQ(decodedResponse.sessionIds_, sessionIds);
     EXPECT_EQ(static_cast<int16_t>(LM_BATCH_STORAGE_STAT_REQ), batchStorageStatMsgId);
     EXPECT_EQ(static_cast<int16_t>(LM_BATCH_STORAGE_STAT_REQ), static_cast<int16_t>(LM_BATCH_STORAGE_STAT_RESP));
     EXPECT_NE(static_cast<int16_t>(LM_BATCH_STORAGE_STAT_REQ), static_cast<int16_t>(ML_PREFETCH_REQ));

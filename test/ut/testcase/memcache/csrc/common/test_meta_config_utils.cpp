@@ -50,7 +50,7 @@ TEST_F(TestMetaConfigUtils, CreateDefaultMetaConfigReturnsExpectedDefaults)
     EXPECT_STREQ(config.logPath, "/var/log/memcache_hybrid");
     EXPECT_EQ(config.logRotationFileSize, 20 * 1024 * 1024);
     EXPECT_EQ(config.logRotationFileCount, 50);
-    EXPECT_EQ(config.logOutputTarget, LOG_OUTPUT_TARGET_FILE);
+    EXPECT_EQ(config.logOutputTarget, LOG_OUTPUT_TARGET_BOTH);
     EXPECT_EQ(config.evictThresholdHigh, 90U);
     EXPECT_EQ(config.evictThresholdLow, 80U);
     EXPECT_EQ(config.evictCheckIntervalSeconds, 5U);

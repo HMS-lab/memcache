@@ -39,6 +39,12 @@ public:
     virtual void ActivateRank(uint32_t rank) = 0;
 
     virtual Result Load(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList) = 0;
+
+    // Mark ranks draining and clear pending queues in O(ranks) without waiting for in-flight backups.
+    // Only for demotion reset. Marking blocks new backups and all state will be discarded.
+    // Require each implementation to provide nonblocking behavior through a pure virtual method.
+    // A default loop over DrainRank would wait for in-flight backups.
+    virtual void MarkRanksDraining(const std::vector<uint32_t> &ranks) = 0;
 };
 using MMCMetaBackUpMgrPtr = MmcRef<MMCMetaBackUpMgr>;
 } // namespace mmc

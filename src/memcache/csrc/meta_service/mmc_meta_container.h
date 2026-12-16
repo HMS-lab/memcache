@@ -73,10 +73,12 @@ public:
     // @return actually deleted key numbers
     virtual size_t EraseIfEmptyBatch(const std::vector<OwnedKey> &keys,
                                      const std::function<bool(const Value &)> &isEmptyFunc) = 0;
+    // With a pool, shards can invoke removeFunc concurrently. The caller must ensure thread safety.
+    // Without a pool calls are serial. Finish every shard and return the first non-MMC_OK result.
     virtual Result EraseAll(std::function<void(const Key &, const Value &)> removeFunc) = 0;
     virtual void EraseIf(std::function<bool(const Key &, const Value &)> matchFunc) = 0;
-    // Card class parallel pool (ShardLruPool): EraseIf / IterateIf shared and injected by meta manager on start-up;
-    // When not injected, both degrade into symbiosis.
+    // The manager supplies ShardLruPool at startup for EraseAll, EraseIf and IterateIf.
+    // All three run serially without it.
     virtual void SetShardLruPool(MmcThreadPoolPtr pool)
     {
         (void)pool;
@@ -88,20 +90,57 @@ public:
     virtual void GetAllKeys(std::vector<OwnedKey> &keys) = 0;
     virtual size_t GetKeyCount() = 0;
     virtual size_t GetKeyCount(MediaType mediaType) = 0;
-    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count) = 0;
+    /**
+     * @brief Bound ordinary or fallback candidates per medium, preferring expired fallback pins.
+     * @param mediaType       [in] Target medium
+     * @param count           [in] Maximum candidates requested
+     * @param allowPinned     [out] Optional indication of pin fallback
+     * @param targetRanks     [in] Target replica ranks
+     * @param pinnedOnly      [in] Select only pin fallback candidates
+     * @param firstLivePinned [out] Optional first evictable active pin index, or result length if absent
+     * @return At most count keys in selection order
+     */
+    virtual std::vector<OwnedKey> GetEvictCandidateKeys(MediaType mediaType, size_t count, bool *allowPinned = nullptr,
+                                                        const std::vector<uint32_t> &targetRanks = {},
+                                                        bool pinnedOnly = false, size_t *firstLivePinned = nullptr) = 0;
     virtual Result Promote(const Key &key) = 0;
     // Batch raising of cold heat: A batch of keyes with a lock to replace the O(N) sublock application/release from key Promote.
     // Batch scenes such as exist/Query (e. g. batch_is_exist) first collect the hit key and then call this interface.
-    virtual Result BatchPromote(const std::vector<Key> &keys) = 0;
+    // PromoteEntry optionally receives the object in value and per-key status in result (MMC_OK on hit,
+    // MMC_UNMATCHED_KEY on miss). Null skips an output. PromoteEntries combines lookup and promotion,
+    // reducing O(N) Get read locks to O(1) and avoiding a second map lookup. For std::string_view keys
+    // callers keep the underlying strings alive through this synchronous call.
+    struct PromoteEntry {
+        Key key;
+        Value *value = nullptr;
+        Result *result = nullptr;
+    };
+
+    virtual void PromoteEntries(const std::vector<PromoteEntry> &entries) = 0;
+
+    // Convenience overload equivalent to a PromoteEntry without output slots per key.
+    Result BatchPromote(const std::vector<Key> &keys)
+    {
+        std::vector<PromoteEntry> entries;
+        entries.reserve(keys.size());
+        for (const auto &key : keys) {
+            entries.push_back({key});
+        }
+        PromoteEntries(entries);
+        return MMC_OK;
+    }
     virtual Result Demote(const Key &key) = 0;
-    // Identity-checked variant for callers holding a Value from Get. Update LRU only if key still maps to expected,
-    // so deletion and recreation after Get cannot apply the old object's lazy/parked state to a new object (ABA).
+    /**
+     * @brief Recheck identity before lazy demotion and reject protected objects.
+     * @param key      [in] Object key
+     * @param expected [in] Previously obtained instance for identity checks
+     * @return MMC_OK or the corresponding identity or protection error
+     */
     virtual Result DemoteIfMatch(const Key &key, const Value &expected) = 0;
     virtual MediaType GetMediaType(const Key &key) = 0;
     virtual Result InsertLru(const Key &key, MediaType type) = 0;
     virtual Result InsertLruIfMatch(const Key &key, const Value &expected, MediaType type) = 0;
     virtual Result RemoveFromLru(const Key &key, MediaType type) = 0;
-
     virtual void MultiLevelElimination(const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarks,
                                        const std::vector<MediaType> &needEvictList,
                                        const std::vector<uint16_t> &nowMemoryThresholds,
@@ -126,6 +165,82 @@ public:
                                       std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
                                       MediaType mediaType, uint32_t yieldInterval = 0,
                                       uint32_t yieldDurationUs = 0) = 0;
+
+    // Append virtual methods here to preserve existing derived vtable prefixes.
+
+    // Shard count for bucketing parallel RebuildMeta work. Unsharded containers return one.
+    virtual uint32_t ShardCount() const
+    {
+        return 1;
+    }
+
+    virtual size_t ShardIndexOf(const Key &key) const
+    {
+        (void)key;
+        return 0;
+    }
+
+    // Mutate in place under the container lock. Return MMC_OK or MMC_UNMATCHED_KEY for insertion.
+    //The mutator locks shard then object to close the ABA window after Get and concurrent removal.
+    // The non-atomic default is only for lockless fallback or test containers.
+    virtual Result MutateIfPresent(const Key &key, const std::function<void(Value &)> &mutator)
+    {
+        Value value;
+        if (Get(key, value) != MMC_OK) {
+            return MMC_UNMATCHED_KEY;
+        }
+        mutator(value);
+        return MMC_OK;
+    }
+
+    /**
+     * @brief Install a protection predicate. The default ignores it.
+     * @param isPinnedFunc [in] Test current object protection
+     */
+    virtual void SetIsPinnedFunc(std::function<bool(const Value &)> isPinnedFunc)
+    {
+        (void)isPinnedFunc;
+    }
+    /**
+     * @brief With meta read and LRU write locks, verify identity, update pin indexes and optionally promote.
+     * @param key                [in] Object key
+     * @param expected           [in] Previous instance to verify
+     * @param updateFunc         [in] Update after identity validation and return status
+     * @param requireInMemoryLru [in] Require memory LRU membership
+     * @param promoteLru         [in] Promote to the hot end on success
+     * @return Identity or medium error, otherwise callback status
+     */
+    virtual Result UpdateIfMatch(const Key &key, const Value &expected,
+                                 const std::function<Result(const Value &)> &updateFunc,
+                                 bool requireInMemoryLru = false, bool promoteLru = false) = 0;
+
+    /**
+     * @brief Provide callback-driven expiry scans. The default skips scanning.
+     * @param isExpiredFunc    [in] Test for expiry
+     * @param clearExpiredFunc [in] Recheck and clear expired references, returning true on cleanup
+     * @param maxBatch         [in] Maximum expired keys to collect or clear per pass
+     * @param maxScan          [in] Maximum pinnedList_ nodes to inspect per pass
+     * @return Number cleared, zero by default
+     */
+    virtual size_t ExpirePinned(const std::function<bool(const Value &)> &isExpiredFunc,
+                                const std::function<bool(const Value &)> &clearExpiredFunc, size_t maxBatch = 4096,
+                                size_t maxScan = 4096)
+    {
+        (void)isExpiredFunc;
+        (void)clearExpiredFunc;
+        (void)maxBatch;
+        (void)maxScan;
+        return 0;
+    }
+
+    /**
+     * @brief Within budgets, clear confirmed expirations and restore ordinary memory LRU eligibility.
+     * @param nowMs    [in] Current monotonic milliseconds
+     * @param maxBatch [in] Maximum expired keys to collect or clear per pass
+     * @param maxScan  [in] Maximum pinnedList_ nodes to inspect per pass
+     * @return Expired objects cleared this pass
+     */
+    virtual size_t ExpirePinned(uint64_t nowMs, size_t maxBatch = 4096, size_t maxScan = 4096) = 0;
 };
 
 template<typename Key, typename Value>

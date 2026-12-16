@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
 */
 #include <algorithm>
+#include <array>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -196,15 +197,21 @@ void MmcUbsIoProxy::FreeScanKeyResult(const UbsioKvKeyInfo *items)
     DlUbsioApi::UbsioKvCacheFreeScanKeyResult(&items);
 }
 
-Result MmcUbsIoProxy::Put(const std::string &key, void *buf, size_t length)
+Result MmcUbsIoProxy::Put(const std::string &key, void *buf, size_t length, const std::string &sessionId)
 {
     MMC_ASSERT_LOG_AND_RETURN(started_, "started_ = " << started_, MMC_NOT_INITIALIZED);
     MMC_ASSERT_LOG_AND_RETURN(buf != nullptr, "buf is nullptr", MMC_INVALID_PARAM);
     MMC_ASSERT_LOG_AND_RETURN(!key.empty(), "key is empty", MMC_INVALID_PARAM);
 
+    if (sessionId.size() > UBSIO_KV_MAX_SESSION_BYTES || sessionId.find('\0') != std::string::npos) {
+        MMC_LOG_ERROR("Invalid UBS IO Session string, length:" << sessionId.size() << ".");
+        return MMC_INVALID_PARAM;
+    }
+
     uint32_t flags = 0;
     TP_TRACE_BEGIN(TP_MMC_UBS_IO_PUT);
-    int32_t ret = DlUbsioApi::UbsioPut(key.c_str(), buf, length, flags);
+    int32_t ret =
+        DlUbsioApi::UbsioPut(key.c_str(), buf, length, flags, sessionId.empty() ? nullptr : sessionId.c_str());
     TP_TRACE_END(TP_MMC_UBS_IO_PUT, ret);
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("ubsIo Put failed, key=" << key << ", ret=" << ret);
@@ -325,6 +332,11 @@ Result MmcUbsIoProxy::BatchGet(const std::vector<std::string> &keys, void **bufs
     return ret;
 }
 
+static bool ValidNdsReadRow(uint8_t slot, size_t count, size_t lengthCount)
+{
+    return slot != 0 && slot <= MAX_LOCAL_FILE_SLOT && count > 0 && count == lengthCount && count <= UINT32_MAX;
+}
+
 Result MmcUbsIoProxy::BatchGetWithHBM(const std::vector<std::string> &keys,
                                       std::vector<std::vector<void *>> &npuBufAddrs,
                                       std::vector<std::vector<size_t>> &npuBufLengths, std::vector<int> &results,
@@ -350,8 +362,7 @@ Result MmcUbsIoProxy::BatchGetWithHBM(const std::vector<std::string> &keys,
     std::vector<uint32_t> iovCounts(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto count = npuBufAddrs[i].size();
-        if (slots[i] == 0 || slots[i] > MAX_LOCAL_FILE_SLOT || count == 0 || count != npuBufLengths[i].size() ||
-            count > UINT32_MAX) {
+        if (!ValidNdsReadRow(slots[i], count, npuBufLengths[i].size())) {
             return MMC_INVALID_PARAM;
         }
         keyPtrs[i] = keys[i].c_str();
@@ -447,36 +458,120 @@ Result MmcUbsIoProxy::BatchGetLength(const std::vector<std::string> &keys, std::
     return ret;
 }
 
-Result MmcUbsIoProxy::BatchStat(const std::vector<std::string> &keys, std::vector<uint64_t> &sizes,
-                                std::vector<Result> &results)
+static std::vector<const char *> GetStringPointers(const std::vector<std::string> &values)
 {
-    MMC_ASSERT_LOG_AND_RETURN(started_, "started_ = " << started_, MMC_NOT_INITIALIZED);
-    MMC_ASSERT_LOG_AND_RETURN(!keys.empty(), "keys are empty", MMC_INVALID_PARAM);
-
-    const uint32_t keysCount = static_cast<uint32_t>(keys.size());
-    std::vector<const char *> keyPtrs;
-    keyPtrs.reserve(keysCount);
-    for (const auto &key : keys) {
-        keyPtrs.emplace_back(key.c_str());
+    std::vector<const char *> pointers;
+    pointers.reserve(values.size());
+    for (const auto &value : values) {
+        pointers.push_back(value.c_str());
     }
+    return pointers;
+}
 
-    sizes.assign(keysCount, 0);
-    results.assign(keysCount, MMC_ERROR);
-    constexpr uint32_t flags = 0;
-    std::vector<UbsioKvBatchStat> stats(keysCount);
-    TP_TRACE_BEGIN(TP_MMC_UBS_IO_BATCH_STAT);
-    Result rawRet = DlUbsioApi::UbsioBatchStat(keyPtrs.data(), keysCount, stats.data(), flags);
-    TP_TRACE_END(TP_MMC_UBS_IO_BATCH_STAT, rawRet);
-    Result ret = NormalizeUbsioCallResult(rawRet);
-    if (ret != MMC_OK) {
-        std::fill(results.begin(), results.end(), ret);
-        return ret;
-    }
-    for (size_t index = 0; index < stats.size(); ++index) {
-        sizes[index] = stats[index].size;
-        results[index] = NormalizeUbsioItemResult(stats[index].result);
+static Result PrepareSessionPointers(const std::vector<std::string> &sessionIds, std::vector<const char *> &sessions)
+{
+    for (size_t index = 0; index < sessionIds.size(); ++index) {
+        if (sessionIds[index].size() > UBSIO_KV_MAX_SESSION_BYTES ||
+            sessionIds[index].find('\0') != std::string::npos) {
+            MMC_LOG_ERROR("Invalid UBS IO Session string, item:" << index << ".");
+            return MMC_INVALID_PARAM;
+        }
+        sessions[index] = sessionIds[index].empty() ? nullptr : sessionIds[index].c_str();
     }
     return MMC_OK;
+}
+
+Result MmcUbsIoProxy::BatchPutWithSession(const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+                                          const std::vector<size_t> &sizes, const std::vector<std::string> &sessionIds,
+                                          std::vector<int> &results)
+{
+    MMC_ASSERT_LOG_AND_RETURN(started_, "UBS IO is not initialized.", MMC_NOT_INITIALIZED);
+    if (keys.size() != buffers.size() || keys.size() != sizes.size() || keys.size() != sessionIds.size() ||
+        keys.size() > UINT32_MAX) {
+        MMC_LOG_ERROR("Session put batch shape mismatch, count:" << keys.size() << ".");
+        return MMC_INVALID_PARAM;
+    }
+    results.assign(keys.size(), MMC_ERROR);
+    if (keys.empty()) {
+        return MMC_OK;
+    }
+    if (std::all_of(sessionIds.begin(), sessionIds.end(), [](const auto &id) { return id.empty(); })) {
+        return BatchPut(keys, buffers, sizes, results);
+    }
+    std::vector<const char *> sessions(keys.size());
+    auto pointers = GetStringPointers(keys);
+    const auto ret = PrepareSessionPointers(sessionIds, sessions);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    auto mutableBuffers = buffers;
+    auto mutableSizes = sizes;
+    TP_TRACE_BEGIN(TP_MMC_UBS_IO_BATCH_PUT);
+    const auto callResult = NormalizeUbsioCallResult(
+        DlUbsioApi::UbsioBatchPut(pointers.data(), static_cast<uint32_t>(keys.size()), mutableBuffers.data(),
+                                  mutableSizes.data(), results.data(), 0, sessions.data()));
+    TP_TRACE_END(TP_MMC_UBS_IO_BATCH_PUT, callResult);
+    for (auto &result : results) {
+        result = callResult == MMC_OK ? NormalizeUbsioItemResult(result) : callResult;
+    }
+    return callResult;
+}
+
+static Result DecodeStatResult(const UbsioKvBatchStat &stat,
+                               const std::array<char, UBSIO_KV_SESSION_BUFFER_SIZE> *session, size_t index,
+                               StorageObjectInfo &info)
+{
+    auto ret = NormalizeUbsioItemResult(stat.result);
+    if (ret != MMC_OK) {
+        return ret;
+    }
+    if (stat.size == 0) {
+        MMC_LOG_ERROR("Invalid storage object size, item:" << index << ".");
+        return MMC_ERROR;
+    }
+    if (session != nullptr) {
+        const auto end = std::find(session->begin(), session->end(), '\0');
+        if (end == session->end()) {
+            MMC_LOG_ERROR("Invalid storage Session metadata, item:" << index << ".");
+            return MMC_ERROR;
+        }
+        info.sessionId.assign(session->begin(), end);
+    }
+    info.size = stat.size;
+    return MMC_OK;
+}
+
+Result MmcUbsIoProxy::BatchStat(const std::vector<std::string> &keys, std::vector<StorageObjectInfo> &infos,
+                                std::vector<Result> &results, bool withSession)
+{
+    MMC_ASSERT_LOG_AND_RETURN(started_, "UBS IO is not initialized.", MMC_NOT_INITIALIZED);
+    if (keys.size() > UINT32_MAX) {
+        return MMC_INVALID_PARAM;
+    }
+    infos.assign(keys.size(), {});
+    results.assign(keys.size(), MMC_ERROR);
+    if (keys.empty()) {
+        return MMC_OK;
+    }
+    auto pointers = GetStringPointers(keys);
+    std::vector<UbsioKvBatchStat> stats(keys.size());
+    std::vector<std::array<char, UBSIO_KV_SESSION_BUFFER_SIZE>> sessionBuffers(withSession ? keys.size() : 0);
+    std::vector<char *> sessions;
+    sessions.reserve(sessionBuffers.size());
+    for (auto &buffer : sessionBuffers) {
+        sessions.push_back(buffer.data());
+    }
+    TP_TRACE_BEGIN(TP_MMC_UBS_IO_BATCH_STAT);
+    const auto callResult = NormalizeUbsioCallResult(DlUbsioApi::UbsioBatchStat(
+        pointers.data(), static_cast<uint32_t>(keys.size()), stats.data(), 0, withSession ? sessions.data() : nullptr));
+    TP_TRACE_END(TP_MMC_UBS_IO_BATCH_STAT, callResult);
+    for (size_t index = 0; index < keys.size(); ++index) {
+        results[index] =
+            callResult == MMC_OK
+                ? DecodeStatResult(stats[index], withSession ? &sessionBuffers[index] : nullptr, index, infos[index])
+                : callResult;
+    }
+    return callResult;
 }
 
 Result MmcUbsIoProxy::RegisterMem(void *addr, size_t length)

@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <atomic>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <mmc_def.h>
@@ -57,6 +59,7 @@ enum MmcErrorCode : int32_t {
     MMC_WRITE_READABLE_BLOB = -3108,
     MMC_SKIPPED = -3109,
     MMC_TARGET_DRAINING = -3110,
+    MMC_OBJECT_SOFT_PINNED = -3111, /* soft pinned object, operation is not allowed */
 };
 
 inline std::ostream &operator<<(std::ostream &os, MmcErrorCode errCode)
@@ -78,6 +81,8 @@ constexpr uint32_t UN58 = 58;
 constexpr uint32_t UN128 = 128;
 constexpr uint32_t UN65536 = 65536;
 constexpr uint32_t UN16777216 = 16777216;
+
+constexpr size_t MAX_SESSION_ID_BYTES = 128;
 
 constexpr uint32_t MMC_DEFAUT_WAIT_TIME = 120; // 120s
 
@@ -152,6 +157,7 @@ enum AllocFlags {
     ALLOC_RANDOM = 1 << 1,
     ALLOC_ARRANGE = 1 << 2,
     ALLOC_LOCAL_FIRST = 1 << 3, // Prefer allocation on the same node.
+    ALLOC_SESSION_AFFINITY = 1U << 4, // Session HRW node order, shuffled ranks within each node
 };
 
 struct MmcLocation {
@@ -194,6 +200,13 @@ struct StorageOptions {
     bool ssdMetadataSeparated{false};
     uint8_t slot{0};
 };
+
+struct StorageObjectInfo {
+    uint64_t size{0};
+    std::string sessionId;
+};
+
+using SessionRebuildHints = std::unordered_map<std::string, std::string>;
 
 union MmcOperateIdUnion {
     uint64_t operateId_;

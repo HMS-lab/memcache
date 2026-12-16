@@ -1,0 +1,115 @@
+name: pr_code
+
+# ========== Concurrency ==========
+concurrency:
+  max: 5
+  exceed-action: QUEUE
+  enable: true
+  preemption:
+    enable: true
+    events: [mr_id]
+
+# ========== Triggers ==========
+on:
+  pull_request:
+    types: [open, update, reopen]
+    branches: [master, release/1.*]
+    # Match the site paths in pr_docs.yml. Repository documentation can also skip compilation.
+    paths-ignore:
+      - "docs/**"
+      - ".mkdocs/**"
+      - "mkdocs.yml"
+      - ".readthedocs.yaml"
+      - "requirements/mkdocs.txt"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "CODE_OF_CONDUCT.md"
+      - "AGENTS.md"
+  pr_comment:
+    types: [ created ]
+    keyword: '^(?:\/)?compile*'
+  pull_request_comment:
+    types: [ created ]
+    branches: [ '*' ]
+    comments: [ '^(?:\/)?compile*' ]
+
+env:
+  py_version: "cp311-cp311"
+  IS_MANYLINUX: TRUE
+
+stages:
+  stage_1:
+    name: Associate PR Comment
+    jobs:
+      associate_pr_comment:
+        name: Associate Pr Comment
+        select: selected_by_default
+        runs-on: [ self-hosted, default, x86, cpu=2 ]
+        steps:
+          - name: Associate Pr Comment
+            uses: associate-pr-comment
+
+  stage_2:
+    name: Build and UT
+    jobs:
+      Build:
+        name: Build
+        runs-on: [ self-hosted, default, arm, cpu=32 ]
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2
+        steps:
+          - name: Checkout Repository
+            uses: checkout
+            with:
+              submodules: recursive
+
+          - name: Build
+            run: |
+              mv /usr/bin/patchelf /usr/bin/patchelf.bak
+              export PYTHON_HOME=/opt/python/${py_version}
+              export PATH=/opt/python/${py_version}/bin:/usr/bin:$PATH
+
+              pip3 config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+              pip3 config set global.trusted-host pypi.tuna.tsinghua.edu.cn
+              pip3 install --upgrade setuptools wheel
+              pip3 install pybind11==3.0.1
+              bash script/build_and_pack_run.sh --build_test ON
+
+      # 2.2 Unit tests
+      UT:
+        name: UT
+        runs-on: [ self-hosted, default, arm, cpu=32 ]
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2
+        steps:
+          - name: Checkout Repository
+            uses: checkout
+            with:
+              submodules: recursive
+
+          - name: Run Unit Tests
+            run: |
+              mv /usr/bin/patchelf /usr/bin/patchelf.bak
+              export PYTHON_HOME=/opt/python/${py_version}
+              export PATH=/opt/python/${py_version}/bin:/usr/bin:$PATH
+              export CMAKE_PREFIX_PATH=$PYTHON_HOME
+              export PYTHON3_EXECUTABLE=$(which python3)
+
+              pip3 config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+              pip3 config set global.trusted-host pypi.tuna.tsinghua.edu.cn
+              pip3 install --upgrade pip
+              pip3 install --upgrade setuptools wheel
+              pip3 install pybind11==3.0.1
+              bash script/run_ut.sh
+              cd output
+              cp ./bin/gcover_report/test_detail.xml ./coverage/result/
+
+          - name: Upload UT Coverage Report
+            if: ${{ always() }}
+            uses: upload-artifact
+            with:
+              name: coverage-report
+              path: ./output/coverage/result/*
+              overwrite: true
+              if-no-files-found: warn
+              retention-days: 1

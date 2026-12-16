@@ -18,6 +18,10 @@
 #include "ptracer.h"
 #endif
 
+namespace ock::mmc {
+void InitProcessPtracer(const char *logPath, int32_t rotationSize, int32_t rotationCount);
+}
+
 enum TP_MMC_MOD {
     TP_MMC_START = PTRACER_ID(1, 0U),
     TP_MMC_PY_PUT,
@@ -71,7 +75,7 @@ enum TP_MMC_MOD {
     TP_MMC_META_MGR_GET,
 
     TP_MMC_META_PUT,
-    TP_MMC_META_BATCH_PUT,
+    TP_MMC_META_BATCH_ALLOC,
     TP_MMC_META_GET,
     TP_MMC_META_BATCH_GET,
     TP_MMC_META_UPDATE,
@@ -204,6 +208,8 @@ enum TP_MMC_MOD {
     // 断链清理耗时：存活节点 / 死节点两条 blob 摘除路径
     TP_MMC_META_REMOVE_BLOBS,
     TP_MMC_META_REMOVE_BLOBS_DEAD,
+    // Time single-pass EraseAll on demotion or full invalidation separately from per-key removal.
+    TP_MMC_META_ERASE_ALL_RESET,
 
     // 携带值语义复用：以 internalFragBytes (字节) 替代时间差槽位，tracer 聚合出内部碎片事件的次数/avg/max 分布
     TP_MMC_ALLOC_FRAG,
@@ -212,6 +218,8 @@ enum TP_MMC_MOD {
     TP_MMC_CLIENT_BATCH_GET_RPC,
     TP_MMC_CLIENT_BATCH_PUT_RPC,
     TP_MMC_CLIENT_BATCH_MALLOC_RPC,
+
+    TP_MMC_META_PREPARE_BATCH_ALLOC,
 };
 
 #endif

@@ -48,6 +48,86 @@ void AddWeight(std::vector<BackendTarget> &targets, const std::string &backendId
         targets.emplace_back(BackendTarget{backendId, static_cast<uint32_t>(delta)});
     }
 }
+
+std::pair<size_t, uint32_t> FindExchangePartner(const std::vector<BackendDistribution> &table, size_t writerIndex,
+                                                const std::string &localId)
+{
+    // Find the other writer with the largest share of localId.
+    size_t bestOtherIdx = SIZE_MAX;
+    uint32_t bestHeld = 0;
+    for (size_t k = 0; k < table.size(); ++k) {
+        if (k == writerIndex) {
+            continue;
+        }
+        for (auto &target : table[k].targets_) {
+            if (target.backendId_ == localId && target.weight_ > bestHeld) {
+                bestHeld = target.weight_;
+                bestOtherIdx = k;
+            }
+        }
+    }
+    return {bestOtherIdx, bestHeld};
+}
+
+void ExchangeLocalShares(std::vector<BackendDistribution> &table, size_t i)
+{
+    BackendDistribution &dist = table[i];
+    const std::string localId = dist.writerBackendId_;
+    // Copy the maximum weight and backendId before weight updates can grow targets_.
+    const auto maxTarget = std::max_element(
+        dist.targets_.begin(), dist.targets_.end(),
+        [](const BackendTarget &left, const BackendTarget &right) { return left.weight_ < right.weight_; });
+    if (maxTarget == dist.targets_.end() || maxTarget->weight_ == 0 || maxTarget->backendId_ == localId) {
+        return;
+    }
+    const std::string maxBackendId = maxTarget->backendId_;
+    const uint32_t maxWeight = maxTarget->weight_;
+    const auto [bestOtherIdx, bestHeld] = FindExchangePartner(table, i, localId);
+    if (bestOtherIdx == SIZE_MAX || bestHeld == 0) {
+        return;
+    }
+    const uint32_t exchange = std::min(maxWeight, bestHeld);
+    // Writer dist gains exchange locally and loses it at maxTarget. AddWeight is idempotent and keeps no stale references.
+    AddWeight(dist.targets_, localId, static_cast<int32_t>(exchange));
+    AddWeight(dist.targets_, maxBackendId, -static_cast<int32_t>(exchange));
+    // The other writer shifts exchange from localId to maxBackendId.
+    BackendDistribution &other = table[bestOtherIdx];
+    AddWeight(other.targets_, localId, -static_cast<int32_t>(exchange));
+    AddWeight(other.targets_, maxBackendId, static_cast<int32_t>(exchange));
+    // Remove entries with zero weight.
+    auto eraseZero = [](std::vector<BackendTarget> &targets) {
+        targets.erase(
+            std::remove_if(targets.begin(), targets.end(), [](const BackendTarget &t) { return t.weight_ == 0; }),
+            targets.end());
+    };
+    eraseZero(dist.targets_);
+    eraseZero(other.targets_);
+}
+
+std::vector<size_t> BuildScanOrder(size_t selfIdx, size_t totalCount, const std::vector<std::string> &memoryBackendIds,
+                                   const std::unordered_map<std::string, size_t> &backendIndex)
+{
+    // Try self, memory nodes in allBackendIds order, then remaining backends in ring order.
+    // Prefer memory nodes for remote shares to avoid writes to other writers (P).
+    // Normally memory capacity (m * n) equals aggregate writer demand for remote shares (n * m),
+    // so the defensive fallback consumes no other writer shares.
+    std::vector<size_t> scanOrder;
+    scanOrder.reserve(totalCount);
+    scanOrder.push_back(selfIdx);
+    for (const auto &memId : memoryBackendIds) {
+        const auto it = backendIndex.find(memId);
+        if (it != backendIndex.end()) {
+            scanOrder.push_back(it->second);
+        }
+    }
+    for (size_t k = 1; k < totalCount; ++k) {
+        const size_t idx = (selfIdx + k) % totalCount;
+        if (std::find(scanOrder.begin(), scanOrder.end(), idx) == scanOrder.end()) {
+            scanOrder.push_back(idx);
+        }
+    }
+    return scanOrder;
+}
 } // namespace
 
 std::vector<BackendDistribution> BuildBackendDistribution(const std::vector<std::string> &allBackendIds,
@@ -79,25 +159,7 @@ std::vector<BackendDistribution> BuildBackendDistribution(const std::vector<std:
         dist.writerBackendId_ = writeId;
         uint32_t need = quota;
         const size_t selfIdx = (backendIndex.find(writeId) != backendIndex.end()) ? backendIndex[writeId] : 0;
-        // Scan order: self -> all memory nodes (in allBackendIds order) -> remaining backends (circular fallback).
-        // Prefer memory nodes for remote shares to avoid sending writes to other writers (P nodes).
-        // With a normal configuration, the memory ledger total (m * n) equals all writers' remote demand (n * m),
-        // so fallback is defensive and does not actually consume other writers' shares.
-        std::vector<size_t> scanOrder;
-        scanOrder.reserve(totalCount);
-        scanOrder.push_back(selfIdx);
-        for (const auto &memId : memoryBackendIds) {
-            const auto it = backendIndex.find(memId);
-            if (it != backendIndex.end()) {
-                scanOrder.push_back(it->second);
-            }
-        }
-        for (size_t k = 1; k < totalCount; ++k) {
-            const size_t idx = (selfIdx + k) % totalCount;
-            if (std::find(scanOrder.begin(), scanOrder.end(), idx) == scanOrder.end()) {
-                scanOrder.push_back(idx);
-            }
-        }
+        const auto scanOrder = BuildScanOrder(selfIdx, totalCount, memoryBackendIds, backendIndex);
         for (const size_t idx : scanOrder) {
             if (need == 0) {
                 break;
@@ -119,54 +181,7 @@ std::vector<BackendDistribution> BuildBackendDistribution(const std::vector<std:
     // Swap equal shares (local shares for maxTarget shares), preserving total consumption for each backendId.
     // Swapping can push_back into targets_ and invalidate references/pointers; use indices and repeat lookups.
     for (size_t i = 0; i < table.size(); ++i) {
-        BackendDistribution &dist = table[i];
-        const std::string localId = dist.writerBackendId_;
-        // Find the highest-weight entry by index to avoid dangling pointers.
-        int maxIdx = -1;
-        for (size_t j = 0; j < dist.targets_.size(); ++j) {
-            if (maxIdx == -1 || dist.targets_[j].weight_ > dist.targets_[maxIdx].weight_) {
-                maxIdx = static_cast<int>(j);
-            }
-        }
-        if (maxIdx == -1 || dist.targets_[maxIdx].weight_ == 0 || dist.targets_[maxIdx].backendId_ == localId) {
-            continue;
-        }
-        const std::string maxBackendId = dist.targets_[maxIdx].backendId_;
-        const uint32_t maxWeight = dist.targets_[maxIdx].weight_;
-        // Find the other writer holding the most localId shares.
-        size_t bestOtherIdx = SIZE_MAX;
-        uint32_t bestHeld = 0;
-        for (size_t k = 0; k < table.size(); ++k) {
-            if (k == i) {
-                continue;
-            }
-            for (auto &target : table[k].targets_) {
-                if (target.backendId_ == localId && target.weight_ > bestHeld) {
-                    bestHeld = target.weight_;
-                    bestOtherIdx = k;
-                }
-            }
-        }
-        if (bestOtherIdx == SIZE_MAX || bestHeld == 0) {
-            continue;
-        }
-        const uint32_t exchange = std::min(maxWeight, bestHeld);
-        // Writer dist: local +exchange, maxTarget -exchange (AddWeight is idempotent and avoids reference
-        // invalidation).
-        AddWeight(dist.targets_, localId, static_cast<int32_t>(exchange));
-        AddWeight(dist.targets_, maxBackendId, -static_cast<int32_t>(exchange));
-        // Other writer: local(localId) -exchange, maxBackendId +exchange.
-        BackendDistribution &other = table[bestOtherIdx];
-        AddWeight(other.targets_, localId, -static_cast<int32_t>(exchange));
-        AddWeight(other.targets_, maxBackendId, static_cast<int32_t>(exchange));
-        // Remove zero-weight entries to keep the list clean.
-        auto eraseZero = [](std::vector<BackendTarget> &targets) {
-            targets.erase(
-                std::remove_if(targets.begin(), targets.end(), [](const BackendTarget &t) { return t.weight_ == 0; }),
-                targets.end());
-        };
-        eraseZero(dist.targets_);
-        eraseZero(other.targets_);
+        ExchangeLocalShares(table, i);
     }
     // print the distribution table to check the validity of the distribution
     LogBackendDistributionTable(table);

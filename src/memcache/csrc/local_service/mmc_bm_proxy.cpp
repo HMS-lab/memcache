@@ -22,22 +22,8 @@ namespace mmc {
 std::map<std::string, MmcRef<MmcBmProxy>> MmcBmProxyFactory::instances_;
 std::mutex MmcBmProxyFactory::instanceMutex_;
 
-Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_create_config_t &createConfig)
+static Result InitSmemBm(const mmc_bm_init_config_t &initConfig)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (started_ && handle_ != nullptr) {
-        MMC_LOG_TRACE("MmcBmProxy " << name_ << " already init");
-        return MMC_OK;
-    }
-
-    MMC_RETURN_ERROR(MFSmemApi::LoadLibrary(), "Failed to load smem bm library");
-
-    createConfig_ = createConfig;
-    MMC_RETURN_ERROR(MFSmemApi::SmemSetLogLevel(initConfig.logLevel), "Failed to set smem bm log level");
-    if (initConfig.logFunc != nullptr) {
-        MMC_RETURN_ERROR(MFSmemApi::SmemSetExternLogger(initConfig.logFunc), "Failed to set smem bm extern logger");
-    }
-
     smem_bm_config_t config;
     MMC_RETURN_ERROR(MFSmemApi::SmemBmConfigInit(&config), "Failed to init smem bm config");
     config.flags = initConfig.flags;
@@ -56,12 +42,28 @@ Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_c
         MFSmemApi::SmemUninit();
         return MMC_ERROR;
     }
+    return MMC_OK;
+}
 
-    ptracer_config_t ptraceConfig{.tracerType = 1, .dumpFilePath = "/var/log/memfabric_hybrid"};
-    const auto ptracerRet = ptracer_init(&ptraceConfig);
-    if (ptracerRet != MMC_OK) {
-        MMC_LOG_WARN("Failed to bind MMC ptracer to MF, result: " << ptracerRet
-                                                                  << ", error: " << ptracer_get_last_err_msg());
+Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_create_config_t &createConfig)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (started_ && handle_ != nullptr) {
+        MMC_LOG_TRACE("MmcBmProxy " << name_ << " already init");
+        return MMC_OK;
+    }
+
+    MMC_RETURN_ERROR(MFSmemApi::LoadLibrary(), "Failed to load smem bm library");
+
+    createConfig_ = createConfig;
+    MMC_RETURN_ERROR(MFSmemApi::SmemSetLogLevel(initConfig.logLevel), "Failed to set smem bm log level");
+    if (initConfig.logFunc != nullptr) {
+        MMC_RETURN_ERROR(MFSmemApi::SmemSetExternLogger(initConfig.logFunc), "Failed to set smem bm extern logger");
+    }
+
+    const auto initRet = InitSmemBm(initConfig);
+    if (initRet != MMC_OK) {
+        return initRet;
     }
 
     bmRankId_ = MFSmemApi::SmemBmGetRankId();
@@ -70,7 +72,6 @@ Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_c
     if (ret != MMC_OK) {
         MMC_LOG_ERROR("Internal create bm failed");
         MFSmemApi::SmemBmUninit(0);
-        ptracer_uninit();
         MFSmemApi::SmemUninit();
         return ret;
     }
@@ -79,7 +80,6 @@ Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_c
         MMC_LOG_ERROR("Failed to join smem bm");
         MFSmemApi::SmemBmDestroy(handle_);
         MFSmemApi::SmemBmUninit(0);
-        ptracer_uninit();
         MFSmemApi::SmemUninit();
         return MMC_ERROR;
     }
@@ -127,6 +127,7 @@ Result MmcBmProxy::InternalCreateBm(const mmc_bm_create_config_t &createConfig)
     option.dataOpType = opType;
     option.enable56BitsGva = true;
     option.flags = createConfig.flags;
+    option.deploymentMode = MmcSmemBmHelper::TransSmemDeploymentMode(createConfig.deploymentMode);
     SafeCopy(createConfig.tag, option.tag, MMC_TAG_SIZE);
     SafeCopy(tagOpInfo, option.tagOpInfo, MMC_TAG_OP_INFO_SIZE);
     handle_ = MFSmemApi::SmemBmCreate2(createConfig.id, &option);
@@ -152,7 +153,6 @@ void MmcBmProxy::DestroyBm()
         std::fill(gvas_, gvas_ + MEDIA_NONE, nullptr);
     }
     MFSmemApi::SmemBmUninit(0);
-    ptracer_uninit();
     MFSmemApi::SmemUninit();
     MFSmemApi::CleanupLibrary();
     started_ = false;

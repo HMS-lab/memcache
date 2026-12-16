@@ -111,16 +111,17 @@ TEST_F(TestLocalHandler, BatchStorageStatWithoutStorageReturnsPerKeyErrors)
     MmcLocalServiceDefault localService("batch_storage_stat_disabled");
     const std::vector<std::string> keys = {"stat_disabled_first", "stat_disabled_second"};
     std::vector<Result> results;
-    std::vector<uint64_t> sizes;
+    std::vector<StorageObjectInfo> infos;
 
-    Result ret = localService.BatchStorageStat(keys, results, sizes);
+    Result ret = localService.BatchStorageStat(keys, results, infos);
 
     EXPECT_EQ(ret, MMC_SSD_NOT_AVAILABLE);
     ASSERT_EQ(results.size(), keys.size());
-    ASSERT_EQ(sizes.size(), keys.size());
+    ASSERT_EQ(infos.size(), keys.size());
     for (size_t index = 0; index < keys.size(); ++index) {
         EXPECT_EQ(results[index], MMC_SSD_NOT_AVAILABLE);
-        EXPECT_EQ(sizes[index], 0U);
+        EXPECT_EQ(infos[index].size, 0U);
+        EXPECT_TRUE(infos[index].sessionId.empty());
     }
 }
 
@@ -214,6 +215,31 @@ TEST_F(TestMmcBmProxy, InitBm_AlwaysEnable56BitsGva)
     const smem_bm_create_option_t *captured = MockSmemBmGetLastCreate2Option();
     ASSERT_NE(captured, nullptr);
     EXPECT_TRUE(captured->enable56BitsGva);
+}
+
+// BM initialization should forward in-process deployment mode.
+TEST_F(TestMmcBmProxy, InitBm_PassesInProcessDeploymentMode)
+{
+    MockSmemBmResetLastCreate2Option();
+    Result ret = InitBmWithConfig();
+    EXPECT_EQ(ret, MMC_OK);
+
+    const smem_bm_create_option_t *captured = MockSmemBmGetLastCreate2Option();
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->deploymentMode, SMEM_BM_DEPLOYMENT_MODE_IN_PROCESS);
+}
+
+// BM initialization should forward standalone deployment mode.
+TEST_F(TestMmcBmProxy, InitBm_PassesStandaloneDeploymentMode)
+{
+    MockSmemBmResetLastCreate2Option();
+    createConfig.deploymentMode = "standalone";
+    Result ret = InitBmWithConfig();
+    EXPECT_EQ(ret, MMC_OK);
+
+    const smem_bm_create_option_t *captured = MockSmemBmGetLastCreate2Option();
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->deploymentMode, SMEM_BM_DEPLOYMENT_MODE_STANDALONE);
 }
 
 TEST_F(TestMmcBmProxy, DestroyBm_Success)

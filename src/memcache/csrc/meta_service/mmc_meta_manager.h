@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <list>
 #include <map>
 #include <mutex>
@@ -32,8 +33,11 @@
 #include "mmc_locality_distribution.h"
 #include "mmc_defrag_evict.h"
 #include "mmc_global_allocator.h"
+#include "mmc_types.h"
 #include "mmc_mem_obj_meta.h"
 #include "mmc_meta_container.h"
+#include "mmcache.h"
+#include "mmc_msg_client_meta.h"
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_rank_blob_index.h"
@@ -42,16 +46,17 @@
 
 namespace ock {
 namespace mmc {
+struct BatchStorageStatRequest;
 
 /**
  * @briefdrainstat
  *
  *        Two levels of calibre:
- *        -Key level (totalKeys / relevantfulKeys /skipedKeys / failedKeys / oomKeys):
+ *        - Per key (totalKeys / successfulKeys / evictedKeys / skippedKeys / failedKeys / oomKeys)
  *          The statistics are for "key of the planned migration" (key of the source rank with a copy of HBM/DRAM, excluding only a copy of SSD).
- *          And four result fields make up a split: subsumable + sskiped + failed + oom + cancelled = totalKeys.
+ *          Outcomes partition keys. successful + evicted + skipped + failed + oom + cancelled == totalKeys.
  *          When a key has multiple copies of the source, the more serious results of either copy are counted once in the most serious category.
- *          (Severity: oom > failed > skinped > relevantful).
+ *          Severity decreases from cancelled to oom, failed, skipped, evicted and successful.
  *        - Blob level: "TotalBlobs / movedBlobs / movedBytes"
  *          This is a copy of HBM/DRAM on source rank; only one blob is moved at a time (a task).
  *          totalBlobs is the sum of the HBM and DRAM replica counts on source ranks across all keys.
@@ -88,6 +93,7 @@ struct MmcDrainStats {
 
     /* - One-time collection at the end (worker alljoin combined by main route, constant 0 during migration) */
     std::atomic<uint64_t> successfulKeys{0}; /* The source copy has been moved to the target and the target copy is readable */
+    std::atomic<uint64_t> evictedKeys{0};    /* Migrated successfully then evicted in full by this task's OOM retry. */
     std::atomic<uint64_t> skippedKeys{0}; /* Planned relocation but reasonable abandonment: Key was not found on source side at migration (deleted/backstage cleared) */
     std::atomic<uint64_t> failedKeys{0};    /* Migration failure (causes other than -3016, e. g. copy of RPC failure) */
     std::atomic<uint64_t> cancelledKeys{0}; /* Number of keys cancelled */
@@ -95,8 +101,8 @@ struct MmcDrainStats {
 
     void Reset()
     {
-        for (auto *field : {&totalKeys, &successfulKeys, &skippedKeys, &failedKeys, &oomKeys, &cancelledKeys,
-                            &totalBlobs, &movedBlobs, &movedBytes}) {
+        for (auto *field : {&totalKeys, &successfulKeys, &evictedKeys, &skippedKeys, &failedKeys, &oomKeys,
+                            &cancelledKeys, &totalBlobs, &movedBlobs, &movedBytes}) {
             field->store(0, std::memory_order_relaxed);
         }
         status.store(SUBMITTED, std::memory_order_relaxed);
@@ -122,7 +128,6 @@ struct MmcRankInfo {
 };
 
 struct MmcMemMetaDesc {
-    uint16_t prot_{0};
     uint8_t priority_{0};
     uint8_t numBlobs_{0};
     uint8_t fileSlot{0};
@@ -131,13 +136,13 @@ struct MmcMemMetaDesc {
     std::vector<MmcMemBlobDesc> blobs_;
 
     MmcMemMetaDesc() = default;
-    MmcMemMetaDesc(const uint16_t &prot, const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size)
-        : prot_(prot), priority_(priority), numBlobs_(numBlobs), size_(size)
+    MmcMemMetaDesc(const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size)
+        : priority_(priority), numBlobs_(numBlobs), size_(size)
     {}
 
-    MmcMemMetaDesc(const uint16_t &prot, const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size,
+    MmcMemMetaDesc(const uint8_t &priority, const uint8_t &numBlobs, const uint64_t &size,
                    const std::vector<MmcMemBlobPtr> &blobs)
-        : prot_(prot), priority_(priority), numBlobs_(numBlobs), size_(size)
+        : priority_(priority), numBlobs_(numBlobs), size_(size)
     {
         for (const auto &blob : blobs) {
             AddBlob(blob);
@@ -158,18 +163,12 @@ struct MmcMemMetaDesc {
 
     void FillFrom(const MmcMemObjMetaPtr &memObj, const MmcMemBlobPtr &blob)
     {
-        prot_ = memObj->Prot();
         priority_ = memObj->Priority();
         size_ = memObj->Size();
         blobs_.clear();
         blobs_.push_back(blob->GetDesc());
         numBlobs_ = static_cast<uint8_t>(blobs_.size());
     }
-
-    uint16_t Prot()
-    {
-        return prot_;
-    };
 
     uint8_t Priority()
     {
@@ -188,7 +187,6 @@ struct MmcMemMetaDesc {
 
     void FillFromMeta(const MmcMemObjMetaPtr &memObj, std::vector<MmcMemBlobDesc> blobDescs)
     {
-        prot_ = memObj->Prot();
         priority_ = memObj->Priority();
         size_ = memObj->Size();
         numBlobs_ = static_cast<uint8_t>(blobDescs.size());
@@ -217,7 +215,8 @@ struct GetByRankContext {
     std::vector<size_t> deferredLockList; // Pending uniform application for lease reading memory and SSD direct read-out mark.
 
     // 以下字段仅用于 SSD 元数据分离模式下的存储查询和 SSD-only key 回温。
-    const std::vector<uint64_t> &sizes; // 已查询的 value size；为空时查询 SSD。
+    std::vector<StorageObjectInfo> storageInfos;
+    std::vector<uint64_t> sizes;        // Previously queried value sizes. Query SSD when empty.
     std::vector<size_t> missingIndexes; // Meta 缺失 key 的原始下标。
 
     /**
@@ -260,6 +259,7 @@ struct RewarmCtx {
 enum DrainKeyOutcome : uint8_t {
     DRAIN_KEY_PLANNED = 0,
     DRAIN_KEY_SUCCESS,   /* Source copy moved to target and target copy readable */
+    DRAIN_KEY_EVICTED,   /* This task's retry evicted the whole key after migration. */
     DRAIN_KEY_SKIPPED,   /* Planned migration but reasonable abandonment: Key was not found on source side at migration */
     DRAIN_KEY_FAILED,    /* Migration failure (for reasons other than -3016) */
     DRAIN_KEY_OOM,       /* Target space is insufficient (-3016), re-try to run out */
@@ -277,15 +277,36 @@ struct DrainBlobTask {
 using DrainTargetsByMedia = std::map<uint16_t, std::vector<uint32_t>>;
 
 struct DrainEvictionResult {
+    std::unordered_set<std::string> removedKeys; // Whole keys removed from the container this round, excluding partial replica releases.
     size_t keys{0};
     uint64_t bytes{0};
+    bool pinFallback{false};
+    size_t fallbackKeys{0};
+    uint64_t fallbackBytes{0};
+
+    void RecordRelease(const std::string &key, uint64_t releasedBytes, bool keyRemoved)
+    {
+        ++keys;
+        bytes += releasedBytes;
+        if (keyRemoved) {
+            removedKeys.insert(key);
+        }
+    }
 };
 
 class MmcMetaManager : public MmcReferable {
     friend class TestMmcMetaManager;
+    friend class SessionAffinityMetaTest;
     friend class TestRankBlobIndexFallback;
 
 public:
+    std::vector<MmcLocation> GetAllocationLocations(uint16_t media)
+    {
+        const auto type =
+            media == MEDIA_NONE ? globalAllocator_->GetTopLayerMediumType() : static_cast<MediaType>(media);
+        return globalAllocator_->GetMediaLocations(type);
+    }
+
     explicit MmcMetaManager(uint64_t defaultTtl, uint16_t evictThresholdHigh, uint16_t evictThresholdLow,
                             const MmcMetaExtConfig &extConfig = {}, uint32_t evictYieldInterval = 0,
                             uint32_t evictYieldDurationUs = 100,
@@ -324,10 +345,7 @@ public:
         globalAllocator_ = MmcMakeRef<MmcGlobalAllocator>(rankCapacity_);
         MMC_ASSERT_LOG_AND_RETURN(globalAllocator_ != nullptr, "globalAllocator_ is nullptr", MMC_MALLOC_FAILED);
         blobIndex_.SetRankStoppedFn([this](uint32_t rank) { return globalAllocator_->IsUnavailable(rank); });
-        auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
-        metaContainer_ =
-            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
-        MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
+        MMC_RETURN_ERROR(InitMetaContainer(), "meta container init failed");
         threadPool_ = MmcMakeRef<MmcThreadPool>("metamgr_pool", METAMGR_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(threadPool_ != nullptr, "threadPool_ is nullptr", MMC_MALLOC_FAILED);
         MMC_RETURN_ERROR(threadPool_->Start(), "thread pool start failed");
@@ -412,6 +430,12 @@ public:
             std::unique_lock<std::shared_mutex> kvGuard(kvEventMutex_);
             kvEvents_.Shutdown();
         }
+        {
+            std::lock_guard<std::mutex> cacheLock(softPinCacheMutex_);
+            softPinCache_.clear();
+            softPinCacheOrder_.clear();
+            softPinStoredResults_ = 0;
+        }
         started_ = false;
         MMC_LOG_TRACE("Stop MmcMetaManager");
     }
@@ -472,23 +496,59 @@ public:
     Result RemoveAll();
 
     /**
+     * @brief Add a soft pin reference per key, processing duplicates in order.
+     * @param keys      [in] Keys in call order including duplicates
+     * @param results   [out] One status per input key
+     * @param requestId [in] Stable RPC retry ID, zero bypasses replay caching
+     * @param ttlMs     [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @param retryTimeoutMs [in] Client retry budget in milliseconds
+     * @return Batch status, with individual results in results
+     */
+    Result SoftPinAdd(const std::vector<std::string> &keys, std::vector<Result> &results, uint64_t requestId = 0,
+                      uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS, uint32_t retryTimeoutMs = MAX_RETRY_MS);
+
+    /**
+     * @brief Release one reference per key. Last release restores ordinary eviction eligibility.
+     * @param keys      [in] Keys in call order including duplicates
+     * @param results   [out] One status per input key
+     * @param requestId [in] Stable RPC retry ID, zero bypasses replay caching
+     * @param ttlMs     [in] TTL for replay validation only. Decrement does not renew.
+     * @param retryTimeoutMs [in] Client retry budget in milliseconds
+     * @return Batch status, with individual results in results
+     */
+    Result SoftPinDec(const std::vector<std::string> &keys, std::vector<Result> &results, uint64_t requestId = 0,
+                      uint64_t ttlMs = 0, uint32_t retryTimeoutMs = MAX_RETRY_MS);
+
+    /**
      * @brief unmount new mem pool contributor
      * @param loc               [in] location of the new mem pool contributor
      * @param localMemInitInfo  [in] info of the new mem pool contributor
      * @param blobList          [in] if not empty, the allocator will be rebuild from blobList
      */
     Result Mount(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo,
-                 std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, bool enableMaxValueMode = false);
+                 std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, bool enableMaxValueMode = false,
+                 const SessionRebuildHints &sessionIds = {});
 
     Result Mount(const std::vector<MmcLocation> &locs, const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, const StorageOptions &storageOptions,
-                 bool enableMaxValueMode = false);
+                 bool enableMaxValueMode = false, const SessionRebuildHints &sessionIds = {});
+
+    // Mount one allocator location via Mount, empty-batch Start and BuildFromBlobs without RebuildMeta.
+    // Rebuild once after all mounts because descriptors already carry rank and medium.
+    Result MountAllocatorOnly(const MmcLocation &loc, const MmcLocalMemlInitInfo &localMemInitInfo,
+                              std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                              bool enableMaxValueMode = false);
 
     /**
      * @brief unmount the mempool contributor at given location
      * @param loc          [in] location of the mem pool contributor to be unmounted
      */
     Result Unmount(const MmcLocation &loc, bool deadRank = false);
+
+    // For full invalidation on demotion, EraseAll once and clear the rank index to release blob owner references.
+    // Skip per-key frees, backup removal and event publication.
+    // Requires subsequent ForceUnmount of all allocators to discard obsolete HA state.
+    Result EraseAllForReset();
 
     /**
      * @brief Clean SSD blobs of a rank from the meta container
@@ -526,7 +586,8 @@ public:
      * @param keys             [in] keys to prefetch
      * @param sizes            [in] storage value sizes aligned with keys
      */
-    Result AsyncPrefetchKeys(const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes = {});
+    Result AsyncPrefetchKeys(const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes = {},
+                             const std::vector<StorageObjectInfo> &storageInfos = {});
 
     /**
      * @brief Prefetch a single key from SSD to DRAM.
@@ -546,9 +607,10 @@ public:
      * @param srcMedia      [in] source media type, default MEDIA_DRAM (reserved)
      * @param dstMedia      [in] destination media type, default MEDIA_SSD (reserved)
      * @param flags         [in] reserved, not used yet
+     * @param evictedCount  [out] optional number of distinct keys accepted for removal or move-down, zero on error
      */
     Result EvictKeys(std::vector<std::string> keys, MediaType srcMedia = MediaType::MEDIA_DRAM,
-                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0);
+                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0, size_t *evictedCount = nullptr);
 
     /**
      * @brief Evict a single key from DRAM to SSD.
@@ -572,6 +634,15 @@ public:
     Result BatchExist(const std::vector<std::string> &keys, std::vector<Result> &results);
 
     Result PromoteKey(const std::string &key);
+
+    /**
+     * @brief Batch promote a set of keys in a single lock pass, replacing per-key Promote
+     *        (which acquires/releases the container lock O(N) times).
+     * @param keys          [in] keys to promote; missing keys are silently skipped (best-effort)
+     * @param results       [out] per-key result, one-to-one with keys: hit = MMC_OK,
+     *                       missing = MMC_UNMATCHED_KEY (matches per-key PromoteKey semantics)
+     */
+    Result BatchPromote(const std::vector<std::string> &keys, std::vector<Result> &results);
 
     /**
      * @brief Rewarm blob from SSD to DRAM (P5: SSD→DRAM回温)
@@ -622,6 +693,9 @@ public:
      */
     Result GetKeyCount(size_t &count);
 
+    /** @brief Get actual LRU shard count so tests can verify parallel rebuild coverage. */
+    Result GetLruShardCount(uint32_t &count);
+
     /**
      * @brief check and evict meta objects
      */
@@ -638,6 +712,12 @@ public:
      *        无碎片化地址空间时不投递异步任务
      */
     void DefragEvict();
+
+    /**
+     * @brief Guard ExpirePinned with softPinExpireCheck_ and reset the flag on exit.
+     * @return Objects cleared this pass, zero if ExpireSoftPins is already running
+     */
+    size_t ExpireSoftPins();
 
     /**
      * @brief 同步碎片检测：逐介质枚举已挂载 location，按（总空闲, 最大连续空闲块）
@@ -756,6 +836,10 @@ public:
     Result ResolveRanksByNodeLabel(const std::string &nodeLabel, std::vector<uint32_t> &ranks) const;
     // Uniform resolution of selected source/target: 1 node_label accurate match; 2 Back to Decimal rank id; 3
     Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const;
+
+    // Get registered media for a rank to enumerate actual locations on demotion.
+    // Return MMC_UNMATCHED_KEY without changing mediaTypes for an unregistered rank.
+    Result GetRegisteredMediaTypes(uint32_t rank, std::vector<uint16_t> &mediaTypes) const;
     std::string GetBackendRole(const std::string &backendId) const;
 
     // ---------------------------------------------------------------------
@@ -795,6 +879,15 @@ public:
         return !storageRanks_.empty();
     }
 
+    std::vector<MmcLocation> GetSessionAllocationLocations(uint16_t media);
+
+    void SetStorageAllocationPreparer(std::function<void(std::vector<AllocOptions> &)> preparer)
+    {
+        prepareStorageAllocations_ = std::move(preparer);
+    }
+
+    std::string GetObjectSessionId(const std::string &key, const MmcMemBlobDesc &source);
+
     Result ValidateSsdMetadataSeparation(bool separated) const
     {
         if (ssdMetadataSeparationResolved_.load(std::memory_order_acquire) && IsSsdMetadataSeparated() != separated) {
@@ -821,15 +914,17 @@ public:
     Result GetRandomStorageRank(uint32_t preferredRank, uint32_t &storageRank) const noexcept;
 
     /**
-     * @brief 通过 RPC 批量查询存储 key 的存在性和大小
-     * @param keys             [in] 待查询的 key
+     * @brief Batch query storage existence, size and optional session IDs by RPC.
+     * @param request          [in] Keys and session lookup flag
      * @param results          [out] 每个 key 的查询结果
-     * @param sizes            [out] 每个 key 的存储 value size
+     * @param infos            [out] Storage size and session ID per key
      * @param requestRank      [in] 请求来源 rank，用于优先选择存储节点
      * @param storeRank [out] actually executes the storage node of the query, which can be empty
      */
-    Result BatchStorageStatRpc(const std::vector<std::string> &keys, std::vector<Result> &results,
-                               std::vector<uint64_t> &sizes, uint32_t requestRank, uint32_t *storageRank = nullptr);
+    Result BatchStorageStatRpc(const BatchStorageStatRequest &request, std::vector<Result> &results,
+                               std::vector<StorageObjectInfo> &infos, uint32_t requestRank,
+                               uint32_t *storageRank = nullptr);
+    std::vector<AllocOptions> PrepareStorageAllocations(const std::vector<StorageObjectInfo> &infos);
 
     /**
      * @brief 同步查询存储，按预取策略异步回温命中的 key
@@ -855,6 +950,84 @@ public:
     }
 
 private:
+    Result RetryFragmentedAlloc(const std::string &key, const AllocOptions &allocOpt, Result ret,
+                                std::vector<MmcMemBlobPtr> &blobs);
+    Result GrantAllocLeases(const MmcMemObjMetaPtr &tempMetaObj, const std::vector<MmcMemBlobPtr> &blobs,
+                            uint64_t operateId, uint64_t leaseTtlMs);
+    Result PublishAllocatedBlobs(const MmcMemObjMetaPtr &tempMetaObj, std::vector<MmcMemBlobPtr> &blobs);
+    Result AllocateWritableBlobs(const std::string &key, const AllocOptions &allocOpt,
+                                 std::vector<MmcMemBlobPtr> &blobs);
+    Result RemoveFailedWrite(const std::string &key, const MmcLocation &loc);
+
+    Result AllocWithNodeFallback(const AllocOptions &options, std::vector<MmcMemBlobPtr> &blobs);
+    static constexpr size_t kSoftPinCacheMaxStoredResults = 4U * 1024U * 1024U;
+    struct SoftPinCacheEntry {
+        SoftPinOp op;
+        uint64_t keysHash;
+        uint64_t ttlMs;
+        size_t keyCount;
+        Result uniformResult;
+        std::vector<Result> results;
+        Result ret;
+    };
+    std::mutex softPinCacheMutex_;
+    std::unordered_map<uint64_t, SoftPinCacheEntry> softPinCache_;
+    std::multimap<uint64_t, uint64_t> softPinCacheOrder_; // Expiry time to request ID
+    size_t softPinStoredResults_{0};
+
+    /**
+     * @brief Verify identity and update under object lock. Add requires memory LRU and a readable memory copy.
+     * @param op      [in] Increment or decrement operation
+     * @param keys    [in] Object keys in call order, including duplicates
+     * @param results [out] One status per input key
+     * @param ttlMs   [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @return MMC_OK on batch completion, with per-key failures in results
+     */
+    Result InitMetaContainer()
+    {
+        auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
+        metaContainer_ =
+            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+        MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
+        auto IsPinnedFunc = [](const MmcMemObjMetaPtr &objMeta) -> bool {
+            return objMeta != nullptr && objMeta->IsSoftPinned();
+        };
+        metaContainer_->SetIsPinnedFunc(IsPinnedFunc);
+        {
+            std::lock_guard<std::mutex> cacheLock(softPinCacheMutex_);
+            softPinCache_.clear();
+            softPinCacheOrder_.clear();
+            softPinStoredResults_ = 0;
+        }
+        return MMC_OK;
+    }
+
+    Result ApplySoftPinToObject(const MmcMemObjMetaPtr &objMeta, bool add, const MmcBlobFilterPtr &readableMemory,
+                                uint64_t ttlMs);
+    Result ApplySoftPinBatch(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                             uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS);
+    /**
+     * @brief Serialize validation, execution and caching for nonzero IDs. Replay first results on matches.
+     * @param op        [in] Increment or decrement operation
+     * @param keys      [in] Keys in call order including duplicates
+     * @param results   [out] One status per input key
+     * @param requestId [in] Stable RPC retry ID, zero bypasses replay caching
+     * @param ttlMs     [in] Soft pin TTL in milliseconds, zero for permanent protection
+     * @param retryTimeoutMs [in] Client retry budget in milliseconds
+     * @return Batch status, MMC_INVALID_PARAM on replay conflict or MMC_EXCEED_CAPACITY if full
+     */
+    Result ExecuteSoftPinRequest(SoftPinOp op, const std::vector<std::string> &keys, std::vector<Result> &results,
+                                 uint64_t requestId, uint64_t ttlMs, uint32_t retryTimeoutMs);
+    /**
+     * @brief Caller holds softPinCacheMutex_. Remove records by expiry and restore result quota.
+     * @param nowMs [in] Current monotonic milliseconds
+     */
+    void PruneSoftPinCacheLocked(uint64_t nowMs);
+    static Result ReplaySoftPinCacheEntry(const SoftPinCacheEntry &entry, SoftPinOp op, uint64_t ttlMs, size_t keyCount,
+                                          uint64_t hash, std::vector<Result> &results);
+    void StoreSoftPinCacheEntryLocked(uint64_t requestId, SoftPinOp op, uint64_t hash, uint64_t ttlMs,
+                                      uint32_t retryTimeoutMs, const std::vector<Result> &results, Result ret);
+
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
                         MmcMemBlobPtr &lowerBlob);
     Result ResolveAndFillMetaDesc(const std::string &key, uint64_t operateId, MmcBlobFilterPtr filterPtr,
@@ -863,10 +1036,55 @@ private:
     Result TryRewarmForGet(const std::string &key, uint64_t operateId, const MmcMemObjMetaPtr &memObj,
                            MmcMemBlobPtr &lowerBlob, std::unique_lock<std::mutex> &guard, MmcMemBlobPtr &selectedBlob);
 
+    Result AllocCopyDestination(const std::string &key, const MmcMemBlobDesc &srcBlob, const MmcLocation &dstLoc,
+                                MmcMemBlobPtr &blob);
+
     Result CopyBlob(const std::string &key, const MmcMemObjMetaPtr &objMeta, const MmcMemBlobDesc &srcBlob,
                     const MmcLocation &dstLoc);
 
-    Result RebuildMeta(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList);
+    bool ShouldRestoreSessions(const StorageOptions &storageOptions) const;
+    bool MergeRebuiltBlob(const std::string &key, const MmcMemBlobPtr &blobPtr);
+    Result RebuildBlob(const std::string &key, const MmcMemBlobDesc &desc, const SessionRebuildHints &sessionIds);
+
+    Result RebuildMeta(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                       const SessionRebuildHints &sessionIds = {});
+
+    Result RebuildMetaSerial(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                             const SessionRebuildHints &sessionIds);
+
+    // Rebuild one shard via RebuildBlob, shared by parallel and serial paths.
+    Result RebuildMetaShard(const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                            const std::vector<size_t> &indices, const SessionRebuildHints &sessionIds);
+
+    // Validate multi-location Mount and filter separate-mode SSD descriptors.
+    Result ValidateAndFilterMountRequest(const std::vector<MmcLocation> &locs,
+                                         const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                         std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                         const StorageOptions &storageOptions);
+
+    // Mount each allocator, then run RebuildMeta once and restore rank availability.
+    Result MountLocsAndRebuildMeta(const std::vector<MmcLocation> &locs,
+                                   const std::vector<MmcLocalMemlInitInfo> &localMemInitInfos,
+                                   std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                   bool enableMaxValueMode, const SessionRebuildHints &sessionIds, bool &metaRebuilt,
+                                   uint32_t &mountedCount);
+
+    // Settle separate mode atomically under ssdMutex_. Return MMC_INVALID_PARAM on conflict.
+    Result ResolveStorageModeOnMount(const std::vector<MmcLocation> &locs, const StorageOptions &storageOptions);
+
+    // On Mount failure clear rebuilt SSD metadata and Unmount each mounted location.
+    void RollbackFailedMount(const std::vector<MmcLocation> &locs,
+                             const std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, uint32_t mountedCount,
+                             bool metaRebuilt);
+
+    // Schedule parallel shard rebuilds, wait for completion and aggregate the first failure.
+    Result RunShardRebuildInParallel(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList,
+                                     const std::vector<std::vector<size_t>> &shardBuckets,
+                                     const SessionRebuildHints &sessionIds);
+
+    // Record MMC_ERROR by shard if future get throws, e.g. broken_promise for a task never run.
+    void HarvestShardFutures(std::vector<std::pair<size_t, std::future<Result>>> &futures,
+                             std::vector<Result> &shardResults);
 
     Result RemoveBlobs(uint32_t rank, MediaType mediaType);
     Result RemoveBlobsForDeadRank(uint32_t rank, MediaType mediaType);
@@ -876,7 +1094,7 @@ private:
      * All MmcMemObjMeta entering the container must be created by this, otherwise its blob is not indexed,
      * The break-up clean-up will degrade into a full-scanning thoroughfare path.
      */
-    MmcMemObjMetaPtr NewMemObjMeta(const std::string &key);
+    MmcMemObjMetaPtr NewMemObjMeta(const std::string &key, const std::string &sessionId = {});
 
     /**
      * @brief following (rank, media) reverse index chain drain, cost O (the rank number of blobs).
@@ -903,9 +1121,8 @@ private:
 
     bool CheckActiveLease(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter);
 
-    /* Remove helper: true means handled (ret is final); false means continue with ordinary deletion.
-     * keepSsdOnEvict: lazy eviction releases only memory and retains the SSD replica (LAZY|KEEP_SSD semantics). */
-    bool TryLazyRemove(const std::string &key, Result &ret, bool keepSsdOnEvict = false);
+    /* Return true when ret is final or false to proceed with immediate deletion. */
+    bool TryLazyRemove(const std::string &key, Result &ret);
 
     /* examinedObj: object version used for the decision; when false (no SSD replica), caller must use it for
      * conditional deletion
@@ -957,20 +1174,25 @@ private:
      * @param wantAllocSize    [in] 触发淘汰的申请大小，仅用于日志
      * @return 本次实际释放的 key 个数，0 表示无可释放的 key
      */
+    bool ForceReleaseFragmentationPass(MediaType media, size_t fetchCount, size_t releaseTarget,
+                                       const std::vector<uint32_t> &candidateRanks, bool pinnedFallback,
+                                       std::unordered_set<std::string> &attemptedKeys, size_t &releasedCount,
+                                       size_t &fallbackReleased, bool &pinFallback);
+    void SyncContainerAfterForceRelease(const std::string &key, MediaType media, bool shouldErase,
+                                        bool hasSameMediaBlob);
     size_t ForceEvictForFragmentation(MediaType media, const std::vector<uint32_t> &fragmentedRanks,
                                       uint64_t wantAllocSize);
 
     /**
-     * @brief 同步强制释放 key 在指定介质上目标 rank 的 blob（与 EvictCallBackFunction 同构但同步执行）：
-     *        持锁选取首个命中 targetRanks 的 READABLE blob，目标层有空间时同步 move-down 该 rank 的 blob，
-     *        否则同步删除；该 blob 有活跃租约时直接跳过。key 在同介质其他 rank 的副本及其他介质
-     *        （如 SSD）的 blob 均保留，避免跨 rank 释放错空间、无谓丢数据
-     * @param key         [in] 待释放的 key
-     * @param media       [in] 源介质类型
-     * @param targetRanks [in] 目标 rank 列表（碎片化 rank），仅释放这些 rank 上的 blob
-     * @return true 表示已成功释放；key 不存在、目标 rank 无可释放 READABLE blob 或有活跃租约时返回 false
+     * @brief Release a readable replica synchronously on target ranks after rechecking pins and leases.
+     * @param key         [in] Object key
+     * @param media       [in] Source medium to release
+     * @param targetRanks [in] Eligible replica ranks
+     * @param allowPinned [in] Permit fallback to protected objects
+     * @return True only when a replica was released
      */
-    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks);
+    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks,
+                         bool allowPinned);
 
     /**
      * @brief Verify Source, Target rank, Fetch Source rank, freeze backup and check pool level.
@@ -1036,8 +1258,10 @@ private:
      * @param round [in] Current rotation for progress log
      * @param finalretry [in, out] tags release zero or waits for time-out media to try only again
      */
-    void EvictForDrainRetry(const std::vector<DrainBlobTask *> &pending, const DrainTargetsByMedia &dstByMedia,
-                            const MmcDrainStats &stats, size_t round, std::array<bool, MEDIA_NONE> &finalRetry);
+    std::unordered_set<std::string> EvictForDrainRetry(const std::vector<DrainBlobTask *> &pending,
+                                                       const DrainTargetsByMedia &dstByMedia,
+                                                       const MmcDrainStats &stats, size_t round,
+                                                       std::array<bool, MEDIA_NONE> &finalRetry);
 
     /**
      * @brief on the Blob migration round, phase out the cold copy on a global LRU when OOM is encountered, and retry this round because OOM failed.
@@ -1052,9 +1276,17 @@ private:
                           uint32_t concurrency, MmcDrainStats &stats);
 
     /**
+     * @brief After each OOM retry mark successful source tasks DRAIN_KEY_EVICTED for whole keys removed.
+     * @param blobTasks   [in,out] Source migration tasks and results for this drain
+     * @param removedKeys [in] Whole keys removed from the container this round
+     */
+    static void MarkEvictedDrainKeys(std::vector<DrainBlobTask> &blobTasks,
+                                     const std::unordered_set<std::string> &removedKeys);
+
+    /**
      * @brief groupes the results of each copy of the same key by severity, and each snapshot key counts only in one category.
      * @param blueTasks [in] All Blob missions in snapshots and their final results
-     * @param stats [in, out] Read the number of keys, group the number of successes, skips, failures, OOMs and cancelled keys
+     * @param stats     [in,out] Snapshot count and success, eviction, skip, failure, OOM and cancellation totals
      */
     static void SummarizeDrainKeys(const std::vector<DrainBlobTask> &blobTasks, MmcDrainStats &stats);
 
@@ -1070,13 +1302,15 @@ private:
                                            const MmcDrainStats &stats);
 
     /**
-     * @brief selects a matching rank, releases the key readable copy of the rank on the specified medium and skips an active lease.
-     * @paramkey[in] keys to be phased out
-     * @param media [in] where the copy is in media
+     * @brief Recheck pins and leases on drain targets before releasing matching replicas.
+     * @param key         [in] Object key
+     * @param media       [in] Source medium to release
      * @param ranks [in] group of ranks that allow the release of copies
-     * @return actually released distribution bytes, returning 0 if not released
+     * @param allowPinned [in] Permit fallback to protected objects
+     * @return Bytes released and whether the whole key was removed
      */
-    uint64_t ReleaseKeyForDrain(const std::string &key, MediaType media, const std::unordered_set<uint32_t> &ranks);
+    std::pair<uint64_t, bool> ReleaseKeyForDrain(const std::string &key, MediaType media,
+                                                 const std::unordered_set<uint32_t> &ranks, bool allowPinned = true);
 
     /**
      * @brief 单个介质上的碎片整理式淘汰（异步任务内执行）：对同步检测传入的
@@ -1158,7 +1392,8 @@ private:
      * @param storageSize      [in] 存储 value size
      * @param context          [in/out] 批量查询结果和回温分组
      */
-    void PrepareBatchRewarmBlob(size_t index, uint64_t storageSize, GetByRankContext &context);
+    void PrepareBatchRewarmBlob(size_t index, const StorageObjectInfo &info, const AllocOptions &options,
+                                GetByRankContext &context);
 
     /**
      * @brief 为普通 Meta key 准备 SSD 回温任务，并加入对应 rank 的回温分组
@@ -1171,13 +1406,14 @@ private:
     void PrepareRewarmTask(const std::string &key, size_t index, const MmcMemObjMetaPtr &memObj,
                            const MmcMemBlobPtr &srcBlob, GetByRankContext &context);
 
-    /**
-     * @brief 将单个 Meta key 分类为可读、等待写入或需要回温，并归入对应分组
-     * @param index            [in] key 在原始请求中的下标
-     * @param memObj           [in] 已查询到的 Meta 对象
-     * @param context          [in/out] 批量查询结果和回温分组
-     */
-    void ClassifyAndGroupMetaKey(size_t index, const MmcMemObjMetaPtr &memObj, GetByRankContext &context);
+    // Classify promoted objects and recheck same-name mappings once for empty objects.
+    void ClassifyAndGroupMetaKey(size_t index, GetByRankContext &context);
+
+    // Classify and prepare restoration under object lock. Return false for missing blobs.
+    bool ClassifyMetaBlobs(size_t index, GetByRankContext &context);
+
+    // Promote and return the current mapping on restoration hits or same-name recreation.
+    bool RefreshAndPromoteMeta(size_t index, GetByRankContext &context);
 
     /**
      * @brief 批量查询并分类 Meta key，记录需要继续查询存储的缺失项
@@ -1190,6 +1426,25 @@ private:
      * @param context          [in/out] Meta 缺失项、存储大小和回温分组
      */
     Result ClassifyStorageMisses(GetByRankContext &context);
+
+    std::vector<std::future<void>> SubmitRewarmGroups(GetByRankContext &context, bool attachReadLease);
+    void PublishPendingRewarm(size_t index, const MmcMemObjMetaPtr &memObj, std::vector<MmcMemBlobPtr> &newBlobs,
+                              GetByRankContext &context);
+    void FinalizeRolledBackBlobs(const std::string &key, const MmcMemObjMetaPtr &memObj,
+                                 std::vector<MmcMemBlobPtr> &blobs, std::unique_lock<std::mutex> &guard);
+    struct PreparedRewarm {
+        MmcMemBlobPtr src;
+        MmcMemBlobPtr dst;
+        MmcMemBlobDesc srcDesc;
+        MmcMemBlobDesc dstDesc;
+        bool copied = false;
+    };
+    bool PrepareRankRewarm(uint32_t rank, size_t index, const RewarmGroupContext &context, PreparedRewarm &item);
+    void FinishRankRewarm(size_t index, const RewarmGroupContext &context, const PreparedRewarm &item,
+                          const RewarmCtx &ctx, bool attachReadLease);
+    void RunQueuedPrefetch(const std::vector<std::string> &keys, const std::vector<uint64_t> &sizes,
+                           const std::vector<StorageObjectInfo> &storageInfos);
+    bool ClassifyExistingRewarm(size_t index, GetByRankContext &context);
 
     void RewarmRankGroup(uint32_t rank, const std::vector<size_t> &indices, const RewarmGroupContext &context,
                          bool attachReadLease = true);
@@ -1230,6 +1485,25 @@ private:
     std::string SelectTargetBackendForRank(uint32_t callerRank);
 
 private:
+    bool TryAcquireDrainEviction(const MmcDrainStats &stats);
+    void RemoveBackendRankLocked(const std::string &backendId, uint32_t rank);
+    void AddBackendRankLocked(const std::string &backendId, const std::string &role, uint32_t rank);
+    void ReleaseDrainCandidate(const std::string &key, MediaType media, const std::unordered_set<uint32_t> &ranks,
+                               bool allowPinned, bool usedFallback, std::unordered_set<std::string> &attemptedKeys,
+                               DrainEvictionResult &released);
+    bool ReleaseDrainCandidateBatch(const std::vector<std::string> &coldKeys, size_t firstLivePinned, MediaType media,
+                                    const std::unordered_set<uint32_t> &ranks, uint64_t targetBytes,
+                                    const MmcDrainStats &stats, bool usedFallback,
+                                    std::unordered_set<std::string> &attemptedKeys, DrainEvictionResult &released);
+    void ForceEvictDrainPass(MediaType media, const std::unordered_set<uint32_t> &ranks,
+                             const std::vector<uint32_t> &targetRanks, size_t totalKeys, size_t initialWindow,
+                             uint64_t targetBytes, const MmcDrainStats &stats, bool pinnedFallback,
+                             std::unordered_set<std::string> &attemptedKeys, DrainEvictionResult &released);
+    std::pair<uint64_t, bool> SyncContainerAfterDrainRelease(const std::string &key, const MmcMemObjMetaPtr &obj,
+                                                             MediaType media,
+                                                             const std::vector<MmcMemBlobPtr> &remaining,
+                                                             uint64_t releasedBytes);
+
     static constexpr uint32_t kEvictThresholdShift = 16;
 
     static constexpr uint32_t PackEvictThresholds(uint16_t high, uint16_t low)
@@ -1265,6 +1539,7 @@ private:
     // 避免周期任务内 CheckAndEvict 异步未完成时碎片整理始终被跳过；
     // 与其他淘汰并发释放同一 key 时由 objMeta 锁内 GetBlobs 空检查兜底
     std::atomic<bool> defragCheck_{false};
+    std::atomic<bool> softPinExpireCheck_{false};
     MetaNetServerPtr metaNetServer_;
     MmcThreadPoolPtr threadPool_;
 
@@ -1294,6 +1569,7 @@ private:
     MmcThreadPoolPtr removeThreadPool_;
     // Bar pool (EraseIf / IterateIf shared): Line number aligned to the number of shards (ceiling kShardLruPoolMax)
     MmcThreadPoolPtr shardLruThreadPool_;
+    std::function<void(std::vector<AllocOptions> &)> prepareStorageAllocations_;
     // Set by the first successful storage registration and fixed for this manager's lifetime.
     std::atomic<bool> ssdMetadataSeparated_{false};
     std::atomic<bool> ssdMetadataSeparationResolved_{false};

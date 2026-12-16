@@ -11,8 +11,16 @@
 */
 #ifndef MEMORYFABRIC_SPDLOGGER_FOR_C_H
 #define MEMORYFABRIC_SPDLOGGER_FOR_C_H
+#include "mmc_def.h"
+
 namespace ock {
 namespace mmc {
+int InitMetaLogger(const mmc_meta_service_config_t &options);
+void ForwardMemFabricLog(int level, const char *msg);
+void CloseLocalLogger();
+int InitClientLogger(const mmc_local_service_config_t &options);
+int InitLocalLogger(const mmc_local_service_config_t &options);
+
 using AuditEventType = enum {
     START_MF_SERVICE = 0,
     STOP_MF_SERVICE,

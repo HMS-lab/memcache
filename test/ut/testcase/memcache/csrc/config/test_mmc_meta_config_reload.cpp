@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "mmc_config_reload_utils.h"
 #include "mmc_functions.h"
 #include "mmc_meta_config_reload.h"
 #include "mmc_logger.h"
@@ -115,6 +116,17 @@ protected:
     MmcRef<MmcMetaService> svc_;
     LogLevel originalLevel_ = INFO_LEVEL;
 };
+
+// A present, valid integer with a missing validator is rejected without changing the output.
+TEST(TestMmcConfigReloadUtils, GetValidatedIntRejectsNullValidator)
+{
+    const std::string key = "ock.mmc.meta.lease_ttl_ms";
+    KVParser parser;
+    ASSERT_EQ(parser.SetItem(key, std::to_string(TEST_LEASE_TTL_MS)), MMC_OK);
+    int32_t value = 0;
+    EXPECT_EQ(GetValidatedInt(key, parser, ValidatorPtr{}, value), FieldStatus::INVALID);
+    EXPECT_EQ(value, 0);
+}
 
 TEST_F(TestMmcMetaConfigReload, LogLevelRollsBackWhenSpdlogUnavailable)
 {

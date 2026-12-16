@@ -35,6 +35,9 @@
 namespace ock {
 namespace mmc {
 
+struct MetaReplicateRequest;
+struct Response;
+
 constexpr int META_BACKUP_POOL_BASE = 32;
 
 struct MetaBackUpOperate {
@@ -52,6 +55,7 @@ struct MMCMetaBackUpConfDefault : public MMCMetaBackUpConf {
     std::function<bool(uint32_t)> isSsdAvailableFunc_;
     std::function<Result(const std::string &, const MmcMemBlobDesc &, BackupReadLease &)> acquireReadLease;
     std::function<void(const BackupReadLease &)> releaseReadLease;
+    std::function<std::string(const std::string &, const MmcMemBlobDesc &)> getSessionId;
     std::function<void(uint32_t, const std::vector<std::pair<std::string, MmcMemBlobDesc>> &)> onAsyncFlushComplete_;
 
     explicit MMCMetaBackUpConfDefault(MetaNetServerPtr serverPtr) : serverPtr_(serverPtr) {}
@@ -96,6 +100,7 @@ public:
         onAsyncFlushComplete_ = defaultPtr->onAsyncFlushComplete_;
         acquireReadLease_ = defaultPtr->acquireReadLease;
         releaseReadLease_ = defaultPtr->releaseReadLease;
+        getSessionId_ = defaultPtr->getSessionId;
         // Backup RPCs can block for up to 60 seconds. Keep them off the latency-sensitive rewarm pool.
         backupPool_ = MmcMakeRef<MmcThreadPool>("backup_pool", META_BACKUP_POOL_BASE);
         MMC_ASSERT_LOG_AND_RETURN(backupPool_ != nullptr, "backupPool_ is nullptr", MMC_MALLOC_FAILED);
@@ -162,6 +167,8 @@ public:
 
     bool DrainRank(uint32_t rank) override;
 
+    void MarkRanksDraining(const std::vector<uint32_t> &ranks) override;
+
     void ActivateRank(uint32_t rank) override;
 
     Result Load(std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList) override
@@ -175,6 +182,16 @@ public:
     }
 
 private:
+    bool AcquireBackupSession(const MetaBackUpOperate &entry, std::string &sessionId,
+                              std::vector<BackupReadLease> &leases);
+
+    void TakePendingBackups(std::map<uint32_t, std::vector<MetaBackUpOperate>> &rankGroups);
+    void BuildBackupRequest(std::vector<MetaBackUpOperate> &entries, MetaReplicateRequest &request,
+                            std::vector<BackupReadLease> &leases);
+    void CollectFlushedBlob(uint32_t rank, const MetaReplicateRequest &request, size_t i, Result result,
+                            std::vector<std::pair<std::string, MmcMemBlobDesc>> &flushedBlobs);
+    void CompleteBackup(uint32_t rank, const MetaReplicateRequest &request, const Response &response);
+
     void SendBackup2Local();
     void SendBackupForRank(uint32_t rank, std::vector<MetaBackUpOperate> &entries);
     void FinishBackupForRank(uint32_t rank);
@@ -195,6 +212,7 @@ private:
     std::function<bool(uint32_t)> isSsdAvailableFunc_;
     std::function<Result(const std::string &, const MmcMemBlobDesc &, BackupReadLease &)> acquireReadLease_;
     std::function<void(const BackupReadLease &)> releaseReadLease_;
+    std::function<std::string(const std::string &, const MmcMemBlobDesc &)> getSessionId_;
     std::function<void(uint32_t, const std::vector<std::pair<std::string, MmcMemBlobDesc>> &)> onAsyncFlushComplete_;
 };
 } // namespace mmc

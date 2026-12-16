@@ -329,7 +329,7 @@ if __name__ == "__main__":
 
 ### Ready to deploy scripts vllm_0731_serv_p1.sh and vllm_0731_serv_d1.sh
 
-> `nic_name` and `local_ip` in scripts need to be modified according to the actual environment: `nic_name` uses `ifconfig` to query the actual NIC name, and `local_ip` to fill in the actual IP at this node (consistent with `P0_node_ip` in the configuration section). `bond0` and `100.100.135.85` in the script below are illustrative values that have a direct impact on the initialization of HCCL/ Gloo, copying leads to failure to start or time-out of connection.
+> Set `nic_name` using `ifconfig` and set `local_ip` to this node’s IP matching `P0_node_ip` in the configuration. Copying example values `bond0` and `<P0_node_ip>` can break HCCL/Gloo initialization or cause connection timeouts.
 >
 > <span style="color:red">**`nic_name` has to fill in high-speed NICs (such as Bond0, data0, etc.) carrying data-faced communications between nodes, `local_ip` has to fill the IP on the high-speed NIC; the IP on the management card (BMC/outdoor management, floor management) is strictly forbidden, otherwise bandwidth is inadequate, performance is reduced, and communications fail.**</span>
 
@@ -345,8 +345,7 @@ unset HCCL_INTRA_ROCE_ENABLE
 
 # Replace these example values with the actual NIC name and local IP address.
 nic_name=bond0
-local_ip=100.100.135.85
-export VLLM_VERSION=0.30.0
+local_ip="<P0_node_ip>"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
 export MEMCACHE_CONFIG_DIR=/data/30.0-dsv4-0731-deploy
@@ -362,7 +361,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=1024
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
@@ -457,8 +456,7 @@ unset HCCL_INTRA_ROCE_ENABLE
 
 # Replace these example values with the actual NIC name and local IP address.
 nic_name=bond0
-local_ip=100.100.135.85
-export VLLM_VERSION=0.30.0
+local_ip="<P0_node_ip>"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
 export MEMCACHE_CONFIG_DIR=/data/30.0-dsv4-0731-deploy
@@ -473,7 +471,7 @@ export HCCL_SOCKET_IFNAME="$nic_name"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_BUFFSIZE=1024
 export OMP_PROC_BIND=false
@@ -557,7 +555,7 @@ vllm serve /data/deepseek-ai/DeepSeek-V4-Flash-0731 \
 
 ### Prepare to start scriptsstart_p_memcache_0.30.sh and start_d_mmcache_0.30.sh
 
-> `--dp-address 100.100.135.85` in scripts needs to be replaced with the actual IP of this node (consistent with `local_ip` in deployed scripts), otherwise the P/D process cannot be connected.
+> Replace `--dp-address <P0_node_ip>` with the node IP matching `local_ip` in the deployment script so P and D processes can connect.
 
 Node Pstart_p_memcache_0.30.sh
 
@@ -573,7 +571,7 @@ export PYTHONHASHSEED=0
 nohup python3 "$SCRIPT_DIR/launch_online_dp.py" \
     --script "$SCRIPT_DIR/vllm_0731_serve_p1.sh" \
     --dp-size 1 --tp-size 1 --pcp-size 4 --dp-size-local 1 --dp-rank-start 0 \
-    --dp-address 100.100.135.85 --dp-rpc-port 12321 --vllm-start-port 9000 \
+    --dp-address "<P0_node_ip>" --dp-rpc-port 12321 --vllm-start-port 9000 \
     > "$SCRIPT_DIR/dsv4_1P1D_p_memcache.launcher.log" 2>&1 &
 
 ```
@@ -592,7 +590,7 @@ export PYTHONHASHSEED=0
 nohup python3 "$SCRIPT_DIR/launch_online_dp.py" \
     --script "$SCRIPT_DIR/vllm_0731_serve_d1.sh" \
     --dp-size 4 --tp-size 1 --pcp-size 1 --dp-size-local 4 --dp-rank-start 0 \
-    --dp-address 100.100.135.85 --dp-rpc-port 12325 --vllm-start-port 9001 \
+    --dp-address "<P0_node_ip>" --dp-rpc-port 12325 --vllm-start-port 9001 \
     > "$SCRIPT_DIR/dsv4_1P1D_d_memcache.launcher.log" 2>&1 &
 ```
 
@@ -623,13 +621,13 @@ Create script for proxy_0731_1p1d.sh, pull up the proxy forwarding service, whic
 
 nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
     --port 3999 \
-    --host 100.100.135.85 \
+    --host "<P0_node_ip>" \
     --prefiller-hosts \
-        100.100.135.85 \
+        "<P0_node_ip>" \
     --prefiller-ports \
         9000 \
     --decoder-hosts \
-        100.100.135.85 100.100.135.85 100.100.135.85 100.100.135.85 \
+        "<P0_node_ip>" "<P0_node_ip>" "<P0_node_ip>" "<P0_node_ip>" \
     --decoder-ports \
         9001 9002 9003 9004 \
     > /data/30.0-dsv4-0731-deploy/proxy_memcache.log 2>&1 &
@@ -639,7 +637,7 @@ nohup python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load
 P/ D's launcher is started by `nohup ... &` backstage, and the model is still loaded. Proxy only rotates `--max-waiting-retries` (default 3 times) and `--waiting-retry-interval` (default 10s) to the `/models` backend, and the unready backend is discarded and not retrying, so it is necessary to wait until P 9000 and D's 9001-9004 are all ready and pull up proxy. The following commands can be executed in the container:
 
 ```bash
-local_ip=100.100.135.85  # Change to Actual Node IP
+local_ip="<P0_node_ip>"  # Replace with the actual node IP.
 for port in 9000 9001 9002 9003 9004; do
     until curl -sf "http://$local_ip:$port/models" > /dev/null; do
         echo "waiting for port $port ..."

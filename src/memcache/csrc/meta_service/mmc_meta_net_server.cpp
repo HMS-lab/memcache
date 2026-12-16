@@ -41,6 +41,54 @@ MetaNetServer::MetaNetServer(MmcMetaServicePtr metaService, const std::string in
     : metaService_(metaService), name_(inputName)
 {}
 MetaNetServer::~MetaNetServer() {}
+
+void MetaNetServer::RegisterRequestHandlers(const NetEnginePtr &server)
+{
+    using Handler = Result (MetaNetServer::*)(const NetContextPtr &);
+    struct RequestHandler {
+        LOCAL_META_OPCODE_REQ opcode;
+        Handler handler;
+    };
+    static constexpr RequestHandler HANDLERS[] = {
+        {LOCAL_META_OPCODE_REQ::ML_ALLOC_REQ, &MetaNetServer::HandleAlloc},
+        {LOCAL_META_OPCODE_REQ::ML_BM_REGISTER_REQ, &MetaNetServer::HandleBmRegister},
+        {LOCAL_META_OPCODE_REQ::ML_PING_REQ, &MetaNetServer::HandlePing},
+        {LOCAL_META_OPCODE_REQ::ML_UPDATE_REQ, &MetaNetServer::HandleUpdate},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_REQ, &MetaNetServer::HandleBatchUpdate},
+        {LOCAL_META_OPCODE_REQ::ML_GET_REQ, &MetaNetServer::HandleGet},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_GET_REQ, &MetaNetServer::HandleBatchGet},
+        {LOCAL_META_OPCODE_REQ::ML_REMOVE_REQ, &MetaNetServer::HandleRemove},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_REMOVE_REQ, &MetaNetServer::HandleBatchRemove},
+        {LOCAL_META_OPCODE_REQ::LM_REMOVE_ALL_REQ, &MetaNetServer::HandleRemoveAll},
+        {LOCAL_META_OPCODE_REQ::ML_IS_EXIST_REQ, &MetaNetServer::HandleIsExist},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_IS_EXIST_REQ, &MetaNetServer::HandleBatchIsExist},
+        {LOCAL_META_OPCODE_REQ::ML_BM_UNREGISTER_REQ, &MetaNetServer::HandleBmUnregister},
+        {LOCAL_META_OPCODE_REQ::ML_QUERY_REQ, &MetaNetServer::HandleQuery},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_QUERY_REQ, &MetaNetServer::HandleBatchQuery},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_LEASE_REQ, &MetaNetServer::HandleBatchUpdateLease},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ, &MetaNetServer::HandleBatchAlloc},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_SOFT_PIN_REQ, &MetaNetServer::HandleBatchSoftPin},
+        {LOCAL_META_OPCODE_REQ::LM_PING_REQ, nullptr},
+        {LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ, nullptr},
+        {LOCAL_META_OPCODE_REQ::LM_BLOB_COPY_REQ, nullptr},
+        {LOCAL_META_OPCODE_REQ::LM_BATCH_BLOB_COPY_REQ, nullptr},
+        // Meta calls LocalService in reverse. MetaNetServer declares opcodes and clients register handlers.
+        {LOCAL_META_OPCODE_REQ::LM_BATCH_STORAGE_STAT_REQ, nullptr},
+        {LOCAL_META_OPCODE_REQ::ML_UBSIO_META_DELETE_REQ, &MetaNetServer::HandleUbsIoMetaDelete},
+        {LOCAL_META_OPCODE_REQ::ML_STATS_REPORT_REQ, &MetaNetServer::HandleStatsReport},
+        {LOCAL_META_OPCODE_REQ::ML_PREFETCH_REQ, &MetaNetServer::HandlePrefetch},
+        {LOCAL_META_OPCODE_REQ::ML_EVICT_REQ, &MetaNetServer::HandleEvict},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_PROMOTE_REQ, &MetaNetServer::HandleBatchPromote},
+    };
+    for (const auto &entry : HANDLERS) {
+        if (entry.handler == nullptr) {
+            server->RegRequestReceivedHandler(entry.opcode, nullptr);
+        } else {
+            server->RegRequestReceivedHandler(entry.opcode, std::bind(entry.handler, this, std::placeholders::_1));
+        }
+    }
+}
+
 Result ock::mmc::MetaNetServer::Start(NetEngineOptions &options)
 {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -53,56 +101,7 @@ Result ock::mmc::MetaNetServer::Start(NetEngineOptions &options)
 
     NetEnginePtr server = NetEngine::Create();
     MMC_ASSERT_LOG_AND_RETURN(server != nullptr, "server is nullptr", MMC_MALLOC_FAILED);
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_ALLOC_REQ,
-                                      std::bind(&MetaNetServer::HandleAlloc, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BM_REGISTER_REQ,
-                                      std::bind(&MetaNetServer::HandleBmRegister, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PING_REQ,
-                                      std::bind(&MetaNetServer::HandlePing, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_UPDATE_REQ,
-                                      std::bind(&MetaNetServer::HandleUpdate, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchUpdate, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_GET_REQ,
-                                      std::bind(&MetaNetServer::HandleGet, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_GET_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchGet, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_REMOVE_REQ,
-                                      std::bind(&MetaNetServer::HandleRemove, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_REMOVE_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchRemove, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_REMOVE_ALL_REQ,
-                                      std::bind(&MetaNetServer::HandleRemoveAll, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_IS_EXIST_REQ,
-                                      std::bind(&MetaNetServer::HandleIsExist, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_IS_EXIST_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchIsExist, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BM_UNREGISTER_REQ,
-                                      std::bind(&MetaNetServer::HandleBmUnregister, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_QUERY_REQ,
-                                      std::bind(&MetaNetServer::HandleQuery, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_QUERY_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchQuery, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_LEASE_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchUpdateLease, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchAlloc, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_PING_REQ, nullptr);
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ, nullptr);
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_BLOB_COPY_REQ, nullptr);
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_BATCH_BLOB_COPY_REQ, nullptr);
-    // 这些请求由 Meta 反向调用 LocalService；MetaNetServer 只声明 opcode，实际处理器在客户端侧注册。
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::LM_BATCH_STORAGE_STAT_REQ, nullptr);
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_UBSIO_META_DELETE_REQ,
-                                      std::bind(&MetaNetServer::HandleUbsIoMetaDelete, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_STATS_REPORT_REQ,
-                                      std::bind(&MetaNetServer::HandleStatsReport, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_PREFETCH_REQ,
-                                      std::bind(&MetaNetServer::HandlePrefetch, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_EVICT_REQ,
-                                      std::bind(&MetaNetServer::HandleEvict, this, std::placeholders::_1));
-    server->RegRequestReceivedHandler(LOCAL_META_OPCODE_REQ::ML_BATCH_PROMOTE_REQ,
-                                      std::bind(&MetaNetServer::HandleBatchPromote, this, std::placeholders::_1));
+    RegisterRequestHandlers(server);
     server->RegNewLinkHandler(std::bind(&MetaNetServer::HandleNewLink, this, std::placeholders::_1));
     server->RegLinkBrokenHandler(std::bind(&MetaNetServer::HandleLinkBroken, this, std::placeholders::_1));
 
@@ -126,10 +125,19 @@ Result MetaNetServer::HandleBmRegister(const NetContextPtr &context)
         MMC_LOG_ERROR("Failed to deserialize BmRegisterRequest: " << getResult);
         return getResult;
     }
+    SessionRebuildHints sessionIds;
+    for (size_t index = 0; index < req.sessionIds_.size(); ++index) {
+        if (!req.sessionIds_[index].empty()) {
+            const auto inserted = sessionIds.emplace(req.blobList_[index].first, req.sessionIds_[index]);
+            if (!inserted.second && inserted.first->second != req.sessionIds_[index]) {
+                MMC_LOG_WARN("Conflicting rebuild Session hints, keep first owner, item:" << index << ".");
+            }
+        }
+    }
     TP_TRACE_BEGIN(TP_MMC_META_BM_REGISTER);
     const StorageOptions storageOptions{req.storageEnabled_, req.ssdMetadataSeparated_, req.slot_};
     auto result = metaService_->BmRegister(req.rank_, req.mediaType_, req.addr_, req.capacity_, req.blobList_,
-                                           storageOptions, req.backendId_, req.nodeLabel_, req.role_);
+                                           storageOptions, req.backendId_, req.nodeLabel_, req.role_, sessionIds);
     TP_TRACE_END(TP_MMC_META_BM_REGISTER, result);
     MMC_LOG_TRACE("HandleBmRegister rank: " << req.rank_ << ", storageEnabled: " << req.storageEnabled_
                                             << ", rebuild blob size: " << req.blobList_.size() << ", ret: " << result);
@@ -216,24 +224,10 @@ Result MetaNetServer::HandleAlloc(const NetContextPtr &context)
     MMC_ASSERT_LOG_AND_RETURN(context != nullptr, "context is nullptr", MMC_ERROR);
     AllocRequest req;
     AllocResponse resp;
-    context->GetRequest<AllocRequest>(req);
+    MMC_RETURN_ERROR(context->GetRequest<AllocRequest>(req), "Deserialize allocation request failed.");
     MMC_LOG_DEBUG("HandleAlloc: caller rankId=" << req.rankId_ << ", key=" << req.key_
                                                 << ", flags=" << req.options_.flags_);
-    // MetaService manages the global allocation strategy; writers no longer carry individual strategies. Default
-    // request flags=0 uses
-    // InnerAlloc default:ArrangeLocality (random spreading without a preferred rank). Explicit meta arrange/local_first
-    // settings
-    // override the request strategy in the low byte while preserving the high GVA mask bits.
-    const uint32_t metaStrategy = metaService_->Options().allocStrategy;
-    if (metaStrategy == ALLOC_ARRANGE || metaStrategy == ALLOC_LOCAL_FIRST) {
-        req.options_.flags_ = (req.options_.flags_ & ~0xFF) | metaStrategy;
-    }
-    // ALLOC_LOCAL_FIRST: expand preferredRank_ to all ranks in the weighted target backendId.
-    // LocalFirstAssign tries these ranks in turn, then falls back to global random allocation (ALLOC_RANDOM) if all
-    // fail.
-    if ((req.options_.flags_ & 0xFF) == ALLOC_LOCAL_FIRST) {
-        metaService_->GetMetaMgrProxy()->ExpandLocalFirstRanks(req.options_, req.rankId_);
-    }
+    metaService_->PrepareAllocationOptions(req.options_, req.rankId_);
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
     TP_TRACE_BEGIN(TP_MMC_META_PUT);
     const auto result = metaMgrProxy->Alloc(req, resp);
@@ -264,26 +258,36 @@ Result MetaNetServer::HandleBatchAlloc(const NetContextPtr &context)
     MMC_LOG_DEBUG("HandleBatchAlloc start. caller rankId=" << req.rankId_ << ", Keys count: " << req.keys_.size()
                                                            << ", OperateId: " << req.operateId_ << ", Flags: "
                                                            << req.flags_ << ", leaseTtlMs: " << req.leaseTtlMs_);
-    // ALLOC_LOCAL_FIRST: expand preferredRank_ to all target-backend ranks (expand+shuffle are traced inside the
-    // function).
-    const uint32_t metaStrategy = metaService_->Options().allocStrategy;
-    for (size_t i = 0; i < req.options_.size(); ++i) {
-        // MetaService manages global allocation: override the low-byte request strategy and preserve the high GVA mask
-        // bits.
-        if (metaStrategy == ALLOC_ARRANGE || metaStrategy == ALLOC_LOCAL_FIRST) {
-            req.options_[i].flags_ = (req.options_[i].flags_ & ~0xFF) | metaStrategy;
-        }
-        if ((req.options_[i].flags_ & 0xFF) == ALLOC_LOCAL_FIRST) {
-            metaService_->GetMetaMgrProxy()->ExpandLocalFirstRanks(req.options_[i], req.rankId_);
-        }
-    }
+    TP_TRACE_BEGIN(TP_MMC_META_PREPARE_BATCH_ALLOC);
+    metaService_->PrepareBatchAllocationOptions(req.options_, req.rankId_);
+    TP_TRACE_END(TP_MMC_META_PREPARE_BATCH_ALLOC, MMC_OK);
     auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
-    TP_TRACE_BEGIN(TP_MMC_META_BATCH_PUT);
+    TP_TRACE_BEGIN(TP_MMC_META_BATCH_ALLOC);
     Result batchResult = metaMgrProxy->BatchAlloc(req, resp);
-    TP_TRACE_END(TP_MMC_META_BATCH_PUT, batchResult);
+    TP_TRACE_END(TP_MMC_META_BATCH_ALLOC, batchResult);
     if (batchResult != MMC_OK) {
         MMC_LOG_ERROR("BatchAlloc failed. Keys count: " << req.keys_.size() << ", Error: " << batchResult);
     }
+    return context->Reply(req.msgId, resp);
+}
+
+Result MetaNetServer::HandleBatchSoftPin(const NetContextPtr &context)
+{
+    BatchSoftPinRequest req;
+    BatchSoftPinResponse resp;
+
+    Result getResult = context->GetRequest<BatchSoftPinRequest>(req);
+    if (getResult != MMC_OK) {
+        MMC_LOG_ERROR("Failed to get BatchSoftPinRequest: " << getResult);
+        return getResult;
+    }
+
+    MMC_LOG_DEBUG("HandleBatchSoftPin start. Keys count: " << req.keys_.size()
+                                                           << ", action: " << static_cast<uint32_t>(req.action_));
+    auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
+    const Result ret = metaMgrProxy->BatchSoftPin(req, resp);
+    if (ret != MMC_OK)
+        resp.results_.assign(req.keys_.size(), ret);
     return context->Reply(req.msgId, resp);
 }
 

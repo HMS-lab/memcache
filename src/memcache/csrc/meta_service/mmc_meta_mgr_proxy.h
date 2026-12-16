@@ -92,6 +92,14 @@ public:
 
     Result BatchAlloc(const BatchAllocRequest &req, BatchAllocResponse &resp);
 
+    /**
+     * @brief Dispatch the requested increment or decrement to the manager.
+     * @param req  [in] Decoded batch soft pin request
+     * @param resp [out] Per-key results for the client
+     * @return Manager batch status or MMC_INVALID_PARAM for an unknown operation
+     */
+    Result BatchSoftPin(const BatchSoftPinRequest &req, BatchSoftPinResponse &resp);
+
     Result UpdateState(const UpdateRequest &req, Response &resp);
 
     Result BatchUpdateState(const BatchUpdateRequest &req, BatchUpdateResponse &resp);
@@ -146,12 +154,13 @@ public:
 
     Result Mount(const std::vector<MmcLocation> &loc, const std::vector<MmcLocalMemlInitInfo> &localMemInitInfo,
                  std::vector<std::pair<std::string, MmcMemBlobDesc>> &blobList, const StorageOptions &storageOptions,
-                 bool enableMaxValueMode = false)
+                 bool enableMaxValueMode = false, const SessionRebuildHints &sessionIds = {})
     {
         const uint32_t rank = loc.empty() ? UINT32_MAX : loc[0].rank_;
         MmcMetaMetricManager &metricManager = MmcMetaMetricManager::GetInstance();
         metricManager.IncrementRequestCounter(RestMetricType::MOUNT, rank);
-        Result ret = metaMangerPtr_->Mount(loc, localMemInitInfo, blobList, storageOptions, enableMaxValueMode);
+        Result ret =
+            metaMangerPtr_->Mount(loc, localMemInitInfo, blobList, storageOptions, enableMaxValueMode, sessionIds);
         IncrementResultCounter(metricManager, RestMetricType::MOUNT, ret, rank);
         return ret;
     }
@@ -163,6 +172,11 @@ public:
         Result ret = metaMangerPtr_->Unmount(loc, deadRank);
         IncrementResultCounter(metricManager, RestMetricType::UNMOUNT, ret, loc.rank_);
         return ret;
+    }
+
+    Result EraseAllForReset()
+    {
+        return metaMangerPtr_->EraseAllForReset();
     }
 
     Result CleanSsdBlobs(uint32_t rank, bool deadRank = false)
@@ -190,6 +204,11 @@ public:
     Result GetRegisteredRanks(std::vector<uint32_t> &ranks) const
     {
         return metaMangerPtr_->GetRegisteredRanks(ranks);
+    }
+
+    Result GetRegisteredMediaTypes(uint32_t rank, std::vector<uint16_t> &mediaTypes) const
+    {
+        return metaMangerPtr_->GetRegisteredMediaTypes(rank, mediaTypes);
     }
 
     // Node Kisses and Distribution (local_first): Two-way tables and distribution tables are in manager
@@ -273,9 +292,12 @@ public:
     Result BatchPromote(const BatchPromoteRequest &req, BatchPromoteResponse &resp);
 
     Result EvictKeys(std::vector<std::string> keys, MediaType srcMedia = MediaType::MEDIA_DRAM,
-                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0)
+                     MediaType dstMedia = MediaType::MEDIA_SSD, uint32_t flags = 0, size_t *evictedCount = nullptr)
     {
-        return metaMangerPtr_->EvictKeys(std::move(keys), srcMedia, dstMedia, flags);
+        if (evictedCount != nullptr)
+            *evictedCount = 0;
+        MMC_VALIDATE_RETURN(metaMangerPtr_ != nullptr, "meta manager is nullptr", MMC_NOT_INITIALIZED);
+        return metaMangerPtr_->EvictKeys(std::move(keys), srcMedia, dstMedia, flags, evictedCount);
     }
 
     Result Query(const QueryRequest &req, QueryResponse &resp);
@@ -288,6 +310,14 @@ public:
     }
 
 private:
+    void CheckBatchAllocWatermarks(const BatchAllocRequest &req);
+    void AddBatchLeases(const BatchUpdateLeaseRequest &req, BatchUpdateLeaseResponse &resp);
+    void FillBatchGetEntry(const BatchGetRequest &req, size_t i, MmcMemMetaDesc &objMeta, BatchAllocResponse &resp);
+    void LookupMissingKeys(const BatchIsExistRequest &req, BatchIsExistResponse &resp);
+    Result QueryStorage(const QueryRequest &req, QueryResponse &resp);
+    void BatchQueryStorage(const BatchQueryRequest &req, const std::vector<size_t> &missingIndexes,
+                           std::vector<Result> &results, std::vector<MemObjQueryInfo> &queryInfos);
+
     // Increments exactly one terminal result counter for a single operation: MMC_OK -> success, MMC_UNMATCHED_KEY ->
     // not_found, other errors including MMC_DUPLICATED_OBJECT -> failure.
     static void IncrementResultCounter(MmcMetaMetricManager &metricManager, RestMetricType type, Result ret,

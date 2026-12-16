@@ -12,6 +12,7 @@
 
 #include "mmc_ubs_io_collector.h"
 
+#include <cstdio>
 #include "mmc_logger.h"
 #include "mmc_ubs_io_proxy.h"
 
@@ -48,6 +49,7 @@ void UbsIoCollector::Collect(ClientMetricSnapshot &out) const
         dst.writeBandwidth = src.writeBandwidth;
         dst.totalBandwidth = src.totalBandwidth;
         dst.bandwidthValid = src.bandwidthValid;
+        dst.health = src.health;
     }
 }
 

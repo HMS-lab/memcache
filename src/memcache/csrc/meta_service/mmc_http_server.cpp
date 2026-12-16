@@ -235,331 +235,329 @@ void MmcHttpServer::RegisterHealthCheckEndpoint()
     server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/kv_events/status", kvEventsHandler);
 }
 
+Result MmcHttpServer::RemoveEvictedKeys(const std::vector<std::string> &keys, uint32_t flags, size_t &numEvicted,
+                                        size_t &numMarked)
+{
+    Result ret = MMC_OK;
+    for (const auto &k : keys) {
+        MmcMetaManager::RemoveOutcome outcome = MmcMetaManager::RemoveOutcome::kRemoved;
+        ret = restApiFacade_->RemoveKey(k, flags, &outcome);
+        if (ret == MMC_OK) {
+            if (outcome == MmcMetaManager::RemoveOutcome::kMarkedLazy) {
+                ++numMarked;
+            } else if (outcome == MmcMetaManager::RemoveOutcome::kRemoved) {
+                ++numEvicted;
+            }
+            // kNoop means already at target tier, e.g. repeated KEEP_SSD on SSD-only. Nothing released.
+            continue;
+        }
+        // MMC_UNMATCHED_KEY is expected if an upper layer such as LRU already removed the key.
+        // Continue as for MMC_OK and stop on other errors.
+        if (ret != MMC_UNMATCHED_KEY) {
+            break;
+        }
+    }
+    return ret;
+}
+
+static const char *ParseEvictFlags(const nlohmann::json &body, bool hasLocations, uint32_t &flags)
+{
+    if (body.contains("flags") && !body["flags"].is_null()) {
+        if (!body["flags"].is_number_unsigned() || body["flags"].get<uint64_t>() > UINT32_MAX) {
+            return kErrorInvalidRemoveFlags;
+        }
+        flags = static_cast<uint32_t>(body["flags"].get<uint64_t>());
+        if (hasLocations && flags != 0) {
+            // Flags apply only to deletion without locations. Reject misuse to expose caller errors.
+            // Explicit flags=0 is equivalent to omission for compatibility.
+            return "'flags' is only supported when 'locations' is absent";
+        }
+    }
+    return nullptr;
+}
+
+static const char *ParseChunkKeys(acc::AccHttpRequestContext &ctx, nlohmann::json &body, std::vector<std::string> &keys)
+{
+    try {
+        body = nlohmann::json::parse(BodyToString(ctx));
+    } catch (const nlohmann::json::parse_error &) {
+        return "Invalid JSON body";
+    }
+    if (!body.contains("chunk_hashes") || !body["chunk_hashes"].is_array()) {
+        return "Missing 'chunk_hashes' in request body";
+    }
+    if (!GetStringArray(body["chunk_hashes"], keys)) {
+        return "'chunk_hashes' must be an array of strings";
+    }
+    return nullptr;
+}
+
+int32_t MmcHttpServer::HandlePrefetch(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    nlohmann::json body;
+    std::vector<std::string> keys;
+    if (const char *error = ParseChunkKeys(ctx, body, keys)) {
+        return ReplyJsonError200(ctx, error);
+    }
+
+    std::string lookupId = body.value("lookup_id", "");
+    const Result ret = restApiFacade_->PrefetchKeys(keys);
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    return ReplyJsonOk(ctx, {{"status", "prefetch_started"}, {"lookup_id", lookupId}, {"num_chunks", keys.size()}});
+}
+
+int32_t MmcHttpServer::HandleEvict(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    nlohmann::json body;
+    std::vector<std::string> keys;
+    if (const char *error = ParseChunkKeys(ctx, body, keys)) {
+        return ReplyJsonError200(ctx, error);
+    }
+    const bool hasLocations = body.contains("locations") && !body["locations"].is_null();
+    uint32_t flags = 0;
+    if (const char *error = ParseEvictFlags(body, hasLocations, flags)) {
+        return ReplyJsonError200(ctx, error);
+    }
+    // Count lazy priority marks in num_marked because they retain memory.
+    // Count actual releases in num_evicted, including SSD-only lazy fallback to full deletion.
+    size_t numEvicted = 0;
+    size_t numMarked = 0;
+    Result ret = MMC_OK;
+    if (!hasLocations) {
+        ret = RemoveEvictedKeys(keys, flags, numEvicted, numMarked);
+    } else {
+        ret = restApiFacade_->EvictKeys(keys, MEDIA_DRAM, MEDIA_SSD, flags, &numEvicted);
+    }
+    // Treat already removed keys (MMC_UNMATCHED_KEY) as success and report only real errors.
+    if (ret != MMC_OK && ret != MMC_UNMATCHED_KEY) {
+        if (ret == MMC_INVALID_PARAM) {
+            return ReplyJsonError200(ctx, kErrorInvalidRemoveFlags);
+        }
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    return ReplyJsonOk(ctx, {{"status", "success"}, {"num_evicted", numEvicted}, {"num_marked", numMarked}});
+}
+
+int32_t MmcHttpServer::HandleBatchQueryKeys(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string keyString;
+    if (!GetRequiredParam(ctx, "keys", keyString)) {
+        return acc::ACC_OK;
+    }
+
+    std::vector<std::string> keys;
+    SplitCommaSeparated(keyString, keys);
+    nlohmann::json result;
+    const Result ret = restApiFacade_->BatchQueryKeys(keys, result);
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    return ReplyJsonOk(ctx, result);
+}
+
+int32_t MmcHttpServer::HandleQueryKey(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string key;
+    if (!GetRequiredParam(ctx, "key", key)) {
+        return acc::ACC_OK;
+    }
+
+    nlohmann::json result;
+    const Result ret = restApiFacade_->QueryKey(key, result);
+    if (ret != MMC_OK) {
+        const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorKeyNotFound : kErrorInternalServer;
+        return ReplyJsonError200(ctx, message);
+    }
+    return ReplyJsonOk(ctx, result);
+}
+
+int32_t MmcHttpServer::HandleGetAllKeys(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string result;
+    const Result ret = restApiFacade_->GetAllKeysText(result);
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    return ReplyTextOk(ctx, result);
+}
+
+int32_t MmcHttpServer::HandleDeleteAllKeys(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    const Result ret = restApiFacade_->RemoveAllKeys();
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    nlohmann::json body;
+    body["success"] = true;
+    body["message"] = K_ALL_KEYS_DELETED_TEXT;
+    return ReplyJsonOk(ctx, body);
+}
+
+int32_t MmcHttpServer::HandleDeleteKey(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string key;
+    if (!GetRequiredParam(ctx, "key", key)) {
+        return acc::ACC_OK;
+    }
+
+    uint32_t flags = 0;
+    if (!GetOptionalUint32Param(ctx, "flags", flags)) {
+        return acc::ACC_OK;
+    }
+
+    const Result ret = restApiFacade_->RemoveKey(key, flags);
+    if (ret != MMC_OK) {
+        if (ret == MMC_INVALID_PARAM) {
+            return ReplyJsonError200(ctx, kErrorInvalidRemoveFlags);
+        }
+        const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorKeyNotFound : kErrorInternalServer;
+        return ReplyJsonError200(ctx, message);
+    }
+    nlohmann::json body;
+    body["success"] = true;
+    body["message"] = K_KEY_DELETED_TEXT;
+    return ReplyJsonOk(ctx, body);
+}
+
+int32_t MmcHttpServer::HandleDeleteMetadata(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string key;
+    if (!GetRequiredParam(ctx, "key", key)) {
+        return acc::ACC_OK;
+    }
+
+    const Result ret = restApiFacade_->DeleteMetadata(key);
+    if (ret != MMC_OK) {
+        const std::string message =
+            ret == ock::smem::StoreErrorCode::NOT_EXIST ? kErrorMetadataNotFound : kErrorInternalServer;
+        return ReplyJsonError200(ctx, message);
+    }
+    return ReplyTextOk(ctx, kMetadataDeletedText);
+}
+
+int32_t MmcHttpServer::HandlePutMetadata(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string key;
+    if (!GetRequiredParam(ctx, "key", key)) {
+        return acc::ACC_OK;
+    }
+
+    const std::string body = BodyToString(ctx);
+    const Result ret = restApiFacade_->PutMetadata(key, body);
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    return ReplyTextOk(ctx, kMetadataUpdatedText);
+}
+
+int32_t MmcHttpServer::HandleGetMetadata(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string key;
+    if (!GetRequiredParam(ctx, "key", key)) {
+        return acc::ACC_OK;
+    }
+
+    std::string value;
+    const Result ret = restApiFacade_->GetMetadata(key, value);
+    if (ret != MMC_OK) {
+        const std::string message =
+            ret == ock::smem::StoreErrorCode::NOT_EXIST ? kErrorMetadataNotFound : kErrorInternalServer;
+        return ReplyJsonError200(ctx, message);
+    }
+    return ReplyTextOk(ctx, value);
+}
+
 void MmcHttpServer::RegisterDataManagementEndpoints()
 {
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::GET, "/metadata", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-
-            std::string key;
-            if (!GetRequiredParam(ctx, "key", key)) {
-                return acc::ACC_OK;
-            }
-
-            std::string value;
-            const Result ret = restApiFacade_->GetMetadata(key, value);
-            if (ret != MMC_OK) {
-                const std::string message =
-                    ret == ock::smem::StoreErrorCode::NOT_EXIST ? kErrorMetadataNotFound : kErrorInternalServer;
-                return ReplyJsonError200(ctx, message);
-            }
-            return ReplyTextOk(ctx, value);
-        });
-
-    auto putMetadataHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string key;
-        if (!GetRequiredParam(ctx, "key", key)) {
-            return acc::ACC_OK;
-        }
-
-        const std::string body = BodyToString(ctx);
-        const Result ret = restApiFacade_->PutMetadata(key, body);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyTextOk(ctx, kMetadataUpdatedText);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::PUT, "/metadata", putMetadataHandler);
-
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::DELETE, "/metadata", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-
-            std::string key;
-            if (!GetRequiredParam(ctx, "key", key)) {
-                return acc::ACC_OK;
-            }
-
-            const Result ret = restApiFacade_->DeleteMetadata(key);
-            if (ret != MMC_OK) {
-                const std::string message =
-                    ret == ock::smem::StoreErrorCode::NOT_EXIST ? kErrorMetadataNotFound : kErrorInternalServer;
-                return ReplyJsonError200(ctx, message);
-            }
-            return ReplyTextOk(ctx, kMetadataDeletedText);
-        });
-
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::DELETE, "/key", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-
-            std::string key;
-            if (!GetRequiredParam(ctx, "key", key)) {
-                return acc::ACC_OK;
-            }
-
-            uint32_t flags = 0;
-            if (!GetOptionalUint32Param(ctx, "flags", flags)) {
-                return acc::ACC_OK;
-            }
-
-            const Result ret = restApiFacade_->RemoveKey(key, flags);
-            if (ret != MMC_OK) {
-                if (ret == MMC_INVALID_PARAM) {
-                    return ReplyJsonError200(ctx, kErrorInvalidRemoveFlags);
-                }
-                const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorKeyNotFound : kErrorInternalServer;
-                return ReplyJsonError200(ctx, message);
-            }
-            nlohmann::json body;
-            body["success"] = true;
-            body["message"] = K_KEY_DELETED_TEXT;
-            return ReplyJsonOk(ctx, body);
-        });
-
-    auto removeAllKeysHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        const Result ret = restApiFacade_->RemoveAllKeys();
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        nlohmann::json body;
-        body["success"] = true;
-        body["message"] = K_ALL_KEYS_DELETED_TEXT;
-        return ReplyJsonOk(ctx, body);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::DELETE, "/all_keys", removeAllKeysHandler);
-
-    auto getAllKeysHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string result;
-        const Result ret = restApiFacade_->GetAllKeysText(result);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyTextOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/get_all_keys", getAllKeysHandler);
-
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::GET, "/query_key", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-
-            std::string key;
-            if (!GetRequiredParam(ctx, "key", key)) {
-                return acc::ACC_OK;
-            }
-
-            nlohmann::json result;
-            const Result ret = restApiFacade_->QueryKey(key, result);
-            if (ret != MMC_OK) {
-                const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorKeyNotFound : kErrorInternalServer;
-                return ReplyJsonError200(ctx, message);
-            }
-            return ReplyJsonOk(ctx, result);
-        });
-
-    auto batchQueryKeysHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string keyString;
-        if (!GetRequiredParam(ctx, "keys", keyString)) {
-            return acc::ACC_OK;
-        }
-
-        std::vector<std::string> keys;
-        SplitCommaSeparated(keyString, keys);
-        nlohmann::json result;
-        const Result ret = restApiFacade_->BatchQueryKeys(keys, result);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyJsonOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/batch_query_keys", batchQueryKeysHandler);
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/metadata",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleGetMetadata(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::PUT, "/metadata",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandlePutMetadata(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::DELETE, "/metadata",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleDeleteMetadata(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::DELETE, "/key",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleDeleteKey(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::DELETE, "/all_keys",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleDeleteAllKeys(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/get_all_keys",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleGetAllKeys(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/query_key",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleQueryKey(ctx); });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/batch_query_keys",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleBatchQueryKeys(ctx); });
 
     // /memory/evict — JSON body: {"chunk_hashes": [...], "locations": [...]}
     // locations absent/null → RemoveKey (global delete); otherwise → EvictKeys (move down one tier)
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::POST, "/memory/evict", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-            nlohmann::json body;
-            try {
-                body = nlohmann::json::parse(BodyToString(ctx));
-            } catch (const nlohmann::json::parse_error &) {
-                return ReplyJsonError200(ctx, "Invalid JSON body");
-            }
-            if (!body.contains("chunk_hashes") || !body["chunk_hashes"].is_array()) {
-                return ReplyJsonError200(ctx, "Missing 'chunk_hashes' in request body");
-            }
-            std::vector<std::string> keys;
-            if (!GetStringArray(body["chunk_hashes"], keys)) {
-                return ReplyJsonError200(ctx, "'chunk_hashes' must be an array of strings");
-            }
-
-            const bool hasLocations = body.contains("locations") && !body["locations"].is_null();
-            uint32_t flags = 0;
-            if (body.contains("flags") && !body["flags"].is_null()) {
-                if (!body["flags"].is_number_unsigned() || body["flags"].get<uint64_t>() > UINT32_MAX) {
-                    return ReplyJsonError200(ctx, kErrorInvalidRemoveFlags);
-                }
-                flags = static_cast<uint32_t>(body["flags"].get<uint64_t>());
-                if (hasLocations && flags != 0) {
-                    // flags apply only to deletion without locations; silently ignoring them with locations would hide
-                    // caller errors.
-                    // Explicit flags=0 is equivalent to omission for compatibility.
-                    return ReplyJsonError200(ctx, "'flags' is only supported when 'locations' is absent");
-                }
-            }
-            // Count actual results: lazy deletion only marks priority eviction without freeing memory, so increment
-            // num_marked.
-            // Other actual releases (including SSD-only lazy deletion becoming full deletion) increment num_evicted.
-            size_t numEvicted = 0;
-            size_t numMarked = 0;
-            Result ret = MMC_OK;
-            if (!hasLocations) {
-                for (const auto &k : keys) {
-                    MmcMetaManager::RemoveOutcome outcome = MmcMetaManager::RemoveOutcome::kRemoved;
-                    ret = restApiFacade_->RemoveKey(k, flags, &outcome);
-                    if (ret == MMC_OK) {
-                        if (outcome == MmcMetaManager::RemoveOutcome::kMarkedLazy) {
-                            ++numMarked;
-                        } else if (outcome == MmcMetaManager::RemoveOutcome::kRemoved) {
-                            ++numEvicted;
-                        }
-                        // kNoop: the key is already in the target tier (for example, repeated KEEP_SSD on SSD-only);
-                        // nothing is freed.
-                        continue;
-                    }
-                    // MMC_UNMATCHED_KEY 说明 key 已被上层（如 LRU 淘汰）清除，属预期结果，
-                    // Continue with subsequent keys as for MMC_OK; other errors stop processing.
-                    if (ret != MMC_UNMATCHED_KEY) {
-                        break;
-                    }
-                }
-            } else {
-                ret = restApiFacade_->EvictKeys(keys);
-                if (ret == MMC_OK) {
-                    numEvicted = keys.size();
-                }
-            }
-            // MMC_UNMATCHED_KEY 视为成功（key 已被清除），静默通过；仅真实失败才返回错误
-            if (ret != MMC_OK && ret != MMC_UNMATCHED_KEY) {
-                if (ret == MMC_INVALID_PARAM) {
-                    return ReplyJsonError200(ctx, kErrorInvalidRemoveFlags);
-                }
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-            return ReplyJsonOk(ctx, {{"status", "success"}, {"num_evicted", numEvicted}, {"num_marked", numMarked}});
-        });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/memory/evict",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleEvict(ctx); });
 
     // /memory/prefetch — JSON body: {"chunk_hashes": [...], "lookup_id": "..."}
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::POST, "/memory/prefetch", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-            nlohmann::json body;
-            try {
-                body = nlohmann::json::parse(BodyToString(ctx));
-            } catch (const nlohmann::json::parse_error &) {
-                return ReplyJsonError200(ctx, "Invalid JSON body");
-            }
-            if (!body.contains("chunk_hashes") || !body["chunk_hashes"].is_array()) {
-                return ReplyJsonError200(ctx, "Missing 'chunk_hashes' in request body");
-            }
-            std::vector<std::string> keys;
-            if (!GetStringArray(body["chunk_hashes"], keys)) {
-                return ReplyJsonError200(ctx, "'chunk_hashes' must be an array of strings");
-            }
-            std::string lookupId = body.value("lookup_id", "");
-            const Result ret = restApiFacade_->PrefetchKeys(keys);
-            if (ret != MMC_OK) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-            return ReplyJsonOk(ctx,
-                               {{"status", "prefetch_started"}, {"lookup_id", lookupId}, {"num_chunks", keys.size()}});
-        });
+    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/memory/prefetch",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandlePrefetch(ctx); });
 }
 
-void MmcHttpServer::RegisterSegmentManagementEndpoints()
+int32_t MmcHttpServer::HandleQuerySegment(acc::AccHttpRequestContext &ctx)
 {
-    auto getAllSegmentsHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
 
-        std::string result;
-        const Result ret = restApiFacade_->GetAllSegmentsText(result);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyTextOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/get_all_segments", getAllSegmentsHandler);
+    std::string segmentId;
+    if (!GetRequiredParam(ctx, "segment", segmentId)) {
+        return acc::ACC_OK;
+    }
 
-    auto querySegmentHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
+    RestSegmentSnapshot segment;
+    const Result ret = restApiFacade_->QuerySegment(segmentId, segment);
+    if (ret != MMC_OK) {
+        const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorSegmentNotFound : kErrorInternalServer;
+        return ReplyJsonError200(ctx, message);
+    }
+    return ReplyJsonOk(ctx, restApiFacade_->BuildSegment(segment));
+}
 
-        std::string segmentId;
-        if (!GetRequiredParam(ctx, "segment", segmentId)) {
-            return acc::ACC_OK;
-        }
-
-        RestSegmentSnapshot segment;
-        const Result ret = restApiFacade_->QuerySegment(segmentId, segment);
-        if (ret != MMC_OK) {
-            const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorSegmentNotFound : kErrorInternalServer;
-            return ReplyJsonError200(ctx, message);
-        }
-        return ReplyJsonOk(ctx, restApiFacade_->BuildSegment(segment));
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/query_segment", querySegmentHandler);
-
-    auto segmentStatusHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string segmentId;
-        if (!GetRequiredParam(ctx, "segment", segmentId)) {
-            return acc::ACC_OK;
-        }
-
-        nlohmann::json result;
-        const Result ret = restApiFacade_->BuildSegmentStatus(segmentId, result);
-        if (ret != MMC_OK) {
-            const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorSegmentNotFound : kErrorInternalServer;
-            return ReplyJsonError200(ctx, message);
-        }
-        return ReplyJsonOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/segments/status", segmentStatusHandler);
-
+void MmcHttpServer::RegisterCapacityEndpoints()
+{
     auto capacityUsageHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
         if (restApiFacade_ == nullptr) {
             return ReplyJsonError200(ctx, kErrorInternalServer);
@@ -589,120 +587,183 @@ void MmcHttpServer::RegisterSegmentManagementEndpoints()
     server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/capacity/segment_remaining",
                                  segmentRemainingHandler);
 }
+void MmcHttpServer::RegisterSegmentManagementEndpoints()
+{
+    auto getAllSegmentsHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+        if (restApiFacade_ == nullptr) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+
+        std::string result;
+        const Result ret = restApiFacade_->GetAllSegmentsText(result);
+        if (ret != MMC_OK) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+        return ReplyTextOk(ctx, result);
+    };
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/get_all_segments", getAllSegmentsHandler);
+
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/query_segment",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleQuerySegment(ctx); });
+
+    auto segmentStatusHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+        if (restApiFacade_ == nullptr) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+
+        std::string segmentId;
+        if (!GetRequiredParam(ctx, "segment", segmentId)) {
+            return acc::ACC_OK;
+        }
+
+        nlohmann::json result;
+        const Result ret = restApiFacade_->BuildSegmentStatus(segmentId, result);
+        if (ret != MMC_OK) {
+            const std::string message = ret == MMC_UNMATCHED_KEY ? kErrorSegmentNotFound : kErrorInternalServer;
+            return ReplyJsonError200(ctx, message);
+        }
+        return ReplyJsonOk(ctx, result);
+    };
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/segments/status", segmentStatusHandler);
+
+    RegisterCapacityEndpoints();
+}
+
+static const char *ParseDrainConcurrency(const nlohmann::json &body, uint32_t &maxConcurrency)
+{
+    if (body.contains("max_concurrency") && !body["max_concurrency"].is_null()) {
+        const auto &value = body["max_concurrency"];
+        if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > UINT32_MAX)) {
+            return "'max_concurrency' must be an integer no greater than UINT32_MAX";
+        }
+        maxConcurrency =
+            !value.is_number_unsigned() && value.get<int64_t>() < 1 ? 1U : std::max(1U, value.get<uint32_t>());
+    }
+    return nullptr;
+}
+
+static const char *ParseDrainLabels(const nlohmann::json &body, std::string &nodeLabel,
+                                    std::vector<std::string> &targetNodeLabels)
+{
+    if (!body.contains("node_label") || !body["node_label"].is_string() ||
+        body["node_label"].get<std::string>().empty()) {
+        return "Missing or invalid 'node_label' in request body";
+    }
+    nodeLabel = body["node_label"].get<std::string>();
+    if (body.contains("target_node_labels") && !body["target_node_labels"].is_null()) {
+        if (!body["target_node_labels"].is_array() || !GetStringArray(body["target_node_labels"], targetNodeLabels)) {
+            return "'target_node_labels' must be an array of strings";
+        }
+    }
+
+    if (!IsValidNodeLabel(nodeLabel) ||
+        !std::all_of(targetNodeLabels.begin(), targetNodeLabels.end(), IsValidNodeLabel)) {
+        return NODE_LABEL_REQUIREMENT;
+    }
+    return nullptr;
+}
+
+int32_t MmcHttpServer::HandleCancelDrain(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(BodyToString(ctx));
+    } catch (const nlohmann::json::parse_error &) {
+        return ReplyJsonError400(ctx, "Invalid JSON body");
+    }
+    if (!body.contains("drain_id") || !body["drain_id"].is_string() || body["drain_id"].get<std::string>().empty()) {
+        return ReplyJsonError400(ctx, "Missing or invalid 'drain_id' in request body");
+    }
+    const std::string drainId = body["drain_id"].get<std::string>();
+
+    nlohmann::json result;
+    const Result ret = restApiFacade_->CancelDrainJob(drainId, result);
+    if (ret == MMC_INVALID_PARAM) {
+        return ReplyJsonError400(ctx, result.value("message", "invalid drain_id"));
+    }
+    if (ret == MMC_UNMATCHED_KEY) {
+        return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND, result.value("message", "drain job not found"));
+    }
+    if (ret != MMC_OK) {
+        return ReplyJsonError(ctx, acc::AccHttpStatusCode::CONFLICT,
+                              result.value("message", "drain job already finished"));
+    }
+    return ReplyJsonOk(ctx, result);
+}
+
+int32_t MmcHttpServer::HandleQueryDrain(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+
+    std::string drainId;
+    (void)ctx.Param("drain_id", drainId);
+    nlohmann::json result;
+    const Result ret = restApiFacade_->QueryDrainJob(drainId, result);
+    if (ret == MMC_UNMATCHED_KEY) {
+        return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND, result.value("message", "drain job not found"));
+    }
+    if (ret != MMC_OK) {
+        return ReplyJsonError200(ctx, result.value("message", kErrorInternalServer));
+    }
+    return ReplyJsonOk(ctx, result);
+}
+
+int32_t MmcHttpServer::HandleSubmitDrain(acc::AccHttpRequestContext &ctx)
+{
+    if (restApiFacade_ == nullptr) {
+        return ReplyJsonError200(ctx, kErrorInternalServer);
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(BodyToString(ctx));
+    } catch (const nlohmann::json::parse_error &) {
+        return ReplyJsonError400(ctx, "Invalid JSON body");
+    }
+
+    std::string nodeLabel;
+    std::vector<std::string> targetNodeLabels;
+    if (const char *error = ParseDrainLabels(body, nodeLabel, targetNodeLabels)) {
+        return ReplyJsonError400(ctx, error);
+    }
+
+    uint32_t maxConcurrency = kDefaultDrainConcurrency;
+    if (const char *error = ParseDrainConcurrency(body, maxConcurrency)) {
+        return ReplyJsonError400(ctx, error);
+    }
+    nlohmann::json result;
+    const Result ret = restApiFacade_->DrainJob(nodeLabel, targetNodeLabels, maxConcurrency, result);
+    if (ret != MMC_OK) {
+        // Unresolved labels or invalid parameters return 400. Runtime failures return 200 with success=false.
+        const bool clientError = ret == MMC_INVALID_PARAM || ret == MMC_UNMATCHED_KEY || ret == MMC_OBJECT_NOT_EXISTS;
+        if (clientError) {
+            return ReplyJsonError400(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
+        }
+        return ReplyJsonError200(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
+    }
+    return ReplyJsonOk(ctx, result);
+}
 
 void MmcHttpServer::RegisterDrainJobEndpoints()
 {
-    // POST / api/ v1/ drain_jobs step forward to Drain, return drain_id.
-    // Automatically selects the target when target_node_labels is omitted. The migration progress and results are obtained through query.
-    server_->RegisterHttpHandler(
-        acc::AccHttpMethod::POST, "/api/v1/drain_jobs", [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-            if (restApiFacade_ == nullptr) {
-                return ReplyJsonError200(ctx, kErrorInternalServer);
-            }
-            nlohmann::json body;
-            try {
-                body = nlohmann::json::parse(BodyToString(ctx));
-            } catch (const nlohmann::json::parse_error &) {
-                return ReplyJsonError400(ctx, "Invalid JSON body");
-            }
-            if (!body.contains("node_label") || !body["node_label"].is_string() ||
-                body["node_label"].get<std::string>().empty()) {
-                return ReplyJsonError400(ctx, "Missing or invalid 'node_label' in request body");
-            }
-            const std::string nodeLabel = body["node_label"].get<std::string>();
+    // POST /api/v1/drain_jobs submits Drain asynchronously and returns drain_id.
+    // Omit target_node_labels for automatic selection. Query for progress and results.
+    server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/api/v1/drain_jobs",
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleSubmitDrain(ctx); });
 
-            std::vector<std::string> targetNodeLabels;
-            if (body.contains("target_node_labels") && !body["target_node_labels"].is_null()) {
-                if (!body["target_node_labels"].is_array() ||
-                    !GetStringArray(body["target_node_labels"], targetNodeLabels)) {
-                    return ReplyJsonError400(ctx, "'target_node_labels' must be an array of strings");
-                }
-            }
-
-            if (!IsValidNodeLabel(nodeLabel) ||
-                !std::all_of(targetNodeLabels.begin(), targetNodeLabels.end(), IsValidNodeLabel)) {
-                return ReplyJsonError400(ctx, NODE_LABEL_REQUIREMENT);
-            }
-
-            uint32_t maxConcurrency = kDefaultDrainConcurrency;
-            if (body.contains("max_concurrency") && !body["max_concurrency"].is_null()) {
-                const auto &value = body["max_concurrency"];
-                if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<uint64_t>() > UINT32_MAX)) {
-                    return ReplyJsonError400(ctx, "'max_concurrency' must be an integer no greater than UINT32_MAX");
-                }
-                maxConcurrency =
-                    !value.is_number_unsigned() && value.get<int64_t>() < 1 ? 1U : std::max(1U, value.get<uint32_t>());
-            }
-
-            nlohmann::json result;
-            const Result ret = restApiFacade_->DrainJob(nodeLabel, targetNodeLabels, maxConcurrency, result);
-            if (ret != MMC_OK) {
-                // The request itself is invalid (label cannot resolve the / invalid) 400; the rest is considered to have failed during the run-off period and returns 200 + access = false
-                const bool clientError =
-                    ret == MMC_INVALID_PARAM || ret == MMC_UNMATCHED_KEY || ret == MMC_OBJECT_NOT_EXISTS;
-                if (clientError) {
-                    return ReplyJsonError400(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
-                }
-                return ReplyJsonError200(ctx, result.value("message", "drain failed, ret=" + std::to_string(ret)));
-            }
-            return ReplyJsonOk(ctx, result);
-        });
-
-    // GET / api/ v1/ drain_jobs / query - returns the currently running rank list (no job manager, Query Design to Reconstruct)
+    // GET /api/v1/drain_jobs/query lists draining ranks. No job manager yet. Query design needs revision.
     server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/drain_jobs/query",
-                                 [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-                                     if (restApiFacade_ == nullptr) {
-                                         return ReplyJsonError200(ctx, kErrorInternalServer);
-                                     }
-                                     std::string drainId;
-                                     (void)ctx.Param("drain_id", drainId);
-                                     nlohmann::json result;
-                                     const Result ret = restApiFacade_->QueryDrainJob(drainId, result);
-                                     if (ret == MMC_UNMATCHED_KEY) {
-                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND,
-                                                               result.value("message", "drain job not found"));
-                                     }
-                                     if (ret != MMC_OK) {
-                                         return ReplyJsonError200(ctx, result.value("message", kErrorInternalServer));
-                                     }
-                                     return ReplyJsonOk(ctx, result);
-                                 });
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleQueryDrain(ctx); });
 
-    // POST /api/v1/ drain_jobs /cancel - Cancel an ongoing drink (collaboration: mark only, step effective)
+    // POST /api/v1/drain_jobs/cancel requests cooperative cancellation by setting a flag asynchronously.
     //   body: {"drain_id": "<uuid>"}
-    //   Response: 200 { "status": "cancelling"} / 400 missing drain_id / 404 not found / 409
+    //   Responses include 200 {"status":"cancelling"}, 400 missing drain_id, 404 unknown, 409 finished.
     server_->RegisterHttpHandler(acc::AccHttpMethod::POST, "/api/v1/drain_jobs/cancel",
-                                 [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-                                     if (restApiFacade_ == nullptr) {
-                                         return ReplyJsonError200(ctx, kErrorInternalServer);
-                                     }
-                                     nlohmann::json body;
-                                     try {
-                                         body = nlohmann::json::parse(BodyToString(ctx));
-                                     } catch (const nlohmann::json::parse_error &) {
-                                         return ReplyJsonError400(ctx, "Invalid JSON body");
-                                     }
-                                     if (!body.contains("drain_id") || !body["drain_id"].is_string() ||
-                                         body["drain_id"].get<std::string>().empty()) {
-                                         return ReplyJsonError400(ctx, "Missing or invalid 'drain_id' in request body");
-                                     }
-                                     const std::string drainId = body["drain_id"].get<std::string>();
-
-                                     nlohmann::json result;
-                                     const Result ret = restApiFacade_->CancelDrainJob(drainId, result);
-                                     if (ret == MMC_INVALID_PARAM) {
-                                         return ReplyJsonError400(ctx, result.value("message", "invalid drain_id"));
-                                     }
-                                     if (ret == MMC_UNMATCHED_KEY) {
-                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::NOT_FOUND,
-                                                               result.value("message", "drain job not found"));
-                                     }
-                                     if (ret != MMC_OK) {
-                                         return ReplyJsonError(ctx, acc::AccHttpStatusCode::CONFLICT,
-                                                               result.value("message", "drain job already finished"));
-                                     }
-                                     return ReplyJsonOk(ctx, result);
-                                 });
+                                 [this](acc::AccHttpRequestContext &ctx) { return HandleCancelDrain(ctx); });
 }
 
 void MmcHttpServer::RegisterMfClusterStatusEndpoint()
@@ -726,6 +787,38 @@ void MmcHttpServer::RegisterMfClusterStatusEndpoint()
         return ReplyJsonOk(ctx, result);
     };
     server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/mf/cluster_status", mfClusterStatusHandler);
+}
+
+void MmcHttpServer::RegisterTraceMetricsEndpoints()
+{
+    auto ptracerHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+        if (restApiFacade_ == nullptr) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+
+        std::string result;
+        const Result ret = restApiFacade_->GetPtracerText(result);
+        if (ret != MMC_OK) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+        return ReplyTextOk(ctx, result);
+    };
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/metrics/ptracer", ptracerHandler);
+
+    auto allocFreeLatencyHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
+        if (restApiFacade_ == nullptr) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+
+        std::string result;
+        const Result ret = restApiFacade_->GetAllocFreeLatencyText(result);
+        if (ret != MMC_OK) {
+            return ReplyJsonError200(ctx, kErrorInternalServer);
+        }
+        return ReplyTextOk(ctx, result);
+    };
+    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/analysis/alloc_free_latency",
+                                 allocFreeLatencyHandler);
 }
 
 void MmcHttpServer::RegisterMetricsEndpoint()
@@ -758,34 +851,7 @@ void MmcHttpServer::RegisterMetricsEndpoint()
     };
     server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/metrics/summary", metricsSummaryHandler);
 
-    auto ptracerHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string result;
-        const Result ret = restApiFacade_->GetPtracerText(result);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyTextOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/metrics/ptracer", ptracerHandler);
-
-    auto allocFreeLatencyHandler = [this](acc::AccHttpRequestContext &ctx) -> int32_t {
-        if (restApiFacade_ == nullptr) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-
-        std::string result;
-        const Result ret = restApiFacade_->GetAllocFreeLatencyText(result);
-        if (ret != MMC_OK) {
-            return ReplyJsonError200(ctx, kErrorInternalServer);
-        }
-        return ReplyTextOk(ctx, result);
-    };
-    server_->RegisterHttpHandler(acc::AccHttpMethod::GET, "/api/v1/analysis/alloc_free_latency",
-                                 allocFreeLatencyHandler);
+    RegisterTraceMetricsEndpoints();
 }
 
 bool MmcHttpServer::Start()

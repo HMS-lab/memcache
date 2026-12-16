@@ -13,6 +13,9 @@
 #ifndef MF_HYBRID_MMC_MSG_CLIENT_META_H
 #define MF_HYBRID_MMC_MSG_CLIENT_META_H
 
+#include <algorithm>
+#include "mmcache.h"
+#include "mmc_config_const.h"
 #include "mmc_mem_blob.h"
 #include "mmc_msg_base.h"
 #include "mmc_msg_packer.h"
@@ -27,6 +30,12 @@ struct AllocOptions {
     uint16_t mediaType_{0};
     std::vector<uint32_t> preferredRank_{};
     uint32_t flags_{0}; // 0 ~ 7 位用来做分配策略；从第8位开始，做其他的flag标记，详见 AllocFlags
+
+    std::string sessionId_;            // Serialized only for ALLOC_SESSION_AFFINITY.
+    Result preparationResult_{MMC_OK}; // Meta-local topology/configuration validation result.
+    // Meta-local allocation state; these fields are not serialized.
+    std::vector<size_t> sessionNodeEnds_; // Exclusive offsets in preferredRank_ for each candidate node.
+    bool sessionNodeProbe_{false};        // Intermediate node attempt; suppress the expected capacity warning.
 
     // These two fields are populated locally on Meta only (node-affinity debugging) and are not serialized:
     // callerRank_ is the allocation requester rank; targetBackendId_ is the weighted target backendId.
@@ -46,6 +55,9 @@ struct AllocOptions {
         packer.Serialize(mediaType_);
         packer.Serialize(preferredRank_);
         packer.Serialize(flags_);
+        if ((flags_ & 0xFFU) == ALLOC_SESSION_AFFINITY) {
+            packer.Serialize(sessionId_);
+        }
         return MMC_OK;
     }
 
@@ -55,7 +67,15 @@ struct AllocOptions {
         packer.Deserialize(numBlobs_);
         packer.Deserialize(mediaType_);
         packer.Deserialize(preferredRank_);
-        packer.Deserialize(flags_);
+        MMC_RETURN_ERROR(packer.Deserialize(flags_), "Deserialize allocation flags failed.");
+        sessionId_.clear();
+        if ((flags_ & 0xFFU) == ALLOC_SESSION_AFFINITY) {
+            MMC_RETURN_ERROR(packer.Deserialize(sessionId_), "Deserialize Session ID failed.");
+            if (sessionId_.empty() || sessionId_.size() > MAX_SESSION_ID_BYTES) {
+                MMC_LOG_ERROR("Invalid Session ID length, length:" << sessionId_.size() << ".");
+                return MMC_INVALID_PARAM;
+            }
+        }
         return MMC_OK;
     }
 
@@ -121,7 +141,7 @@ struct AllocRequest : MsgBase {
         packer.Deserialize(destRankId);
         packer.Deserialize(key_);
         packer.Deserialize(rankId_);
-        options_.Deserialize(packer);
+        MMC_RETURN_ERROR(options_.Deserialize(packer), "Deserialize allocation options failed.");
         packer.Deserialize(operateId_);
         return MMC_OK;
     }
@@ -290,7 +310,7 @@ struct BatchAllocRequest : MsgBase {
         options_.clear();
         options_.assign(keys_.size(), AllocOptions());
         for (auto &option : options_) {
-            option.Deserialize(packer);
+            MMC_RETURN_ERROR(option.Deserialize(packer), "Deserialize batch allocation options failed.");
         }
         packer.Deserialize(flags_);
         packer.Deserialize(rankId_);
@@ -304,17 +324,18 @@ struct BatchAllocResponse : MsgBase {
     std::vector<uint8_t> fileSlots_;
     std::vector<std::vector<MmcMemBlobDesc>> blobs_;
     std::vector<uint8_t> numBlobs_;
+    /* Always zero for wire compatibility. Avoid new uses and remove next major version. */
     std::vector<uint16_t> prots_;
     std::vector<uint8_t> priorities_;
     std::vector<uint64_t> leases_;
     std::vector<Result> results_;
 
     BatchAllocResponse() : MsgBase{0, ML_BATCH_ALLOC_RESP, 0} {}
-    BatchAllocResponse(const std::vector<uint8_t> &numBlobs, const std::vector<uint16_t> &prot,
-                       const std::vector<uint8_t> &priority, const std::vector<uint64_t> &lease,
-                       const std::vector<std::vector<MmcMemBlobDesc>> &blobs, const std::vector<Result> &results)
-        : MsgBase{0, ML_BATCH_ALLOC_RESP, 0}, numBlobs_(numBlobs), prots_(prot), priorities_(priority), leases_(lease),
-          blobs_(blobs), results_(results)
+    BatchAllocResponse(const std::vector<uint8_t> &numBlobs, const std::vector<uint8_t> &priority,
+                       const std::vector<uint64_t> &lease, const std::vector<std::vector<MmcMemBlobDesc>> &blobs,
+                       const std::vector<Result> &results)
+        : MsgBase{0, ML_BATCH_ALLOC_RESP, 0}, blobs_(blobs), numBlobs_(numBlobs), prots_(numBlobs.size(), 0),
+          priorities_(priority), leases_(lease), results_(results)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -345,6 +366,122 @@ struct BatchAllocResponse : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(results_), "deserialize results failed");
         MMC_RETURN_ERROR(packer.Deserialize(fileSlots_), "deserialize fileSlots failed");
         return MMC_OK;
+    }
+};
+
+enum SoftPinOp : uint8_t { SOFT_PIN_ADD = 0, SOFT_PIN_DEC = 1 };
+
+struct BatchSoftPinRequest : MsgBase {
+    static constexpr size_t MAX_KEY_LEN = 256;
+    static bool ValidKeys(const std::vector<std::string> &keys)
+    {
+        return keys.size() <= MAX_BATCH_OP_COUNT && std::all_of(keys.begin(), keys.end(), [](const auto &key) {
+                   return !key.empty() && key.size() <= MAX_KEY_LEN;
+               });
+    }
+
+    std::vector<std::string> keys_;
+    uint8_t action_{SOFT_PIN_ADD};
+    // Client-generated request ID reused on timeout so the server returns the original result.
+    uint64_t requestId_{0};
+    uint64_t ttlMs_{0};
+    uint32_t retryTimeoutMs_{MAX_RETRY_MS};
+
+    /**
+     * @brief Initialize the request header for decoding with increment as the default operation.
+     */
+    BatchSoftPinRequest() : MsgBase{0, ML_BATCH_SOFT_PIN_REQ, 0} {}
+
+    /**
+     * @brief Initialize batch soft pin header and operation parameters.
+     * @param keys      [in] Keys in call order including duplicates
+     * @param action    [in] Reference update operation to encode
+     * @param requestId [in] Stable RPC retry ID, zero bypasses replay caching
+     * @param ttlMs     [in] Soft pin TTL in milliseconds, zero for permanent protection
+     */
+    BatchSoftPinRequest(const std::vector<std::string> &keys, uint8_t action, uint64_t requestId = 0,
+                        uint64_t ttlMs = DEFAULT_SOFT_PIN_TTL_MS)
+        : MsgBase{0, ML_BATCH_SOFT_PIN_REQ, 0}, keys_(keys), action_(action), requestId_(requestId), ttlMs_(ttlMs)
+    {}
+
+    /**
+     * @brief Write header, keys, opcode, request ID, TTL and retry budget in wire order.
+     * @param packer [in,out] Message packer receiving encoded fields
+     * @return MMC_OK on completion
+     */
+    Result Serialize(NetMsgPacker &packer) const override
+    {
+        packer.Serialize(msgVer);
+        packer.Serialize(msgId);
+        packer.Serialize(destRankId);
+        packer.Serialize(keys_);
+        packer.Serialize(action_);
+        packer.Serialize(requestId_);
+        packer.Serialize(ttlMs_);
+        packer.Serialize(retryTimeoutMs_);
+        return MMC_OK;
+    }
+
+    /**
+     * @brief Decode header, keys, opcode, request ID, TTL and retry budget in wire order.
+     * @param packer [in,out] Unpacker advancing from the current cursor
+     * @return MMC_OK on completion
+     */
+    Result Deserialize(NetMsgUnpacker &packer) override
+    {
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize soft pin version failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize soft pin opcode failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize soft pin rank failed");
+        // Validate wire vector length before allocating keys.
+        size_t count = 0;
+        if (packer.Deserialize(count) != MMC_OK || count > MAX_BATCH_OP_COUNT)
+            return MMC_INVALID_PARAM;
+        keys_.resize(count);
+        for (auto &key : keys_) {
+            if (packer.Deserialize(key) != MMC_OK || key.empty() || key.size() > MAX_KEY_LEN)
+                return MMC_INVALID_PARAM;
+        }
+        if (packer.Deserialize(action_) != MMC_OK || (action_ != SOFT_PIN_ADD && action_ != SOFT_PIN_DEC))
+            return MMC_INVALID_PARAM;
+        MMC_RETURN_ERROR(packer.Deserialize(requestId_), "Deserialize soft pin request ID failed");
+        MMC_RETURN_ERROR(packer.Deserialize(ttlMs_), "Deserialize soft pin TTL failed");
+        return packer.Deserialize(retryTimeoutMs_);
+    }
+};
+
+struct BatchSoftPinResponse : MsgBase {
+    std::vector<Result> results_;
+
+    /**
+     * @brief Initialize batch soft pin response header and empty per-key results.
+     */
+    BatchSoftPinResponse() : MsgBase{0, ML_BATCH_SOFT_PIN_RESP, 0} {}
+
+    /**
+     * @brief Encode header and individual statuses in wire order.
+     * @param packer [in,out] Message packer receiving encoded fields
+     * @return MMC_OK on completion
+     */
+    Result Serialize(NetMsgPacker &packer) const override
+    {
+        packer.Serialize(msgVer);
+        packer.Serialize(msgId);
+        packer.Serialize(destRankId);
+        packer.Serialize(results_);
+        return MMC_OK;
+    }
+
+    /**
+     * @brief Decode header and individual statuses in wire order.
+     * @param packer [in,out] Unpacker advancing from the current cursor
+     * @return MMC_OK on completion
+     */
+    Result Deserialize(NetMsgUnpacker &packer) override
+    {
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize soft pin version failed");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize soft pin opcode failed");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize soft pin rank failed");
+        return packer.Deserialize(results_);
     }
 };
 
@@ -443,13 +580,14 @@ struct BatchRemoveResponse : MsgBase {
 struct AllocResponse : MsgBase {
     std::vector<MmcMemBlobDesc> blobs_; /* pointers of blobs */
     uint8_t numBlobs_{0};               /* number of blob that the memory object, i.e. replica count */
-    uint16_t prot_{0};                  /* prot of the mem object, i.e. accessibility */
-    uint8_t priority_{0};               /* priority of the memory object, used for eviction */
-    Result result_{0};                  /* result of the operation */
+    /* Always zero for wire compatibility. Avoid new uses and remove next major version. */
+    uint16_t prot_{0};
+    uint8_t priority_{0}; /* priority of the memory object, used for eviction */
+    Result result_{0};    /* result of the operation */
 
     AllocResponse() : MsgBase{0, ML_ALLOC_RESP, 0} {}
-    AllocResponse(const uint8_t &numBlobs, const uint16_t &prot, const uint8_t &priority)
-        : MsgBase{0, ML_ALLOC_RESP, 0}, numBlobs_(numBlobs), prot_(prot), priority_(priority)
+    AllocResponse(const uint8_t &numBlobs, const uint8_t &priority)
+        : MsgBase{0, ML_ALLOC_RESP, 0}, numBlobs_(numBlobs), prot_(0), priority_(priority)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -588,6 +726,7 @@ struct BatchUpdateResponse : MsgBase {
 
 struct BmRegisterRequest : MsgBase {
     uint32_t rank_{UINT32_MAX};
+    std::vector<std::string> sessionIds_;
     std::string backendId_{};
     // Node tag: selected source unit for the dry, decoupling with the backId of kv_event
     std::string nodeLabel_{};
@@ -618,6 +757,7 @@ struct BmRegisterRequest : MsgBase {
         packer.Serialize(ssdMetadataSeparated_);
         packer.Serialize(nodeLabel_);
         packer.Serialize(slot_);
+        packer.Serialize(sessionIds_);
         return MMC_OK;
     }
 
@@ -637,6 +777,15 @@ struct BmRegisterRequest : MsgBase {
         MMC_RETURN_ERROR(packer.Deserialize(ssdMetadataSeparated_), "deserialize ssdMetadataSeparated failed");
         MMC_RETURN_ERROR(packer.Deserialize(nodeLabel_), "deserialize nodeLabel failed");
         MMC_RETURN_ERROR(packer.Deserialize(slot_), "deserialize slot failed");
+        MMC_RETURN_ERROR(packer.Deserialize(sessionIds_), "Deserialize Session metadata failed.");
+        if (!sessionIds_.empty() && sessionIds_.size() != blobList_.size()) {
+            return MMC_INVALID_PARAM;
+        }
+        for (const auto &sessionId : sessionIds_) {
+            if (sessionId.size() > MAX_SESSION_ID_BYTES) {
+                return MMC_INVALID_PARAM;
+            }
+        }
         return MMC_OK;
     }
 };
@@ -673,6 +822,7 @@ struct BmUnregisterRequest : public MsgBase {
 
 struct MetaReplicateRequest : public MsgBase {
     std::vector<uint32_t> ops_;
+    std::vector<std::string> sessionIds_;
     std::vector<std::string> keys_;
     std::vector<MmcMemBlobDesc> blobs_; /* pointers of blobs */
 
@@ -690,17 +840,27 @@ struct MetaReplicateRequest : public MsgBase {
         packer.Serialize(ops_);
         packer.Serialize(keys_);
         packer.Serialize(blobs_);
+        packer.Serialize(sessionIds_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(ops_);
-        packer.Deserialize(keys_);
-        packer.Deserialize(blobs_);
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(ops_), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(keys_), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(blobs_), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(sessionIds_), "Deserialize Session metadata failed.");
+        if (!sessionIds_.empty() && sessionIds_.size() != keys_.size()) {
+            return MMC_INVALID_PARAM;
+        }
+        for (const auto &sessionId : sessionIds_) {
+            if (sessionId.size() > MAX_SESSION_ID_BYTES) {
+                return MMC_INVALID_PARAM;
+            }
+        }
         return MMC_OK;
     }
 
@@ -814,10 +974,11 @@ struct BatchBlobCopyResponse : public MsgBase {
 
 struct BatchStorageStatRequest : public MsgBase {
     std::vector<std::string> keys_;
+    bool withSession_{true};
 
     BatchStorageStatRequest() : MsgBase{0, LM_BATCH_STORAGE_STAT_REQ, 0} {}
-    explicit BatchStorageStatRequest(std::vector<std::string> keys)
-        : MsgBase{0, LM_BATCH_STORAGE_STAT_REQ, 0}, keys_(std::move(keys))
+    explicit BatchStorageStatRequest(std::vector<std::string> keys, bool withSession = true)
+        : MsgBase{0, LM_BATCH_STORAGE_STAT_REQ, 0}, keys_(std::move(keys)), withSession_(withSession)
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -826,15 +987,17 @@ struct BatchStorageStatRequest : public MsgBase {
         packer.Serialize(msgId);
         packer.Serialize(destRankId);
         packer.Serialize(keys_);
+        packer.Serialize(withSession_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(keys_);
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(keys_), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(withSession_), "Deserialize session query flag failed.");
         return MMC_OK;
     }
 };
@@ -842,10 +1005,13 @@ struct BatchStorageStatRequest : public MsgBase {
 struct BatchStorageStatResponse : public MsgBase {
     std::vector<Result> results_;
     std::vector<uint64_t> sizes_;
+    std::vector<std::string> sessionIds_;
 
     BatchStorageStatResponse() : MsgBase{0, LM_BATCH_STORAGE_STAT_RESP, 0} {}
-    BatchStorageStatResponse(std::vector<Result> results, std::vector<uint64_t> sizes)
-        : MsgBase{0, LM_BATCH_STORAGE_STAT_RESP, 0}, results_(std::move(results)), sizes_(std::move(sizes))
+    BatchStorageStatResponse(std::vector<Result> results, std::vector<uint64_t> sizes,
+                             std::vector<std::string> sessionIds)
+        : MsgBase{0, LM_BATCH_STORAGE_STAT_RESP, 0}, results_(std::move(results)), sizes_(std::move(sizes)),
+          sessionIds_(std::move(sessionIds))
     {}
 
     Result Serialize(NetMsgPacker &packer) const override
@@ -855,16 +1021,27 @@ struct BatchStorageStatResponse : public MsgBase {
         packer.Serialize(destRankId);
         packer.Serialize(results_);
         packer.Serialize(sizes_);
+        packer.Serialize(sessionIds_);
         return MMC_OK;
     }
 
     Result Deserialize(NetMsgUnpacker &packer) override
     {
-        packer.Deserialize(msgVer);
-        packer.Deserialize(msgId);
-        packer.Deserialize(destRankId);
-        packer.Deserialize(results_);
-        packer.Deserialize(sizes_);
+        MMC_RETURN_ERROR(packer.Deserialize(msgVer), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(msgId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(destRankId), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(results_), "Deserialize storage message field failed.");
+        MMC_RETURN_ERROR(packer.Deserialize(sizes_), "Deserialize storage sizes failed.");
+        sessionIds_.clear();
+        MMC_RETURN_ERROR(packer.Deserialize(sessionIds_), "Deserialize storage Sessions failed.");
+        if (sessionIds_.size() != sizes_.size()) {
+            return MMC_INVALID_PARAM;
+        }
+        for (const auto &sessionId : sessionIds_) {
+            if (sessionId.size() > MAX_SESSION_ID_BYTES) {
+                return MMC_INVALID_PARAM;
+            }
+        }
         return MMC_OK;
     }
 };
