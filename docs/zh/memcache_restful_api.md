@@ -242,7 +242,7 @@ curl "http://127.0.0.1:8000/health"
 
 ### 作用
 
-以 Prometheus 文本格式导出 MemCache 监控指标。当前无法提供的字段允许以 `0` 或 `false` 等占位值导出。
+以 Prometheus 文本格式导出 MemCache 的容量、业务调用、KV 事件、客户端带宽和 UBS IO 磁盘健康等监控指标。
 
 ### curl
 
@@ -250,11 +250,19 @@ curl "http://127.0.0.1:8000/health"
 curl "http://127.0.0.1:8000/metrics"
 ```
 
+仅查看 rank 0 的上报状态和 `/data/disk0` 的逐盘指标时，可按标签过滤返回结果。
+
+```bash
+curl -s "http://127.0.0.1:8000/metrics" | grep -F -e 'memcache_metric_stale{rank="0"}' -e '{rank="0",disk_path="/data/disk0"'
+```
+
 ### 请求参数
 
 无
 
 ### 成功示例
+
+以下节选一次查询的返回结果。`rank="0"` 上的 `/data/disk0` 采样成功，磁盘状态正常，已消耗额定寿命的 85%，触发寿命预警。`rank="1"` 的上报已过期。
 
 `text/plain; version=0.0.4`：
 
@@ -271,39 +279,49 @@ memcache_segment_fragmentation_bytes{segment="rank-0-hbm"} 4096
 # HELP memcache_total_capacity_bytes Total capacity by medium in bytes
 # TYPE memcache_total_capacity_bytes gauge
 memcache_total_capacity_bytes{medium="hbm"} 5368709120
+memcache_total_capacity_bytes{medium="dram"} 0
+memcache_total_capacity_bytes{medium="ssd"} 107374182400
 # HELP memcache_allocated_bytes Allocated bytes by medium
 # TYPE memcache_allocated_bytes gauge
 memcache_allocated_bytes{medium="hbm"} 368640
+memcache_allocated_bytes{medium="dram"} 0
+memcache_allocated_bytes{medium="ssd"} 26843545600
+# HELP memcache_local_first_fallback_total Total number of Alloc fallbacks when local-first ranks unavailable
+# TYPE memcache_local_first_fallback_total counter
+memcache_local_first_fallback_total 0
 # HELP memcache_get_requests_total Total number of Get requests
 # TYPE memcache_get_requests_total counter
 memcache_get_requests_total 68
 # HELP memcache_get_successes_total Total number of Get successes
 # TYPE memcache_get_successes_total counter
-memcache_get_successes_total 68
+memcache_get_successes_total 66
 # HELP memcache_get_failures_total Total number of Get failures
 # TYPE memcache_get_failures_total counter
-memcache_get_failures_total 0
+memcache_get_failures_total 1
 # HELP memcache_get_not_found_total Total number of Get not found results
 # TYPE memcache_get_not_found_total counter
-memcache_get_not_found_total 0
+memcache_get_not_found_total 1
 # HELP memcache_evict_operations_total Total number of eviction operations
 # TYPE memcache_evict_operations_total counter
 memcache_evict_operations_total 0
 # HELP memcache_evict_running Whether eviction (GC) is currently running (1=yes, 0=no)
 # TYPE memcache_evict_running gauge
 memcache_evict_running 0
-# HELP memcache_flush_blobs_total Total number of blobs flushed to SSD asynchronously
+# HELP memcache_flush_blobs_total Total number of SSD blobs registered via async flush
 # TYPE memcache_flush_blobs_total counter
 memcache_flush_blobs_total 0
-# HELP memcache_flush_bytes_total Total bytes flushed to SSD asynchronously
+# HELP memcache_flush_bytes_total Total bytes flushed to SSD via async flush
 # TYPE memcache_flush_bytes_total counter
 memcache_flush_bytes_total 0
 # HELP memcache_get_hits_dram_total Total number of Get hits served from DRAM
 # TYPE memcache_get_hits_dram_total counter
-memcache_get_hits_dram_total 0
+memcache_get_hits_dram_total 66
 # HELP memcache_get_hits_ssd_total Total number of Get hits served from SSD (direct read or rewarm)
 # TYPE memcache_get_hits_ssd_total counter
 memcache_get_hits_ssd_total 0
+# HELP memcache_query_hit_keys_total Total number of keys hit by Query and BatchQuery
+# TYPE memcache_query_hit_keys_total counter
+memcache_query_hit_keys_total 2
 # HELP memcache_rewarm_total Total number of SSD->DRAM rewarm operations
 # TYPE memcache_rewarm_total counter
 memcache_rewarm_total 0
@@ -325,9 +343,14 @@ memcache_kv_events_published_total 0
 # HELP memcache_kv_events_published_by_type_total Total KV cache events published by event type
 # TYPE memcache_kv_events_published_by_type_total counter
 memcache_kv_events_published_by_type_total{type="stored"} 0
+memcache_kv_events_published_by_type_total{type="removed"} 0
+memcache_kv_events_published_by_type_total{type="cleared"} 0
 # HELP memcache_kv_events_published_by_medium_total Total KV cache events published by storage medium
 # TYPE memcache_kv_events_published_by_medium_total counter
 memcache_kv_events_published_by_medium_total{medium="hbm"} 0
+memcache_kv_events_published_by_medium_total{medium="dram"} 0
+memcache_kv_events_published_by_medium_total{medium="ssd"} 0
+memcache_kv_events_published_by_medium_total{medium="unknown"} 0
 # HELP memcache_kv_events_dropped_total Total KV cache events dropped on queue pressure
 # TYPE memcache_kv_events_dropped_total counter
 memcache_kv_events_dropped_total 0
@@ -355,30 +378,63 @@ memcache_kv_events_last_sequence 0
 # HELP memcache_metric_stale Client metric stale status (1 = stale, 0 = fresh)
 # TYPE memcache_metric_stale gauge
 memcache_metric_stale{rank="0"} 0
+memcache_metric_stale{rank="1"} 1
+# HELP memcache_ubs_io_disk_alert_active Whether the disk alarm rule is active (1 = active, 0 = inactive)
+# TYPE memcache_ubs_io_disk_alert_active gauge
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 1
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="device_health",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="temperature",severity="warning"} 0
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="media_errors",severity="warning"} 0
+# HELP memcache_ubs_io_disk_alert_observed_percent Observed disk endurance or spare capacity (%)
+# TYPE memcache_ubs_io_disk_alert_observed_percent gauge
+memcache_ubs_io_disk_alert_observed_percent{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 85
+# HELP memcache_ubs_io_disk_alert_threshold_percent Threshold for the active disk alarm (%)
+# TYPE memcache_ubs_io_disk_alert_threshold_percent gauge
+memcache_ubs_io_disk_alert_threshold_percent{rank="0",disk_path="/data/disk0",rule="endurance_warning",severity="warning"} 80
+# HELP memcache_ubs_io_disk_available_spare Remaining NVMe spare capacity in percent
+# TYPE memcache_ubs_io_disk_available_spare gauge
+memcache_ubs_io_disk_available_spare{rank="0",disk_path="/data/disk0"} 100
+# HELP memcache_ubs_io_disk_critical_warning NVMe SMART critical warning bit mask
+# TYPE memcache_ubs_io_disk_critical_warning gauge
+memcache_ubs_io_disk_critical_warning{rank="0",disk_path="/data/disk0"} 0
+# HELP memcache_ubs_io_disk_percentage_used Estimated percentage of rated NVMe endurance used
+# TYPE memcache_ubs_io_disk_percentage_used gauge
+memcache_ubs_io_disk_percentage_used{rank="0",disk_path="/data/disk0"} 85
+# HELP memcache_ubs_io_disk_sample_failures Consecutive SMART sample failures (up to 255)
+# TYPE memcache_ubs_io_disk_sample_failures gauge
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 0
+# HELP memcache_ubs_io_disk_sample_status Current SMART sample status (1 for the named status)
+# TYPE memcache_ubs_io_disk_sample_status gauge
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="ok"} 1
+# HELP memcache_ubs_io_disk_spare_threshold NVMe available spare threshold in percent
+# TYPE memcache_ubs_io_disk_spare_threshold gauge
+memcache_ubs_io_disk_spare_threshold{rank="0",disk_path="/data/disk0"} 10
 # HELP memcache_bandwidth_bytes Client bandwidth window bytes transferred
 # TYPE memcache_bandwidth_bytes gauge
-memcache_bandwidth_bytes{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes{rank="0",operation="batch_put"} 65536
 # HELP memcache_bandwidth_duration_ms Client bandwidth window duration in milliseconds
 # TYPE memcache_bandwidth_duration_ms gauge
-memcache_bandwidth_duration_ms{rank="0",operation="batch_put"} 0
+memcache_bandwidth_duration_ms{rank="0",operation="batch_put"} 125
 # HELP memcache_bandwidth_bytes_cum_total Client bandwidth cumulative bytes transferred
 # TYPE memcache_bandwidth_bytes_cum_total counter
-memcache_bandwidth_bytes_cum_total{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes_cum_total{rank="0",operation="batch_put"} 262144
 # HELP memcache_bandwidth_duration_ms_cum_total Client bandwidth cumulative duration in milliseconds
 # TYPE memcache_bandwidth_duration_ms_cum_total counter
-memcache_bandwidth_duration_ms_cum_total{rank="0",operation="batch_put"} 0
+memcache_bandwidth_duration_ms_cum_total{rank="0",operation="batch_put"} 500
 # HELP memcache_bandwidth_latency_seconds Client bandwidth operation latency in seconds
 # TYPE memcache_bandwidth_latency_seconds gauge
-memcache_bandwidth_latency_seconds{rank="0",operation="batch_put",quantile="P50"} 0
+memcache_bandwidth_latency_seconds{rank="0",operation="batch_put",quantile="Avg"} 0.125
 # HELP memcache_bandwidth_bytes_per_sec Client bandwidth instantaneous bytes per second
 # TYPE memcache_bandwidth_bytes_per_sec gauge
-memcache_bandwidth_bytes_per_sec{rank="0",operation="batch_put"} 0
+memcache_bandwidth_bytes_per_sec{rank="0",operation="batch_put"} 524288
 # HELP memcache_ubs_io_disk_capacity_bytes Client UBS IO SSD total capacity in bytes
 # TYPE memcache_ubs_io_disk_capacity_bytes gauge
-memcache_ubs_io_disk_capacity_bytes{rank="0"} 0
+memcache_ubs_io_disk_capacity_bytes{rank="0"} 107374182400
 # HELP memcache_ubs_io_disk_used_bytes Client UBS IO SSD used bytes
 # TYPE memcache_ubs_io_disk_used_bytes gauge
-memcache_ubs_io_disk_used_bytes{rank="0"} 0
+memcache_ubs_io_disk_used_bytes{rank="0"} 26843545600
 # HELP memcache_ubs_io_mem_capacity_bytes Client UBS IO memory total capacity in bytes
 # TYPE memcache_ubs_io_mem_capacity_bytes gauge
 memcache_ubs_io_mem_capacity_bytes{rank="0"} 0
@@ -387,7 +443,7 @@ memcache_ubs_io_mem_capacity_bytes{rank="0"} 0
 memcache_ubs_io_mem_used_bytes{rank="0"} 0
 # HELP memcache_ubs_io_disk_num Client UBS IO total disk count
 # TYPE memcache_ubs_io_disk_num gauge
-memcache_ubs_io_disk_num{rank="0"} 0
+memcache_ubs_io_disk_num{rank="0"} 1
 # HELP memcache_ubs_io_fault_disk_num Client UBS IO fault disk count
 # TYPE memcache_ubs_io_fault_disk_num gauge
 memcache_ubs_io_fault_disk_num{rank="0"} 0
@@ -396,88 +452,233 @@ memcache_ubs_io_fault_disk_num{rank="0"} 0
 memcache_ubs_io_disk_status{rank="0",disk_path="/data/disk0"} 0
 # HELP memcache_ubs_io_disk_read_bandwidth_bytes_per_sec Client UBS IO per-disk read bandwidth
 # TYPE memcache_ubs_io_disk_read_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_read_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_read_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 1048576
 # HELP memcache_ubs_io_disk_write_bandwidth_bytes_per_sec Client UBS IO per-disk write bandwidth
 # TYPE memcache_ubs_io_disk_write_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_write_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_write_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 524288
 # HELP memcache_ubs_io_disk_total_bandwidth_bytes_per_sec Client UBS IO per-disk total bandwidth
 # TYPE memcache_ubs_io_disk_total_bandwidth_bytes_per_sec gauge
-memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 0
+memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/disk0"} 1572864
 ```
 
 **解释**
 
 | 内容 | 含义 | 来源 |
 |---|---|---|
-| Prometheus 文本 | 成功时返回 Prometheus exposition 文本 | 接口成功返回约定 |
-| 成功示例 | 成功示例以每个指标一行代表值覆盖大部分指标与标签字段，非逐行完整样例；标签取值见下文指标说明表 | 监控指标契约 |
-| 输出顺序 | 指标按分组输出，主要分组顺序为：容量 → 业务调用 → 驱逐/回温/命中 → `stored_keys` → KV 事件 → 客户端指标 | 监控指标契约 |
-| 结果口径 | `successes_total` 表示 `MMC_OK`；`failures_total` 表示真实错误（包括 `MMC_DUPLICATED_OBJECT`）；`not_found_total` 表示 `MMC_UNMATCHED_KEY`，不计入 failure；Batch 指标保留接口调用级统计，Batch 子项同时累计到对应非 Batch 指标；Batch 调用级统计中真实错误优先，只有无真实错误且存在子项 `MMC_UNMATCHED_KEY` 时才增加 Batch `not_found_total` | 监控指标契约 |
-| 占位值策略 | 当前无法提供真实值的指标仍保留在成功体中，可使用 `0` 或 `false` 占位 | 降级规则 |
+| `# HELP` / `# TYPE` | 分别表示指标说明和类型。`counter` 为累计值，`gauge` 为当前值或最近一次上报的统计值。某组只有 `# HELP` 和 `# TYPE` 时，表示本次没有符合输出条件的样本 | Prometheus 文本格式 |
+| 指标行 | 花括号内为标签，行末为数值。相同指标名下的不同标签组合分别统计。示例中 `memcache_get_requests_total 68` 表示共请求 68 次，其中成功 66 次、失败 1 次、未命中 1 次 | 业务调用统计 |
+| 客户端上报 | `memcache_metric_stale{rank="0"} 0` 表示 rank 0 的上报未过期。rank 1 的值为 `1`，本次查询不再返回该 rank 的带宽、UBS IO 资源和逐盘指标 | `MmcClientMetricStore` |
+| 磁盘状态 | 同一 `rank` 和 `disk_path` 下，`disk_status` 为 `0` 表示磁盘状态正常，`sample_status{status="ok"}` 为 `1` 表示 SMART 采样成功。告警是否生效由 `alert_active` 单独表示 | UBS IO 磁盘状态和 SMART 采样结果 |
+| 磁盘告警 | 先按 `rank` 和 `disk_path` 确定磁盘，再按 `rule` 和 `severity` 关联告警、观测值及阈值。示例中 `rule="endurance_warning"` 对应的 `alert_active` 为 `1`，观测值为 85%，预警阈值为 80%。其余 5 条规则均为 `0` | UBS IO 逐盘健康摘要 |
 
 **指标说明**
 
-下表按输出顺序逐项说明。
+下表按输出顺序分组说明。服务端按 rank 的明细统计默认关闭。开启 `MMC_ENABLE_PER_RANK_METRICS`（`1`、`true`、`ON` 或 `on`）后，支持按 rank 统计的指标在返回结果开头额外输出有效 rank 的非零明细。例如，`memcache_get_requests_total{rank="0"} 30` 表示总请求中有 30 次归属于 rank 0，已包含在总数中。客户端上报的指标始终带 `rank` 标签，不受此开关影响。
+
+**容量**
 
 | 指标 | 类型 | 标签 | 数据来源 | 含义 |
 |---|---|---|---|---|
-| `memcache_segment_capacity_bytes` | gauge | `segment` | `RestSegmentSnapshot::totalBytes` | segment 总容量 |
-| `memcache_segment_allocated_bytes` | gauge | `segment` | `RestSegmentSnapshot::usedBytes` | segment 已分配容量 |
+| `memcache_segment_capacity_bytes` | gauge | `segment` | `RestSegmentSnapshot::totalBytes` | segment 总容量（字节），`segment` 格式为 `rank-<rank>-<介质>`，如 `rank-0-hbm` |
+| `memcache_segment_allocated_bytes` | gauge | `segment` | `RestSegmentSnapshot::usedBytes` | segment 已分配容量（字节） |
 | `memcache_segment_fragmentation_bytes` | gauge | `segment` | `RestSegmentSnapshot::fragmentationBytes` | segment 内部碎片（切块总量减活跃 blob 逻辑请求字节之和，含对齐与 max 模式放大） |
-| `memcache_total_capacity_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::totalBytes` | 按介质汇总总容量；`ssd` 仅在容量或已用量非 0 时输出 |
-| `memcache_allocated_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::usedBytes` | 按介质汇总已分配容量；`ssd` 同上 |
-| `memcache_<op>_requests_total` | counter | — | `MmcMetaMetricSnapshot::<op>RequestCount` | `<op>` 接口调用总次数；`<op>` ∈ {alloc, batch_alloc, get, batch_get, remove, batch_remove, remove_all, update_state, batch_update_state, query, batch_query, get_all_keys, exist_key, batch_exist_key, mount, unmount}；支持 per-rank（开启 `IsPerRankEnabled()` 时另输出同名 `{rank}` 标签明细） |
-| `memcache_<op>_successes_total` | counter | — | `MmcMetaMetricSnapshot::<op>SuccessCount` | `<op>` 成功次数（`MMC_OK`）；支持 per-rank |
-| `memcache_<op>_failures_total` | counter | — | `MmcMetaMetricSnapshot::<op>FailureCount` | `<op>` 失败次数（真实错误，含 `MMC_DUPLICATED_OBJECT`）；支持 per-rank |
-| `memcache_<op>_not_found_total` | counter | — | `MmcMetaMetricSnapshot::<op>NotFoundCount` | `<op>` 未命中次数（`MMC_UNMATCHED_KEY`），不计入 failure；仅 `get`/`batch_get`/`remove`/`batch_remove`/`update_state`/`batch_update_state`/`query`/`batch_query`/`exist_key`/`batch_exist_key` 输出；支持 per-rank |
-| `memcache_evict_operations_total` | counter | — | `MmcMetaMetricSnapshot::evictCount` | 驱逐操作总数；支持 per-rank |
+| `memcache_total_capacity_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::totalBytes` | 按介质汇总的总容量（字节）。`hbm` 和 `dram` 始终输出。`ssd` 汇总未过期的客户端上报，仅在总容量或已用容量非零时输出 |
+| `memcache_allocated_bytes` | gauge | `medium`=`hbm`\|`dram`\|`ssd` | `RestUsageSnapshot::usedBytes` | 按介质汇总的已分配容量（字节），输出条件同 `memcache_total_capacity_bytes` |
+
+**业务调用**
+
+`<op>` 为操作名。同一操作分别统计请求、成功和失败次数，部分操作还统计未命中次数。
+
+| 操作 | `<op>` 取值 | 是否输出 `not_found_total` |
+|---|---|---|
+| 分配 | `alloc`、`batch_alloc` | 否 |
+| 读取、删除 | `get`、`batch_get`、`remove`、`batch_remove` | 是 |
+| 状态更新、查询 | `update_state`、`batch_update_state`、`query`、`batch_query` | 是 |
+| 判断 key 是否存在 | `exist_key`、`batch_exist_key` | 是 |
+| 全量删除、获取所有 key、挂载和卸载 | `remove_all`、`get_all_keys`、`mount`、`unmount` | 否 |
+
+Batch 接口按调用次数统计，子项同时计入对应的单项指标。按子项结果汇总时，只要有一项返回 `MMC_OK` 和 `MMC_UNMATCHED_KEY` 以外的错误，整批就计为失败。其余情况计为成功，包括全部未命中。例如，一次 `BatchGet` 返回 2 个成功和 1 个未命中，`memcache_batch_get_requests_total` 和 `memcache_batch_get_successes_total` 各增加 1，`memcache_get_requests_total` 增加 3，`memcache_get_successes_total` 增加 2，`memcache_get_not_found_total` 增加 1。
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
+| `memcache_<op>_requests_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::<op>RequestCount` | 接口调用总次数，单项指标包含批量调用中对应的子项 |
+| `memcache_<op>_successes_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::<op>SuccessCount` | 成功次数。单项返回 `MMC_OK` 时计入 |
+| `memcache_<op>_failures_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::<op>FailureCount` | 失败次数，包含 `MMC_DUPLICATED_OBJECT` 等错误，不含 `MMC_UNMATCHED_KEY` |
+| `memcache_<op>_not_found_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::<op>NotFoundCount` | 未命中次数。`MMC_UNMATCHED_KEY` 计入单项未命中，按子项汇总时不增加整批未命中次数 |
+| `memcache_local_first_fallback_total` | counter | — | `MmcMetaMetricSnapshot::localFirstFallbackCount` | 本地优先分配失败后改用随机分配重试的次数，重试成功或失败均计入 |
+
+**驱逐、刷盘、命中和回温**
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
+| `memcache_evict_operations_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::evictCount` | 驱逐操作总数 |
 | `memcache_evict_running` | gauge | — | `MmcMetaManager::evictCheck_` | 是否正在执行淘汰（GC）（1=是，0=否） |
-| `memcache_flush_blobs_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | 异步 flush 写入 SSD 的 blob 总数；支持 per-rank |
-| `memcache_flush_bytes_total` | counter | — | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | 异步 flush 写入 SSD 的字节总数；支持 per-rank |
-| `memcache_get_hits_dram_total` | counter | — | `MmcMetaMetricSnapshot::getHitDramCount` | Get 直接命中可读块（HBM/DRAM）返回的 key 数，不触发回温；支持 per-rank |
-| `memcache_get_hits_ssd_total` | counter | — | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 后成功取得直读租约或成功回温的 key 数，支持 per-rank |
-| `memcache_rewarm_total` | counter | — | `MmcMetaMetricSnapshot::rewarmCount` | SSD→DRAM 回温操作总数；支持 per-rank |
-| `memcache_rewarm_failed_total` | counter | — | `MmcMetaMetricSnapshot::rewarmFailCount` | 失败的回温操作数；支持 per-rank |
-| `memcache_rewarm_bytes_total` | counter | — | `MmcMetaMetricSnapshot::rewarmBytesCount` | 累计回温字节数；支持 per-rank |
-| `memcache_rewarm_bytes_current` | gauge | — | `MmcMetaMetricSnapshot::rewarmBytesCurrent` | 当前在途回温字节数；支持 per-rank |
+| `memcache_flush_blobs_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::asyncFlushBlobAdded` | 异步 flush 写入 SSD 的 blob 总数 |
+| `memcache_flush_bytes_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::asyncFlushBlobBytes` | 异步 flush 写入 SSD 的字节总数 |
+| `memcache_get_hits_dram_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::getHitDramCount` | Get 直接命中可读块（HBM/DRAM）返回的 key 数，不触发回温 |
+| `memcache_get_hits_ssd_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::getHitSsdCount` | Get 命中 SSD 后成功取得直读租约或成功回温的 key 数 |
+| `memcache_query_hit_keys_total` | counter | — | `MmcMetaMetricSnapshot::queryHitKeysCount` | `Query` 和 `BatchQuery` 成功返回有效结果的 key 总数，一次 `BatchQuery` 可命中多个 key |
+| `memcache_rewarm_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::rewarmCount` | SSD→DRAM 回温操作总数 |
+| `memcache_rewarm_failed_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::rewarmFailCount` | 失败的回温操作数 |
+| `memcache_rewarm_bytes_total` | counter | 可选 `rank` | `MmcMetaMetricSnapshot::rewarmBytesCount` | 累计回温字节数 |
+| `memcache_rewarm_bytes_current` | gauge | 可选 `rank` | `MmcMetaMetricSnapshot::rewarmBytesCurrent` | 回温数据当前占用的字节数，释放时扣减 |
 | `memcache_stored_keys` | gauge | — | `MmcMetaMetricSnapshot::keyCount` | 当前已存储 key 数 |
+
+**KV 事件**
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
 | `memcache_kv_events_published_total` | counter | — | `KvEventStats::publishedEvents` | 已发布 KV 事件总数 |
-| `memcache_kv_events_published_by_type_total` | counter | `type`=`stored`\|`removed`\|`cleared` | `KvEventStats::publishedStoredEvents` 等 | 按事件类型分组的发布数 |
-| `memcache_kv_events_published_by_medium_total` | counter | `medium`=`hbm`\|`dram`\|`ssd`\|`unknown` | `KvEventStats::publishedHbmEvents` 等 | 按存储介质分组的发布数 |
-| `memcache_kv_events_dropped_total` | counter | — | `KvEventStats::droppedEvents` | 队列满丢弃事件总数 |
-| `memcache_kv_events_dropped_stored_total` | counter | — | `KvEventStats::droppedStoredEvents` | 丢弃的 stored 类型事件数 |
-| `memcache_kv_events_dropped_high_priority_total` | counter | — | `KvEventStats::droppedHighPriorityEvents` | 丢弃的高优先级（removed/cleared）事件数 |
-| `memcache_kv_events_skipped_unparsed_total` | counter | — | `KvEventStats::skippedUnparsedKeys` | 无法解析为 hash 的 key 数 |
+| `memcache_kv_events_published_by_type_total` | counter | `type`=`stored`\|`removed`\|`cleared` | `KvEventStats::publishedStoredEvents` 等 | 分别统计写入、删除和清空事件的发布数 |
+| `memcache_kv_events_published_by_medium_total` | counter | `medium`=`hbm`\|`dram`\|`ssd`\|`unknown` | `KvEventStats::publishedHbmEvents` 等 | 按介质统计发布数。未携带介质的事件不计入分组，无法识别的非空介质计入 `unknown` |
+| `memcache_kv_events_dropped_total` | counter | — | `KvEventStats::droppedEvents` | 因队列压力或发送失败而丢弃的事件总数 |
+| `memcache_kv_events_dropped_stored_total` | counter | — | `KvEventStats::droppedStoredEvents` | 丢弃的 `stored` 类型事件数 |
+| `memcache_kv_events_dropped_high_priority_total` | counter | — | `KvEventStats::droppedHighPriorityEvents` | 丢弃的高优先级（`removed`、`cleared`）事件数 |
+| `memcache_kv_events_skipped_unparsed_total` | counter | — | `KvEventStats::skippedUnparsedKeys` | 无法从对象 key 解析出 `block_hashes` 的次数，事件仍可发布 |
 | `memcache_kv_events_queue_size` | gauge | — | `KvEventStats::queueSize` | 当前队列事件数 |
-| `memcache_kv_events_queue_capacity` | gauge | — | `KvEventStats::queueCapacity` | 队列软容量上限（配置值） |
-| `memcache_kv_events_publisher_active` | gauge | — | `KvEventStats::publisherActive` | 发布线程是否运行（1/0） |
-| `memcache_kv_events_last_sequence` | gauge | — | `KvEventStats::lastSequence` | 最后发布的 ZMQ 序列号 |
-| `memcache_metric_stale` | gauge | `rank` | `RankMetricView::stale` | 客户端 metric 是否过期（1=过期，0=在线）；客户端指标仅在存在在线 `RankMetricView` 时输出 |
-| `memcache_bandwidth_bytes` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::totalBytes` | 带宽窗口传输字节数（滑动窗口值） |
-| `memcache_bandwidth_duration_ms` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::totalDurationMs` | 带宽窗口时长（ms，滑动窗口值） |
+| `memcache_kv_events_queue_capacity` | gauge | — | `KvEventStats::queueCapacity` | 队列软容量上限。达到上限后丢弃新入队的 `stored` 事件，高优先级事件仍可入队，队列长度可超过该值 |
+| `memcache_kv_events_publisher_active` | gauge | — | `KvEventStats::publisherActive` | 发布功能是否已激活（1=是，0=否） |
+| `memcache_kv_events_last_sequence` | gauge | — | `KvEventStats::lastSequence` | 最近一次尝试发送的 ZMQ 事件批次序列号，尚未发送时为 0 |
+
+**客户端上报状态**
+
+客户端每 30 秒上报一次。Meta 按 rank 记录最近一次收到上报的时间。尚未收到上报或记录已移除时，该 rank 没有客户端指标。所有上报均过期时，客户端指标中只保留 `memcache_metric_stale`。
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
+| `memcache_metric_stale` | gauge | `rank` | `RankMetricView::stale` | 距最近一次上报超过 90 秒时为 1，否则为 0。仅上报未过期的 rank 输出下列客户端指标 |
+
+**磁盘健康和告警**
+
+`disk_path` 为该 rank 的配置盘路径。以下指标均以 `memcache_ubs_io_disk_` 为前缀。`status` 表示 SMART 采样状态，`rule` 表示告警规则，`severity` 表示该规则的告警级别。
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
+| `memcache_ubs_io_disk_alert_active` | gauge | `rank`,`disk_path`,`rule`,`severity` | `alarmFlags`、`criticalWarning` | 该规则当前是否生效（1=生效，0=未生效）。同一块盘可同时触发多条规则 |
+| `memcache_ubs_io_disk_alert_observed_percent` | gauge | `rank`,`disk_path`,`rule`,`severity` | `percentageUsed`、`availableSpare` | 已触发告警的观测值。寿命告警取已消耗寿命百分比，备用空间不足取剩余备用空间百分比 |
+| `memcache_ubs_io_disk_alert_threshold_percent` | gauge | `rank`,`disk_path`,`rule`,`severity` | 寿命阈值或 `spareThreshold` | 与观测值对应的阈值（%），按相同的 `rank`、`disk_path`、`rule` 和 `severity` 配对 |
+| `memcache_ubs_io_disk_available_spare` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::availableSpare` | 剩余可用备用空间（%） |
+| `memcache_ubs_io_disk_critical_warning` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::criticalWarning` | NVMe SMART 的 Critical Warning 原始值，以十进制输出，可同时置多个位 |
+| `memcache_ubs_io_disk_percentage_used` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::percentageUsed` | 设备估算的额定寿命消耗百分比，可超过 100。示例中寿命已消耗 85%，该 rank 的 SSD 容量使用率为 25%（25 GiB / 100 GiB） |
+| `memcache_ubs_io_disk_sample_failures` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::consecutiveFailures` | 连续采集失败次数，超过 255 时显示 255 |
+| `memcache_ubs_io_disk_sample_status` | gauge | `rank`,`disk_path`,`status` | `UbsioDiskHealthInfo::sampleStatus` | 只输出当前状态对应的一行，值固定为 1。例如采样成功的内部状态码为 0，输出 `status="ok"`，指标值为 1 |
+| `memcache_ubs_io_disk_spare_threshold` | gauge | `rank`,`disk_path` | `UbsioDiskHealthInfo::spareThreshold` | 设备报告的可用备用空间阈值（%） |
+
+**磁盘采样状态**
+
+UBS IO 正常采样间隔为 5 分钟。连续采集失败次数按 SMART 采样次数统计，多次查询 `/metrics` 不会增加该值。`memcache_metric_stale` 判断客户端上报是否过期，`memcache_ubs_io_disk_sample_status` 表示单盘最近一次 SMART 采样结果。客户端仍在上报时，单盘也可能处于 `stale` 状态。
+
+| `status` | 含义 | 输出内容 |
+|---|---|---|
+| `initializing` | 正在初始化，尚无采样结果 | 采样状态、连续采集失败次数 |
+| `unsupported` | 当前设备或路径不支持 SMART 采集 | 采样状态、连续采集失败次数 |
+| `permission_denied` | 首次采样时所有控制器均拒绝访问，SMART 轮询已停止 | 逐盘输出采样状态和固定为 1 的失败次数，不输出 SMART 读数或告警规则 |
+| `unavailable` | 采集失败，尚无成功读数，仍在重试 | 采样状态、连续采集失败次数。采集失败告警生效时另输出 `collection_failure` |
+| `ok` | 最近一次采样成功 | 采样状态、连续采集失败次数、4 项 SMART 读数和 6 条告警规则的状态 |
+| `stale` | 本次采集失败，有历史成功读数 | 保留最近一次成功的 4 项读数及相应告警，更新连续采集失败次数和采集失败告警 |
+| 无健康摘要 | 未提供快照或未匹配到配置盘路径 | 省略该盘全部 SMART 指标，不输出 `status="absent"`。仍可查询该盘状态和读写带宽 |
+
+4 项 SMART 读数为 `percentage_used`、`available_spare`、`spare_threshold` 和 `critical_warning`。`alert_active` 为 `0` 表示该规则未生效，缺少该行表示本次没有该规则的状态。
+
+**SMART 采样权限不足**
+
+当所有配置路径均通过复核，且首轮读取所有 NVMe 控制器均返回 `-EACCES`（-13）或 `-EPERM`（-1）时，UBS IO 停止轮询。客户端继续上报每块盘的权限状态，直到承载 UBS IO 的进程重启。磁盘状态、容量和带宽仍可查询。例如：
+
+```text
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="permission_denied"} 1
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 1
+```
+
+权限不足时无需等待 3 次失败。请直接监控 `memcache_ubs_io_disk_sample_status{status="permission_denied"} == 1`，此时不会触发 `collection_failure`。若仅部分盘被拒绝、路径发生变化、设备节点缺失、发生 I/O 错误或超时，或在后续轮次才失去权限，仍按原有机制重试。
+
+该状态使用现有健康摘要的状态码 6，报文长度不变。旧版 MetaService 会忽略该值。滚动升级时先升级 MetaService，再升级运行新版 UBS IO 的 LocalService。排查与恢复步骤见 [MemCache Client 性能指标看板](user_guide/monitoring/MemCache%20Client%20性能指标看板.md#smart-采样权限不足)。
+
+**磁盘告警规则**
+
+| `rule` | `severity` | 生效和恢复条件 | 观测值 / 阈值（%） |
+|---|---|---|---|
+| `collection_failure` | `warning` | 连续采集失败达到 3 次时生效，采集成功后清零并解除 | — |
+| `endurance_warning` | `warning` | 连续 2 次成功采样的已消耗寿命均达到 80% 且低于 100% 时生效。低于 80% 或升级为严重告警时解除 | 已消耗寿命 / 80 |
+| `endurance_critical` | `critical` | 已消耗寿命达到 100% 时立即生效，低于 100% 时解除 | 已消耗寿命 / 100 |
+| `device_health` | `warning` | 剩余备用空间低于设备阈值，或 `critical_warning` 的 bit 0、2、3、4、5 任一置位时生效。所有条件消失后解除 | 仅备用空间不足时输出剩余备用空间 / 设备阈值 |
+| `temperature` | `warning` | `critical_warning` 的 bit 1 置位时生效，清零时解除 | — |
+| `media_errors` | `warning` | 介质错误累计数增加时生效，连续 2 次成功采样未增加时解除。首次采样或计数回退时重新建立基准 | — |
+
+仅在寿命告警或备用空间不足生效时，成对输出 `alert_observed_percent` 和 `alert_threshold_percent`。例如，剩余备用空间为 8%，设备阈值为 10% 时，`device_health` 对应的观测值为 `8`，阈值为 `10`。
+
+| `critical_warning` 位 | 十进制位值 | 含义 | 对应规则 |
+|---|---|---|---|
+| bit 0 | `1` | 可用备用空间低于阈值 | `device_health` |
+| bit 1 | `2` | 温度异常 | `temperature` |
+| bit 2 | `4` | 设备可靠性下降 | `device_health` |
+| bit 3 | `8` | 介质进入只读状态 | `device_health` |
+| bit 4 | `16` | 易失性存储器备份装置故障 | `device_health` |
+| bit 5 | `32` | 持久内存区域只读或不可靠 | `device_health` |
+
+例如，`critical_warning` 为 `6` 表示 bit 1 和 bit 2 同时置位，`temperature` 和 `device_health` 均生效。若剩余备用空间正常，此时两条规则均不输出百分比观测值和阈值。设备序列号、采样时间和介质错误增量可在对应进程通过 `bioServer show diskalarm` 查看。
+
+首次成功采样前连续采集失败 3 次时，该盘的 SMART 指标如下（省略 `# HELP` 和 `# TYPE` 行）。
+
+```text
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 1
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 3
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="unavailable"} 1
+```
+
+若已有成功读数，连续采集失败 3 次时 `status` 为 `stale`。此时 `collection_failure` 同样生效，仍可看到此前的寿命读数及告警。例如，最近一次成功采样时已消耗寿命为 100%，寿命严重告警与采集失败告警同时生效，返回结果如下（节选）。
+
+```text
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="collection_failure",severity="warning"} 1
+memcache_ubs_io_disk_alert_active{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 1
+memcache_ubs_io_disk_alert_observed_percent{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 100
+memcache_ubs_io_disk_alert_threshold_percent{rank="0",disk_path="/data/disk0",rule="endurance_critical",severity="critical"} 100
+memcache_ubs_io_disk_percentage_used{rank="0",disk_path="/data/disk0"} 100
+memcache_ubs_io_disk_sample_failures{rank="0",disk_path="/data/disk0"} 3
+memcache_ubs_io_disk_sample_status{rank="0",disk_path="/data/disk0",status="stale"} 1
+```
+
+**客户端带宽和时延**
+
+`operation` 取 `batch_put`、`batch_get` 或 `batch_exist`。每次成功上报后清空窗口字节数、耗时和调用次数，上报失败时这些统计量累计到下次上报。累计字节数为 0 时，省略该操作的 `memcache_bandwidth_bytes`、`memcache_bandwidth_bytes_cum_total` 和 `memcache_bandwidth_bytes_per_sec` 样本。`batch_exist` 只统计耗时和时延。
+
+示例中 `batch_put` 在本次窗口内传输 65536 字节，累计耗时 125 ms，带宽为 `65536 / 0.125 = 524288` B/s。
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
+| `memcache_bandwidth_bytes` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::totalBytes` | 窗口内成功传输的字节数 |
+| `memcache_bandwidth_duration_ms` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::totalDurationMs` | 窗口内各次调用的耗时之和（毫秒），不足 1 毫秒的部分舍去 |
 | `memcache_bandwidth_bytes_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::cumTotalBytes` | 累计传输字节数（自启动起累计） |
-| `memcache_bandwidth_duration_ms_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::cumTotalDurationMs` | 累计时长（ms，自启动起累计） |
-| `memcache_bandwidth_latency_seconds` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist`,`quantile`=`P50`\|`P90`\|`P99`\|`Avg` | `BandwidthMetricData::latencyP50`/`P90`/`P99`/`Avg` | 操作延迟分位（秒） |
-| `memcache_bandwidth_bytes_per_sec` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::bytesPerSec` | 瞬时带宽（B/s） |
+| `memcache_bandwidth_duration_ms_cum_total` | counter | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist` | `BandwidthMetricData::cumTotalDurationMs` | 自启动起各次调用的累计耗时（毫秒） |
+| `memcache_bandwidth_latency_seconds` | gauge | `rank`,`operation`=`batch_put`\|`batch_get`\|`batch_exist`,`quantile`=`P50`\|`P90`\|`P99`\|`Avg` | `BandwidthMetricData::latencyP50`/`P90`/`P99`/`Avg` | 调用时延（秒）。`P50`、`P90`、`P99` 为本次采集的第 50、90、99 百分位，`Avg` 为窗口内平均耗时 |
+| `memcache_bandwidth_bytes_per_sec` | gauge | `rank`,`operation`=`batch_put`\|`batch_get` | `BandwidthMetricData::bytesPerSec` | 窗口内成功传输的字节数除以累计调用耗时（秒），单位为 B/s。累计耗时为 0 时取 0 |
+
+**UBS IO 资源和单盘带宽**
+
+资源容量和使用量按 rank 汇总，单位为字节。UBS IO 未就绪或资源查询失败时，6 项汇总指标均为 0，没有逐盘样本。每个 rank 最多上报 16 块盘。单盘带宽采集无效时也可能返回 0，接口不单独输出 `bandwidthValid`。
+
+| 指标 | 类型 | 标签 | 数据来源 | 含义 |
+|---|---|---|---|---|
 | `memcache_ubs_io_disk_capacity_bytes` | gauge | `rank` | `UbsIoMetricData::diskCap` | SSD 总容量 |
 | `memcache_ubs_io_disk_used_bytes` | gauge | `rank` | `UbsIoMetricData::diskUsed` | SSD 已用容量 |
 | `memcache_ubs_io_mem_capacity_bytes` | gauge | `rank` | `UbsIoMetricData::memCap` | 内存总容量 |
 | `memcache_ubs_io_mem_used_bytes` | gauge | `rank` | `UbsIoMetricData::memUsed` | 内存已用容量 |
 | `memcache_ubs_io_disk_num` | gauge | `rank` | `UbsIoMetricData::diskNum` | 磁盘总数 |
-| `memcache_ubs_io_fault_disk_num` | gauge | `rank` | `UbsIoMetricData::faultDiskNum` | 故障磁盘数 |
-| `memcache_ubs_io_disk_status` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::status` | 单盘状态（0=正常） |
-| `memcache_ubs_io_disk_read_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::readBandwidth` | 单盘读带宽 |
-| `memcache_ubs_io_disk_write_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::writeBandwidth` | 单盘写带宽 |
-| `memcache_ubs_io_disk_total_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::totalBandwidth` | 单盘总带宽 |
+| `memcache_ubs_io_fault_disk_num` | gauge | `rank` | `UbsIoMetricData::faultDiskNum` | 单盘状态非零的磁盘数，SMART 告警不会直接计入故障磁盘数 |
+| `memcache_ubs_io_disk_status` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::status` | UBS IO 返回的单盘状态（0=正常，1=故障），非零状态计入故障磁盘数 |
+| `memcache_ubs_io_disk_read_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::readBandwidth` | 单盘读带宽（B/s） |
+| `memcache_ubs_io_disk_write_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::writeBandwidth` | 单盘写带宽（B/s） |
+| `memcache_ubs_io_disk_total_bandwidth_bytes_per_sec` | gauge | `rank`,`disk_path` | `UbsIoPerDiskMetric::totalBandwidth` | 单盘读、写带宽之和（B/s） |
 
 ### 错误示例
+
+获取 segment 信息或 key 数量等操作失败时，接口仍返回 `HTTP 200`，响应体为 JSON。客户端未上报或单盘 SMART 采集失败时，接口仍可正常返回其他指标。
 
 `application/json; charset=utf-8`：
 
 ```json
 {
   "success": false,
-  "error_message": "actual error reason",
+  "error_message": "Internal server error",
   "timestamp": 0
 }
 ```
@@ -487,8 +688,8 @@ memcache_ubs_io_disk_total_bandwidth_bytes_per_sec{rank="0",disk_path="/data/dis
 | 字段 | 含义 | 来源 |
 |---|---|---|
 | `success` | 请求是否成功；错误场景固定为 `false` | 全局统一错误返回规则 |
-| `error_message` | 实际错误原因；此处仅为格式示例 | 全局错误返回格式规则 |
-| `timestamp` | 错误返回格式中的时间戳字段 | 全局错误返回格式规则 |
+| `error_message` | 生成监控指标失败时返回 `Internal server error` | 全局错误返回格式规则 |
+| `timestamp` | 错误响应生成时的 Unix 时间戳（秒），示例中的 `0` 为占位值 | 全局错误返回格式规则 |
 
 ## 6 `GET /metrics/summary`
 

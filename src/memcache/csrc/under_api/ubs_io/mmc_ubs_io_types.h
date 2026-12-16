@@ -58,6 +58,38 @@ typedef struct {
 } UbsioKvBatchStat;
 #endif
 
+/* Per-disk SMART summary. Use ABSENT when no summary is available. */
+#ifndef UBSIO_DISK_HEALTH_INFO_DEFINED
+#define UBSIO_DISK_HEALTH_INFO_DEFINED
+enum {
+    UBSIO_DISK_HEALTH_OK = 0,
+    UBSIO_DISK_HEALTH_INITIALIZING = 1,
+    UBSIO_DISK_HEALTH_UNSUPPORTED = 2,
+    UBSIO_DISK_HEALTH_UNAVAILABLE = 3,
+    UBSIO_DISK_HEALTH_ABSENT = 4,
+    UBSIO_DISK_HEALTH_STALE = 5,
+    UBSIO_DISK_HEALTH_PERMISSION_DENIED = 6
+};
+
+enum {
+    UBSIO_DISK_ALARM_ENDURANCE_WARNING = 1U << 0,
+    UBSIO_DISK_ALARM_ENDURANCE_EXHAUSTED = 1U << 1,
+    UBSIO_DISK_ALARM_SPARE_LOW = 1U << 2,
+    UBSIO_DISK_ALARM_MEDIA_ERRORS = 1U << 3,
+    UBSIO_DISK_ALARM_COLLECTION_FAILURE = 1U << 4
+};
+
+typedef struct {
+    uint8_t sampleStatus;
+    uint8_t percentageUsed;
+    uint8_t availableSpare;
+    uint8_t spareThreshold;
+    uint8_t criticalWarning;
+    uint8_t alarmFlags;
+    uint8_t consecutiveFailures;
+} UbsioDiskHealthInfo;
+#endif
+
 typedef struct {
     uint16_t status;
     char path[UBSIO_RESOURCE_DISK_PATH_MAX_SIZE];
@@ -65,7 +97,7 @@ typedef struct {
     uint64_t writeBandwidth;
     uint64_t totalBandwidth;
     uint8_t bandwidthValid;
-    uint8_t reserved[7];
+    UbsioDiskHealthInfo health;
 } UbsioDiskInfo;
 
 typedef struct {

@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cctype>
 #include <ctime>
+#include <iterator>
+#include <map>
 #include <sstream>
 
 #include "ptracer.h"
@@ -247,6 +249,24 @@ void AppendUbsIoAggregate(std::ostringstream &oss, const std::vector<ock::mmc::R
     }
 }
 
+template<size_t N>
+std::string EscapeDiskLabel(const char (&label)[N])
+{
+    std::string escaped;
+    for (size_t i = 0; i < N && label[i] != '\0'; ++i) {
+        const char c = label[i];
+        if (c == '\n' || c == '\r') {
+            escaped += "\\n";
+        } else {
+            if (c == '"' || c == '\\') {
+                escaped += '\\';
+            }
+            escaped += c;
+        }
+    }
+    return escaped;
+}
+
 void AppendUbsIoPerDisk(std::ostringstream &oss, const std::vector<ock::mmc::RankMetricView> &freshViews)
 {
     auto out = [&oss, &freshViews](const char *metric, const char *help,
@@ -258,7 +278,7 @@ void AppendUbsIoPerDisk(std::ostringstream &oss, const std::vector<ock::mmc::Ran
                                                                                  : UBSIO_RESOURCE_MAX_DISK_NUM;
             for (uint32_t i = 0; i < n; ++i) {
                 const auto &d = view.ubsIo.perDisk[i];
-                const std::string p(d.path, strnlen(d.path, sizeof(d.path)));
+                const std::string p = EscapeDiskLabel(d.path);
                 oss << metric << "{rank=\"" << r << "\",disk_path=\"" << p << "\"} " << v(d) << '\n';
             }
         }
@@ -271,6 +291,97 @@ void AppendUbsIoPerDisk(std::ostringstream &oss, const std::vector<ock::mmc::Ran
         [](const auto &d) -> uint64_t { return d.writeBandwidth; });
     out("memcache_ubs_io_disk_total_bandwidth_bytes_per_sec", "Client UBS IO per-disk total bandwidth",
         [](const auto &d) -> uint64_t { return d.totalBandwidth; });
+}
+
+using DiskAlarmMetrics = std::map<std::string, std::ostringstream>;
+
+void AppendDiskAlarmMetric(DiskAlarmMetrics &metrics, const char *suffix, const char *help, const std::string &labels,
+                           int value)
+{
+    const std::string name = std::string("memcache_ubs_io_disk_") + suffix;
+    auto [it, inserted] = metrics.try_emplace(name);
+    auto &out = it->second;
+    if (inserted) {
+        AppendMetricHeader(out, name, help, "gauge");
+    }
+    out << name << '{' << labels << "} " << value << '\n';
+}
+
+void AppendDiskHealthRules(DiskAlarmMetrics &metrics, const UbsioDiskHealthInfo &health, const std::string &labels,
+                           bool hasReading)
+{
+    constexpr int enduranceWarning = 80;
+    constexpr int enduranceExhausted = 100;
+    constexpr unsigned temperatureBit = 1U << 1;
+    constexpr unsigned healthBits = (1U << 0) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5);
+    auto alert = [&](const char *rule, const char *severity, bool active, int observed = -1, int threshold = -1) {
+        const auto ruleLabels = labels + ",rule=\"" + rule + "\",severity=\"" + severity + '"';
+        AppendDiskAlarmMetric(metrics, "alert_active",
+                              "Whether the disk alarm rule is active (1 = active, 0 = inactive)", ruleLabels, active);
+        if (active && threshold >= 0) {
+            AppendDiskAlarmMetric(metrics, "alert_observed_percent", "Observed disk endurance or spare capacity (%)",
+                                  ruleLabels, observed);
+            AppendDiskAlarmMetric(metrics, "alert_threshold_percent", "Threshold for the active disk alarm (%)",
+                                  ruleLabels, threshold);
+        }
+    };
+    const bool collectionFailed = (health.alarmFlags & UBSIO_DISK_ALARM_COLLECTION_FAILURE) != 0;
+    if (hasReading || collectionFailed) {
+        alert("collection_failure", "warning", collectionFailed);
+    }
+    if (hasReading) {
+        alert("endurance_warning", "warning", (health.alarmFlags & UBSIO_DISK_ALARM_ENDURANCE_WARNING) != 0,
+              health.percentageUsed, enduranceWarning);
+        alert("endurance_critical", "critical", (health.alarmFlags & UBSIO_DISK_ALARM_ENDURANCE_EXHAUSTED) != 0,
+              health.percentageUsed, enduranceExhausted);
+        const bool spareLow = (health.alarmFlags & UBSIO_DISK_ALARM_SPARE_LOW) != 0;
+        alert("device_health", "warning", spareLow || (health.criticalWarning & healthBits) != 0, health.availableSpare,
+              spareLow ? health.spareThreshold : -1);
+        alert("temperature", "warning", (health.criticalWarning & temperatureBit) != 0);
+        alert("media_errors", "warning", (health.alarmFlags & UBSIO_DISK_ALARM_MEDIA_ERRORS) != 0);
+    }
+}
+
+void AppendDiskHealth(std::ostringstream &oss, const std::vector<ock::mmc::RankMetricView> &freshViews)
+{
+    static constexpr const char *statusNames[] = {"ok",     "initializing", "unsupported",      "unavailable",
+                                                  "absent", "stale",        "permission_denied"};
+    DiskAlarmMetrics metrics;
+    for (const auto &view : freshViews) {
+        const auto diskCount = std::min(view.ubsIo.perDiskCount, UBSIO_RESOURCE_MAX_DISK_NUM);
+        for (uint32_t i = 0; i < diskCount; ++i) {
+            const auto &disk = view.ubsIo.perDisk[i];
+            const auto &health = disk.health;
+            if (health.sampleStatus == UBSIO_DISK_HEALTH_ABSENT || health.sampleStatus >= std::size(statusNames)) {
+                continue;
+            }
+            const auto labels =
+                "rank=\"" + std::to_string(view.rank) + "\",disk_path=\"" + EscapeDiskLabel(disk.path) + '"';
+            AppendDiskAlarmMetric(metrics, "sample_status", "Current SMART sample status (1 for the named status)",
+                                  labels + ",status=\"" + statusNames[health.sampleStatus] + '"', 1);
+            AppendDiskAlarmMetric(metrics, "sample_failures", "Consecutive SMART sample failures (up to 255)", labels,
+                                  health.consecutiveFailures);
+            if (health.sampleStatus == UBSIO_DISK_HEALTH_PERMISSION_DENIED) {
+                continue;
+            }
+            const bool hasReading =
+                health.sampleStatus == UBSIO_DISK_HEALTH_OK || health.sampleStatus == UBSIO_DISK_HEALTH_STALE;
+            if (hasReading) {
+                AppendDiskAlarmMetric(metrics, "percentage_used", "Estimated percentage of rated NVMe endurance used",
+                                      labels, health.percentageUsed);
+                AppendDiskAlarmMetric(metrics, "available_spare", "Remaining NVMe spare capacity in percent", labels,
+                                      health.availableSpare);
+                AppendDiskAlarmMetric(metrics, "spare_threshold", "NVMe available spare threshold in percent", labels,
+                                      health.spareThreshold);
+                AppendDiskAlarmMetric(metrics, "critical_warning", "NVMe SMART critical warning bit mask", labels,
+                                      health.criticalWarning);
+            }
+            AppendDiskHealthRules(metrics, health, labels, hasReading);
+        }
+    }
+    for (const auto &metric : metrics) {
+        oss << metric.second.str();
+    }
 }
 
 // SSD 数据由 ubsio 管理，SSD 不是 allocator segment，usage 从客户端上报的 ubsIo 统计聚合
@@ -1250,6 +1361,7 @@ void MmcRestApiFacade::AppendClientMetrics(std::ostringstream &oss) const
         return;
     }
 
+    AppendDiskHealth(oss, freshViews);
     AppendBandwidthWindowGauges(oss, freshViews);
     AppendBandwidthCumulativeCounters(oss, freshViews);
     AppendBandwidthLatency(oss, freshViews);

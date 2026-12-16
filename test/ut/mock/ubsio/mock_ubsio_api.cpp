@@ -383,6 +383,7 @@ extern "C" int32_t UbsioGetResourceInfo(UbsioResourceInfo *info)
     info->memCap = UBSIO_MEM_CAP_BYTES_MOCK;
     info->memUsed = 0;
     info->diskNum = 1;
+    info->disks[0].health.sampleStatus = UBSIO_DISK_HEALTH_ABSENT;
     info->faultDiskNum = 0;
     return 0;
 }

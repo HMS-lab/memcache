@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <dlfcn.h>
+#include <string>
 #include "dl_ubsio_api.h"
 #include "mmc_ubs_io_proxy.h"
 
@@ -325,6 +326,11 @@ struct MetadataExitSymbol {
     using Type = ubsioKvCacheExitFunc *;
     friend Type MetadataMember(MetadataExitSymbol);
 };
+struct ResourceQuerySymbol {
+    using Type = ubsioGetResourceInfoFunc *;
+    friend Type MetadataMember(ResourceQuerySymbol);
+};
+template struct MetadataProxyAccessor<ResourceQuerySymbol, &DlUbsioApi::pUbsioGetResourceInfo>;
 template struct MetadataProxyAccessor<MetadataQuerySymbol, &DlUbsioApi::pUbsioGetInitInfo>;
 template struct MetadataProxyAccessor<MetadataInitSymbol, &DlUbsioApi::pUbsioClientInit>;
 template struct MetadataProxyAccessor<MetadataCallbackSymbol, &DlUbsioApi::pUbsioRegisterMetaEventCallback>;
@@ -391,6 +397,27 @@ void InstallMetadataProxyStubs()
 }
 
 } // namespace
+
+// 资源查询同时返回磁盘容量和对应的 SMART 寿命摘要。
+TEST_F(TestUbsIoProxy, ResourceInfoIncludesDiskHealth)
+{
+    constexpr uint64_t diskCapacity = 4096;
+    constexpr uint8_t percentageUsed = 82;
+    *MetadataMember(ResourceQuerySymbol{}) = [](UbsioResourceInfo *out) -> int32_t {
+        out->diskCap = diskCapacity;
+        out->diskNum = 1;
+        out->disks[0].health.sampleStatus = UBSIO_DISK_HEALTH_OK;
+        out->disks[0].health.percentageUsed = percentageUsed;
+        return MMC_OK;
+    };
+    UbsioResourceInfo info{};
+    ASSERT_EQ(proxy_->GetResourceInfo(info), MMC_OK);
+    EXPECT_EQ(info.diskCap, diskCapacity);
+    ASSERT_EQ(info.diskNum, 1U);
+    const auto &health = info.disks[0].health;
+    EXPECT_EQ(health.sampleStatus, UBSIO_DISK_HEALTH_OK);
+    EXPECT_EQ(health.percentageUsed, percentageUsed);
+}
 
 TEST(MetadataProxyTest, RegistersDeleteCallbackForAllUnderFsTypes)
 {

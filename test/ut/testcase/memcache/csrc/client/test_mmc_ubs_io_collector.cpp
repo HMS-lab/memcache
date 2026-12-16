@@ -61,6 +61,21 @@ TEST_F(TestMmcUbsIoCollector, CollectReturnsAllZerosWhenProxyUnstarted)
     EXPECT_EQ(snap.ubsIo.perDiskCount, 999U);
 }
 
+// 模拟盘没有 SMART 摘要时，采集应覆盖快照中的旧读数并标为缺失。
+TEST_F(TestMmcUbsIoCollector, CollectClearsMissingDiskHealth)
+{
+    UbsIoCollector collector;
+    ClientMetricSnapshot snap;
+    auto &health = snap.ubsIo.perDisk[0].health;
+    health.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    health.alarmFlags = UBSIO_DISK_ALARM_ENDURANCE_WARNING;
+    collector.Collect(snap);
+
+    ASSERT_EQ(snap.ubsIo.perDiskCount, 1U);
+    EXPECT_EQ(health.sampleStatus, UBSIO_DISK_HEALTH_ABSENT);
+    EXPECT_EQ(health.alarmFlags, 0U);
+}
+
 TEST_F(TestMmcUbsIoCollector, ResetIsNoop)
 {
     UbsIoCollector collector;

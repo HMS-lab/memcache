@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <future>
 #include <iostream>
 #include <map>
@@ -31,6 +32,7 @@
 #include "mock_mmc_http_client.h"
 
 #include "mmc_blob_allocator.h"
+#include "mmc_client_metric_store.h"
 #include "mmc_meta_common.h"
 #include "mmc_http_server.h"
 #include "mmc_meta_metric_manager.h"
@@ -110,6 +112,7 @@ protected:
     void PrepareAllocatedKey(const std::string &key = kHttpAllocKey, MediaType media = MEDIA_HBM,
                              uint64_t size = SIZE_32K);
     void StartHttpServer();
+    std::shared_ptr<MmcHttpResponse> QueryDiskMetrics(const std::map<std::string, UbsioDiskHealthInfo> &disks);
 
 protected:
     uint16_t discoveryPort_{kHttpInvalidPort};
@@ -578,6 +581,209 @@ TEST_F(MmcMetaServiceHttpTest, QueryHitKeysCountsSingleBatchAndExports)
     ASSERT_NE(prometheus, nullptr);
     EXPECT_NE(prometheus->body.find("memcache_query_hit_keys_total " + std::to_string(after.queryHitKeysCount)),
               std::string::npos);
+}
+
+namespace {
+constexpr uint32_t kHttpDiskMetricRank = 23;
+constexpr uint8_t kHttpCollectionFailures = 3;
+
+std::string DiskLabels(const std::string &path)
+{
+    return "{rank=\"" + std::to_string(kHttpDiskMetricRank) + "\",disk_path=\"" + path + "\"";
+}
+
+void ExpectDiskMetric(const std::string &body, const std::string &name, const std::string &labels, int value)
+{
+    const auto line = "\nmemcache_ubs_io_disk_" + name + labels + "} " + std::to_string(value) + "\n";
+    EXPECT_NE(body.find(line), std::string::npos) << line;
+}
+
+void ExpectNoDiskMetric(const std::string &body, const std::string &name, const std::string &labels)
+{
+    const auto prefix = "\nmemcache_ubs_io_disk_" + name + labels;
+    EXPECT_EQ(body.find(prefix), std::string::npos) << prefix;
+}
+
+void ExpectDiskSample(const std::string &body, const std::string &disk, const std::string &status, int failures)
+{
+    constexpr int currentStatus = 1;
+    ExpectDiskMetric(body, "sample_status", disk + ",status=\"" + status + "\"", currentStatus);
+    ExpectDiskMetric(body, "sample_failures", disk, failures);
+}
+
+void ExpectDiskAlert(const std::string &body, const std::string &disk, const std::string &rule,
+                     const std::string &severity, bool active, int observed = -1, int threshold = -1)
+{
+    const auto labels = disk + ",rule=\"" + rule + "\",severity=\"" + severity + "\"";
+    ExpectDiskMetric(body, "alert_active", labels, active);
+    if (observed < 0) {
+        ExpectNoDiskMetric(body, "alert_observed_percent", labels);
+        ExpectNoDiskMetric(body, "alert_threshold_percent", labels);
+        return;
+    }
+    ExpectDiskMetric(body, "alert_observed_percent", labels, observed);
+    ExpectDiskMetric(body, "alert_threshold_percent", labels, threshold);
+}
+} // namespace
+
+std::shared_ptr<MmcHttpResponse>
+MmcMetaServiceHttpTest::QueryDiskMetrics(const std::map<std::string, UbsioDiskHealthInfo> &disks)
+{
+    if (disks.size() > UBSIO_RESOURCE_MAX_DISK_NUM) {
+        ADD_FAILURE() << "Too many test disks: " << disks.size();
+        return nullptr;
+    }
+    StatsReportRequest request;
+    request.rank_ = kHttpDiskMetricRank;
+    for (const auto &[path, health] : disks) {
+        auto &disk = request.ubsIo_.perDisk[request.ubsIo_.perDiskCount++];
+        std::snprintf(disk.path, sizeof(disk.path), "%s", path.c_str());
+        disk.health = health;
+    }
+    request.ubsIo_.diskNum = request.ubsIo_.perDiskCount;
+    auto &store = MmcClientMetricStore::GetInstance();
+    EXPECT_EQ(store.Update(request), MMC_OK);
+    MockMmcHttpClient client(kHttpLocalHost, httpPort_);
+    const auto response = WaitForResponse(client, "/metrics");
+    store.Remove(kHttpDiskMetricRank);
+    return response;
+}
+
+// 采样成功的盘输出寿命预警及阈值，缺少健康摘要的盘保留普通盘状态但不输出 SMART 指标。
+TEST_F(MmcMetaServiceHttpTest, DiskHealthExportsEnduranceByPath)
+{
+    constexpr uint8_t percentageUsed = 85;
+    constexpr int warningThreshold = 80;
+    UbsioDiskHealthInfo warning{};
+    warning.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    warning.percentageUsed = percentageUsed;
+    warning.alarmFlags = UBSIO_DISK_ALARM_ENDURANCE_WARNING;
+    UbsioDiskHealthInfo absent{};
+    absent.sampleStatus = UBSIO_DISK_HEALTH_ABSENT;
+    const auto response = QueryDiskMetrics({{"d", warning}, {"x", absent}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    const auto disk = DiskLabels("d");
+    ExpectDiskSample(body, disk, "ok", 0);
+    ExpectDiskMetric(body, "percentage_used", disk, percentageUsed);
+    ExpectDiskAlert(body, disk, "endurance_warning", "warning", true, percentageUsed, warningThreshold);
+    ExpectDiskAlert(body, disk, "endurance_critical", "critical", false);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", false);
+    const auto missing = DiskLabels("x");
+    ExpectDiskMetric(body, "status", missing, 0);
+    for (const auto *name :
+         {"sample_status", "sample_failures", "alert_active", "alert_observed_percent", "alert_threshold_percent",
+          "percentage_used", "available_spare", "spare_threshold", "critical_warning"}) {
+        ExpectNoDiskMetric(body, name, missing);
+    }
+}
+
+// 采集失败后保留上次读数，寿命严重告警、备用空间不足和采集失败可同时生效。
+TEST_F(MmcMetaServiceHttpTest, DiskHealthRetainsReadingsAndAlertsWhenStale)
+{
+    constexpr uint8_t percentageUsed = 105;
+    constexpr int criticalThreshold = 100;
+    constexpr uint8_t availableSpare = 8;
+    constexpr uint8_t spareThreshold = 10;
+    UbsioDiskHealthInfo health{};
+    health.sampleStatus = UBSIO_DISK_HEALTH_STALE;
+    health.percentageUsed = percentageUsed;
+    health.availableSpare = availableSpare;
+    health.spareThreshold = spareThreshold;
+    health.consecutiveFailures = kHttpCollectionFailures;
+    health.alarmFlags =
+        UBSIO_DISK_ALARM_ENDURANCE_EXHAUSTED | UBSIO_DISK_ALARM_SPARE_LOW | UBSIO_DISK_ALARM_COLLECTION_FAILURE;
+    const auto response = QueryDiskMetrics({{"stale", health}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    const auto disk = DiskLabels("stale");
+    ExpectDiskSample(body, disk, "stale", kHttpCollectionFailures);
+    ExpectDiskMetric(body, "percentage_used", disk, percentageUsed);
+    ExpectDiskMetric(body, "available_spare", disk, availableSpare);
+    ExpectDiskMetric(body, "spare_threshold", disk, spareThreshold);
+    ExpectDiskMetric(body, "critical_warning", disk, 0);
+    ExpectDiskAlert(body, disk, "endurance_critical", "critical", true, percentageUsed, criticalThreshold);
+    ExpectDiskAlert(body, disk, "endurance_warning", "warning", false);
+    ExpectDiskAlert(body, disk, "device_health", "warning", true, availableSpare, spareThreshold);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", true);
+    ExpectDiskAlert(body, disk, "temperature", "warning", false);
+    ExpectDiskAlert(body, disk, "media_errors", "warning", false);
+}
+
+// 区分温度位、可靠性位和介质错误告警，非备用空间原因的设备健康告警不输出百分比。
+TEST_F(MmcMetaServiceHttpTest, DiskHealthSeparatesCriticalWarningBitsAndMediaErrors)
+{
+    constexpr uint8_t temperatureBit = 1U << 1;
+    constexpr uint8_t reliabilityBit = 1U << 2;
+    UbsioDiskHealthInfo temperature{};
+    temperature.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    temperature.criticalWarning = temperatureBit;
+    UbsioDiskHealthInfo reliability{};
+    reliability.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    reliability.criticalWarning = reliabilityBit;
+    UbsioDiskHealthInfo combined = reliability;
+    combined.criticalWarning |= temperatureBit;
+    combined.alarmFlags = UBSIO_DISK_ALARM_MEDIA_ERRORS;
+    UbsioDiskHealthInfo media{};
+    media.sampleStatus = UBSIO_DISK_HEALTH_OK;
+    media.alarmFlags = UBSIO_DISK_ALARM_MEDIA_ERRORS;
+    const auto response =
+        QueryDiskMetrics({{"hot", temperature}, {"degraded", reliability}, {"media", media}, {"both", combined}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    ExpectDiskAlert(body, DiskLabels("hot"), "temperature", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("hot"), "device_health", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "temperature", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "device_health", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("degraded"), "media_errors", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("media"), "media_errors", "warning", true);
+    ExpectDiskAlert(body, DiskLabels("media"), "temperature", "warning", false);
+    ExpectDiskAlert(body, DiskLabels("media"), "device_health", "warning", false);
+    const auto disk = DiskLabels("both");
+    ExpectDiskMetric(body, "critical_warning", disk, combined.criticalWarning);
+    ExpectDiskAlert(body, disk, "temperature", "warning", true);
+    ExpectDiskAlert(body, disk, "device_health", "warning", true);
+    ExpectDiskAlert(body, disk, "media_errors", "warning", true);
+}
+
+// 首次采样成功前不输出读数，只有采集失败告警生效时才输出该规则。
+TEST_F(MmcMetaServiceHttpTest, DiskHealthOmitsReadingsBeforeFirstSuccessfulSample)
+{
+    constexpr uint8_t firstFailure = 1;
+    UbsioDiskHealthInfo initializing{};
+    initializing.sampleStatus = UBSIO_DISK_HEALTH_INITIALIZING;
+    UbsioDiskHealthInfo unsupported{};
+    unsupported.sampleStatus = UBSIO_DISK_HEALTH_UNSUPPORTED;
+    UbsioDiskHealthInfo unavailable{};
+    unavailable.sampleStatus = UBSIO_DISK_HEALTH_UNAVAILABLE;
+    unavailable.consecutiveFailures = firstFailure;
+    auto failed = unavailable;
+    failed.consecutiveFailures = kHttpCollectionFailures;
+    failed.alarmFlags = UBSIO_DISK_ALARM_COLLECTION_FAILURE;
+    const auto response = QueryDiskMetrics(
+        {{"init", initializing}, {"unsupported", unsupported}, {"retry", unavailable}, {"failed", failed}});
+    ASSERT_NE(response, nullptr);
+    const auto &body = response->body;
+    ExpectDiskSample(body, DiskLabels("init"), "initializing", 0);
+    ExpectDiskSample(body, DiskLabels("unsupported"), "unsupported", 0);
+    ExpectDiskSample(body, DiskLabels("retry"), "unavailable", firstFailure);
+    const auto disk = DiskLabels("failed");
+    ExpectDiskSample(body, disk, "unavailable", kHttpCollectionFailures);
+    ExpectDiskAlert(body, disk, "collection_failure", "warning", true);
+    for (const auto *path : {"init", "unsupported", "retry"}) {
+        ExpectNoDiskMetric(body, "alert_active", DiskLabels(path));
+    }
+    const char *otherRules[] = {"endurance_warning", "endurance_critical", "device_health", "temperature",
+                                "media_errors"};
+    for (const auto *rule : otherRules) {
+        ExpectNoDiskMetric(body, "alert_active", disk + ",rule=\"" + rule + "\"");
+    }
+    for (const auto *path : {"init", "unsupported", "retry", "failed"}) {
+        for (const auto *name : {"percentage_used", "available_spare", "spare_threshold", "critical_warning",
+                                 "alert_observed_percent", "alert_threshold_percent"}) {
+            ExpectNoDiskMetric(body, name, DiskLabels(path));
+        }
+    }
 }
 
 TEST_F(MmcMetaServiceHttpTest, BusinessCountersIgnoreInternalEndpoints)

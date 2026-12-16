@@ -45,10 +45,10 @@ void MmcClientMetricStore::Remove(uint32_t rank)
 
 std::vector<RankMetricView> MmcClientMetricStore::GetAll(uint32_t staleThresholdSec) const
 {
-    const uint64_t nowMs = ock::dagger::Monotonic::TimeUs() / MILLI;
     const uint64_t staleThresholdMs = static_cast<uint64_t>(staleThresholdSec) * MILLI;
 
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    const uint64_t nowMs = ock::dagger::Monotonic::TimeUs() / MILLI;
     std::vector<RankMetricView> views;
     views.reserve(entries_.size());
     for (const auto &[rank, entry] : entries_) {

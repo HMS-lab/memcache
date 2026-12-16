@@ -180,6 +180,27 @@ scrape_configs:
    - 查看 `memcache_client_ubs_io_disk_status` 指标确定具体故障盘。
 4. 处理措施：登录对应节点，检查 `/dev/` 下对应块设备状态，必要时更换硬件。
 
+**场景五：定位 NVMe SMART 告警**
+
+1. 在 Prometheus 查询 `memcache_ubs_io_disk_alert_active == 1`，按 `rank` 和 `disk_path` 定位配置路径，查看 `rule` 和 `severity` 确认告警类型和级别。
+2. 查看同一路径的 `memcache_ubs_io_disk_sample_status` 和 `memcache_ubs_io_disk_sample_failures`。采样状态为 `stale` 时，寿命和备用空间沿用最近一次成功读数。客户端上报是否过期可查看 `memcache_metric_stale`。
+3. 登录该 rank 所在节点，在对应的 UBS IO 进程执行 `bioServer show diskalarm`，按配置路径查找控制器和序列号，查看告警起始时间、采集错误码及介质错误计数的前值、后值和增量。
+
+#### SMART 采样权限不足
+
+在 Prometheus 查询以下表达式，按 `rank` 和 `disk_path` 定位受影响的进程和缓存盘。
+
+```promql
+memcache_ubs_io_disk_sample_status{status="permission_denied"} == 1
+```
+
+该状态表示首次读取全部控制器均被拒绝，SMART 线程已退出。`sample_failures` 停在 1，查询 `alert_active` 无法发现此问题。磁盘本身仍可能正常工作。
+
+1. 在对应 LocalService 的 UBS IO 日志目录（`ubsio.log.path`，默认 `/var/log/ubsio`）查找 `Disk SMART sampling disabled: reason=permission`。`first_error=-13` 表示 `EACCES`，`first_error=-1` 表示 `EPERM`。两者都表示进程权限受限，仅凭错误码无法判断容器是否以特权模式运行。
+2. 通过 `bioServer show diskalarm` 查看配置路径对应的控制器和逐盘错误码。将 `/dev/nvmeX` 替换为实际控制器，在宿主机和容器内分别执行 `nvme smart-log /dev/nvmeX`。容器内使用与 LocalService 相同的用户和权限。若宿主机也失败，先检查设备和宿主机访问策略。
+3. 若只有容器失败，请管理员核对控制器字符设备的只读映射和服务用户的读取权限。若设备能打开但管理命令被拒绝，请检查 `NVME_IOCTL_ADMIN_CMD` 授权。[Docker 的 `rwm`](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities) 仅控制设备读、写和创建设备节点。[部分内核](https://github.com/torvalds/linux/blob/v4.19/drivers/nvme/host/core.c#L1143-L1153) 还会检查 `CAP_SYS_ADMIN`，由管理员评估授权风险。若策略不允许，可由宿主机独立监控 SMART。
+4. 容器内查询成功后，重启对应 LocalService。等待客户端再次上报，确认同一块盘的 `status="ok"` 值为 1 且 `sample_failures` 为 0。仅调整权限或刷新看板不会重启采样线程。
+
 ## 6. 注意事项
 
 1. **编译要求**：Client 指标采集默认开启，无需额外配置开关。

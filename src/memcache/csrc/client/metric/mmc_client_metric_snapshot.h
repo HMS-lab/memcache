@@ -41,7 +41,7 @@ struct BandwidthMetricData {
     uint64_t cumTotalDurationMs{0}; // 累计总耗时
 };
 
-// 每盘带宽
+// 每盘带宽和健康摘要
 struct UbsIoPerDiskMetric {
     char path[UBSIO_RESOURCE_DISK_PATH_MAX_SIZE]{};
     uint16_t status{0};
@@ -49,6 +49,7 @@ struct UbsIoPerDiskMetric {
     uint64_t writeBandwidth{0};
     uint64_t totalBandwidth{0};
     uint8_t bandwidthValid{0};
+    UbsioDiskHealthInfo health{UBSIO_DISK_HEALTH_ABSENT, 0, 0, 0, 0, 0, 0};
 };
 
 // UBS IO 指标数据
