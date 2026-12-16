@@ -661,6 +661,8 @@ struct ProcessResult {
     uint64_t writtenBytes;
     PerOpResult ops[kOpTypeCount];
     double durationSec;
+    int64_t workloadStartUs;
+    int64_t workloadEndUs;
     int padding[8];
 };
 
@@ -710,7 +712,11 @@ struct ProcessLatencies {
     }
 };
 
-inline double NowUs();
+inline int64_t NowUs()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 struct MetricsSample {
     double timestampSec;
@@ -858,7 +864,7 @@ private:
             if (auto running = values.find("memcache_evict_running"); running != values.end()) {
                 evictRunningPeak_ = std::max(evictRunningPeak_, running->second);
             }
-            lastSample_ = {NowUs() / kMicroSecPerSec, std::move(values)};
+            lastSample_ = {static_cast<double>(NowUs()) / kMicroSecPerSec, std::move(values)};
             if (sampleCount_++ == 0) {
                 firstSample_ = lastSample_;
             }
@@ -875,12 +881,6 @@ private:
     double evictRunningPeak_ = 0;
 };
 
-inline double NowUs()
-{
-    return static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::high_resolution_clock::now().time_since_epoch())
-                                   .count());
-}
 void CopyStr(const std::string &src, char *dst, size_t sz)
 {
     size_t n = std::min(src.length(), sz - 1);
@@ -891,6 +891,20 @@ void CopyStr(const std::string &src, char *dst, size_t sz)
 void PrintSep()
 {
     std::cout << "+" << std::string(kTableWidth - 2, '-') << "+\n";
+}
+
+void PrintWorkloadWindow(std::ostream &out, const std::vector<ProcessResult> &results)
+{
+    // The first client to start may finish before the last one drains.
+    int64_t startUs = results.front().workloadStartUs;
+    int64_t endUs = results.front().workloadEndUs;
+    for (const auto &process : results) {
+        startUs = std::min(startUs, process.workloadStartUs);
+        endUs = std::max(endUs, process.workloadEndUs);
+    }
+    constexpr int64_t microsPerMillis = 1000;
+    out << "Workload window (Unix ms): start=" << startUs / microsPerMillis
+        << " end=" << endUs / microsPerMillis << "\n";
 }
 
 void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies &latencies, const BenchConfig &cfg)
@@ -915,6 +929,9 @@ void PrintAggReport(const std::vector<ProcessResult> &results, ProcessLatencies 
     std::cout << "\nBenchmark report: queue depth/thread=" << cfg.queueDepth
               << ", completion mode=" << (cfg.waitCompletions ? "wait" : "poll")
               << ", maximum logical concurrency=" << static_cast<uint64_t>(cfg.processCount) * cfg.threadCount * cfg.queueDepth << "\n";
+    if (results.size() == static_cast<size_t>(cfg.processCount)) {
+        PrintWorkloadWindow(std::cout, results);
+    }
     constexpr int operationColumnWidth = 14;
     constexpr int valueColumnWidth = 12;
     constexpr int metricColumnCount = 8;
@@ -2382,11 +2399,12 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
         TermLog("[client %d] Startup barrier aborted\n", clientIndex);
         return 1;
     }
+    auto &result = shared.clients[clientIndex];
     double durationSec;
     {
         bench::ActiveClient active(shared.activeClients, rank);
         const auto workloadStart = std::chrono::steady_clock::now();
-        double startUs = NowUs();
+        const auto startUs = NowUs();
         if (replay) {
             try {
                 auto *depth = queueDepthMonitor.Counter(clientIndex, 0);
@@ -2407,7 +2425,9 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
                 w.join();
             }
         }
-        double endUs = NowUs();
+        const auto endUs = NowUs();
+        result.workloadStartUs = startUs;
+        result.workloadEndUs = endUs;
         durationSec = (endUs - startUs) / static_cast<double>(kMicroSecPerSec);
     }
 
@@ -2419,7 +2439,6 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
     }
     auto mergedStats = std::make_unique<ThreadStats>();
     auto &merged = *mergedStats;
-    auto &result = shared.clients[clientIndex];
     for (auto &ts : threadStats) {
         result.writtenBytes += ts.metrics->writtenBytes.load();
         merged.readKeys.Add(ts.readKeys);

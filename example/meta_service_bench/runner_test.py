@@ -420,24 +420,45 @@ class SchedulingTest(unittest.TestCase):
 
 
 class LatencyReportTest(unittest.TestCase):
-    # The annotation must show all six lines and preserve the quoted absolute command after the run ends.
+    # Post one region with exact client timestamps and the full quoted command after the run ends.
     def test_multiline_grafana_annotation_preserves_full_command(self):
         binary = "/workspace/candidate & debug/build/bench_meta_service"
-        cfg = {"bench": {"cwd": "/workspace/candidate & debug", "binary": binary}, "grafana": {"enabled": True}}
+        cfg = {
+            "bench": {"cwd": "/workspace/candidate & debug", "binary": binary},
+            "grafana": {"enabled": True, "tags": ["test"], "dashboard_uid": "bench", "panel_id": 4},
+        }
         git_commit = "0123456789abcdef" * 2 + "01234567"
-        output = "Benchmark report: maximum logical concurrency=2\nBenchmark finished.\n"
+        output = (
+            "Benchmark report: maximum logical concurrency=2\n"
+            "Workload window (Unix ms): start=1700000000123 end=1700000000789\n"
+            "Benchmark finished.\n"
+        )
+
+        def run(*args, **_kwargs):
+            request.assert_not_called()
+            on_profile = args[2]
+            on_profile(b"R 123")
+            on_profile(b"D")
+            request.assert_not_called()
+            return 0, output
+
         with (
             mock.patch.object(RUNNER, "build_command", return_value=[binary, "-p", "2"]),
             mock.patch.object(RUNNER, "read_git_commit", return_value=(git_commit, "Optimize <lookup>")),
-            mock.patch.object(RUNNER, "run", return_value=(0, output)),
-            mock.patch.object(RUNNER, "grafana_request", side_effect=[{"id": 42}, {}]) as request,
-            mock.patch.object(RUNNER.time, "time", side_effect=[100, 101]),
+            mock.patch.object(RUNNER, "run", side_effect=run),
+            mock.patch.object(RUNNER, "grafana_request", return_value={"id": 42}) as request,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(RUNNER.run_workload(cfg, SimpleNamespace(), None, "candidate", "read-heavy", 2, 3), 0)
 
-        create, close = (call.args for call in request.call_args_list)
+        request.assert_called_once()
+        create = request.call_args.args
         self.assertEqual(create[1:3], ("POST", "/api/annotations"))
+        self.assertEqual(create[3]["time"], 1700000000123)
+        self.assertEqual(create[3]["timeEnd"], 1700000000789)
+        self.assertEqual(create[3]["dashboardUID"], "bench")
+        self.assertEqual(create[3]["panelId"], 4)
+        self.assertEqual(create[3]["tags"], ["test"])
         self.assertEqual(create[3]["text"].split("<br>\n"), [
             "bench: candidate",
             "workload: read-heavy",
@@ -446,7 +467,29 @@ class LatencyReportTest(unittest.TestCase):
             "Optimize &lt;lookup&gt;",
             "cmd: '/workspace/candidate &amp; debug/build/bench_meta_service' -p 2",
         ])
-        self.assertEqual(close[1:], ("PATCH", "/api/annotations/42", {"timeEnd": 101000}))
+
+    # Older binaries use both profile barriers to exclude startup and teardown from the annotation.
+    def test_grafana_uses_barriers_for_older_binary(self):
+        cfg = {"grafana": {"enabled": True}}
+        profile = SimpleNamespace(started_at=RUNNER.datetime.fromtimestamp(100.125, RUNNER.timezone.utc),
+                                  duration_s=1.5)
+        with (
+            mock.patch.object(RUNNER, "grafana_request", return_value={"id": 42}) as request,
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            RUNNER.grafana_workload_annotation(cfg, "test", "Benchmark finished.", profile)
+        self.assertIn("approximate", stdout.getvalue())
+        self.assertEqual(request.call_args.args[3]["time"], 100125)
+        self.assertEqual(request.call_args.args[3]["timeEnd"], 101625)
+
+    # Missing or reversed bounds must never produce a fabricated annotation covering the entire process.
+    def test_grafana_skips_incomplete_or_invalid_window(self):
+        cfg = {"grafana": {"enabled": True}}
+        profile = SimpleNamespace(started_at=RUNNER.datetime.now(RUNNER.timezone.utc), duration_s=None)
+        with mock.patch.object(RUNNER, "grafana_request") as request, contextlib.redirect_stderr(io.StringIO()):
+            RUNNER.grafana_workload_annotation(cfg, "test", "Benchmark failed.", profile)
+            RUNNER.grafana_workload_annotation(cfg, "test", "Workload window (Unix ms): start=2 end=1", profile)
+        request.assert_not_called()
 
     # The runner must add both names to the live and saved output even if the header spans two writes.
     def test_configuration_names_in_streamed_output(self):

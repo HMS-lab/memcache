@@ -357,6 +357,24 @@ void RunTracePrefixSharingTest()
     }
 }
 
+// The Grafana range spans the earliest start and latest finish across clients in Unix milliseconds.
+void RunWorkloadWindowTest()
+{
+    constexpr int64_t firstStartUs = 1700000000123456;
+    constexpr int64_t lastStartUs = 1700000000234567;
+    constexpr int64_t firstEndUs = 1700000000567890;
+    constexpr int64_t lastEndUs = 1700000000789999;
+    ProcessResult early{};
+    early.workloadStartUs = firstStartUs;
+    early.workloadEndUs = firstEndUs;
+    ProcessResult late{};
+    late.workloadStartUs = lastStartUs;
+    late.workloadEndUs = lastEndUs;
+    std::ostringstream report;
+    PrintWorkloadWindow(report, {late, early});
+    Check(report.str() == "Workload window (Unix ms): start=1700000000123 end=1700000000789\n");
+}
+
 // A drained client keeps its totals but leaves the active count. Each worker contributes once to the snapshot.
 void RunClientSnapshotTest()
 {
@@ -729,6 +747,7 @@ int main()
     RunTraceOrderTest();
     RunTraceBatchBoundaryTest();
     RunTracePrefixSharingTest();
+    RunWorkloadWindowTest();
     RunClientSnapshotTest();
     RunTracePartialAllocTest();
     RunTracePrefixRaceTest();

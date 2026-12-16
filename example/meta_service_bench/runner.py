@@ -1022,33 +1022,35 @@ def grafana_request(cfg, method, path, payload):
         return {}
 
 
-def grafana_start_annotation(cfg, text):
-    """Open a region annotation at the start of the run. Returns its id, or None."""
+def grafana_workload_annotation(cfg, text, output, profile):
+    """Post the measured region after the benchmark, keeping HTTP calls outside the workload."""
     if not tool_enabled(cfg, "grafana"):
-        return None
+        return
+    window = re.search(r"^Workload window \(Unix ms\): start=(\d+) end=(\d+)$", output, re.MULTILINE)
+    if window:
+        start_ms, end_ms = map(int, window.groups())
+    elif profile.started_at is not None and profile.duration_s is not None:
+        # Older binaries report only the profiling barriers, which include some coordinator overhead.
+        start_s = profile.started_at.timestamp()
+        start_ms = int(start_s * 1000)
+        end_ms = int((start_s + profile.duration_s) * 1000)
+        print("Grafana annotation uses approximate workload barrier timestamps", flush=True)
+    else:
+        print("Warning: no complete workload window, skipping Grafana annotation", file=sys.stderr)
+        return
+    if end_ms < start_ms:
+        print("Warning: workload end precedes start, skipping Grafana annotation", file=sys.stderr)
+        return
     grafana = cfg["grafana"]
-    now = int(time.time() * 1000)
-    payload = {"time": now, "timeEnd": now, "tags": list(grafana.get("tags", [])), "text": text}
+    payload = {"time": start_ms, "timeEnd": end_ms, "tags": list(grafana.get("tags", [])), "text": text}
     if dashboard := (grafana.get("dashboard_uuid") or grafana.get("dashboard_uid")):
         payload["dashboardUID"] = dashboard
     if grafana.get("panel_id"):
         payload["panelId"] = int(grafana["panel_id"])
 
     body = grafana_request(cfg, "POST", "/api/annotations", payload)
-    if body is None:
-        return None
-    annotation_id = body.get("id")
-    print(f"Grafana annotation {annotation_id} opened", flush=True)
-    return annotation_id
-
-
-def grafana_end_annotation(cfg, annotation_id):
-    """Stretch the annotation over the whole run, so it shows up as a region."""
-    if not tool_enabled(cfg, "grafana") or annotation_id is None:
-        return
-    payload = {"timeEnd": int(time.time() * 1000)}
-    if grafana_request(cfg, "PATCH", f"/api/annotations/{annotation_id}", payload) is not None:
-        print(f"Grafana annotation {annotation_id} closed", flush=True)
+    if body is not None:
+        print(f"Grafana workload annotation {body.get('id')} created", flush=True)
 
 
 def connect_mongo(url):
@@ -1103,7 +1105,6 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
         f"cmd: {command}",
     )
     annotation_text = "<br>\n".join(html.escape(line, quote=False) for line in annotation_lines)
-    annotation_id = grafana_start_annotation(cfg, annotation_text)
     perf_data = os.path.join(cwd, "perf.data")
     profile = WorkloadProfile(cfg, perf_data)
 
@@ -1115,7 +1116,7 @@ def run_workload(cfg, args, client, target_name, iteration_name, run_number, rer
         profile.close()
     duration_s = time.monotonic() - start
 
-    grafana_end_annotation(cfg, annotation_id)
+    grafana_workload_annotation(cfg, annotation_text, output, profile)
 
     offcpu_name = None
     if profile.duration_s is not None:
