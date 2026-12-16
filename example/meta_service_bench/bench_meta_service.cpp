@@ -1948,19 +1948,19 @@ bool RunTraceWarmup(bench::AsyncTransport &transport, const BenchConfig &cfg, ui
     }
     TermLog("[client %u] Warming up with %zu traces\n", rank, cfg.trace.warmupTraces);
     try {
-        // Leave the shared worker metrics, queue depth, conversation slots and measured samples untouched.
-        ThreadStats warmup;
-        if (!RunTraceReplay(transport, cfg, warmup, rank, nullptr, nullptr, TracePhase::WARMUP)) {
+        // Keep warmup metrics separate and their latency histograms off the stack.
+        auto warmup = std::make_unique<ThreadStats>();
+        if (!RunTraceReplay(transport, cfg, *warmup, rank, nullptr, nullptr, TracePhase::WARMUP)) {
             TermLog("[client %u] Trace warmup interrupted or transport failed\n", rank);
             return false;
         }
         for (int i = 0; i < kOpTypeCount; ++i) {
-            if (warmup.failureCount[i] != 0) {
+            if (warmup->failureCount[i] != 0) {
                 TermLog("[client %u] Trace warmup failed during %s\n", rank, bench::kOperationNames[i]);
                 return false;
             }
         }
-        if (warmup.readKeys.requested != warmup.readKeys.hits + warmup.readKeys.misses) {
+        if (warmup->readKeys.requested != warmup->readKeys.hits + warmup->readKeys.misses) {
             TermLog("[client %u] Trace warmup failed to read prompt pages\n", rank);
             return false;
         }
