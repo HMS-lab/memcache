@@ -5,6 +5,12 @@ if (("${BUILD_CPP_EXAMPLE}" STREQUAL "") OR ("${BUILD_CPP_EXAMPLE}" STREQUAL "OF
     project(bench_meta_service VERSION 1.0 LANGUAGES CXX C)
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_SKIP_RPATH TRUE)
+    if (NOT CMAKE_BUILD_TYPE)
+        set(CMAKE_BUILD_TYPE DEBUG CACHE STRING "Benchmark build type" FORCE)
+    endif ()
+    if (CMAKE_BUILD_TYPE STREQUAL "PROFILING")
+        include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/config_optimized_build.cmake")
+    endif ()
 
     set(MF_PATH $ENV{MEMFABRIC_HYBRID_HOME_PATH})
     if ("${MF_PATH}" STREQUAL "")
@@ -94,7 +100,7 @@ else ()
             ${PROJECT_3RDPARTY_SRC_DIR}/prometheus-cpp-lite/core/include
     )
 
-    target_link_libraries(bench_meta_service PUBLIC mmc_static pthread dl)
+    target_link_libraries(bench_meta_service PUBLIC mmc_static Python::Python pthread dl)
     target_link_directories(bench_meta_service PUBLIC
             ${PROJECT_OUTPUT_PATH}/acc_links/lib64/
             ${PROJECT_3RDPARTY_BIN_DIR}/spdlog/lib
@@ -104,6 +110,11 @@ else ()
     install(TARGETS bench_meta_service
             RUNTIME DESTINATION ${TARGET_INSTALL_DIR}/memcache/bin
             PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+endif ()
+
+# Export the benchmark's statically linked MemCache symbols for sampling profilers.
+if (CMAKE_BUILD_TYPE STREQUAL "PROFILING")
+    set_target_properties(bench_meta_service PROPERTIES ENABLE_EXPORTS ON)
 endif ()
 
 # Built alongside the example; not installed in the runtime package.
@@ -119,3 +130,14 @@ if (BENCH_LINK_DIRS)
     target_link_directories(bench_meta_service_async_test PRIVATE ${BENCH_LINK_DIRS})
 endif ()
 target_compile_options(bench_meta_service_async_test PRIVATE -W -fpermissive -Wno-float-equal)
+
+foreach (BENCH_TARGET IN ITEMS bench_meta_service bench_meta_service_async_test)
+    target_compile_definitions(${BENCH_TARGET} PRIVATE "BENCH_BUILD_MODE=\"$<UPPER_CASE:$<CONFIG>>\"")
+endforeach ()
+
+# The process protocol test has no MemCache, MemFabric, Python, or device runtime dependency.
+add_executable(bench_meta_service_barrier_test bench_process_barrier_test.cpp)
+target_link_libraries(bench_meta_service_barrier_test PRIVATE pthread)
+
+# Exact latency aggregation has no MemCache, MemFabric, Python, or device runtime dependency.
+add_executable(bench_meta_service_latency_test bench_latency_test.cpp)

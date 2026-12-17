@@ -1,0 +1,140 @@
+# Set each cwd to a checkout with a built benchmark that supports the configured modes.
+# Keep only the legacy iteration when comparing against binaries that predate the random modes.
+# The runner reads the Git HEAD commit from this directory for each run.
+# Run with: python3 runner.py --config config.example.yml
+# See config.trace.example.yml for the separate trace replay example.
+# stdout_file: bench-run.log           # optional, with the run's UTC start time added to the filename
+tag: "metadata-baseline"               # optional, shared by every MongoDB result from this config
+
+# A binary path beginning with ./ is relative to its target's cwd.
+bench:
+  baseline:
+    cwd: /workspace/memcache-baseline
+    binary: ./build/example/meta_service_bench/bench_meta_service
+  candidate:
+    cwd: /workspace/memcache-candidate
+    binary: ./build/example/meta_service_bench/bench_meta_service
+  rerun: 3                             # repeats of the full iteration-by-build matrix
+
+iterations:
+  legacy:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: legacy.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: legacy
+      keyspace: 20000
+      warmup: 5000
+      put_percent: 1
+
+  uniform-read:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: uniform-read.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randread
+      keyspace: 20000
+      warmup: 20000
+      distribution:
+        type: uniform
+
+  moving-zipf-mixed:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: moving-zipf-mixed.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randrw
+      keyspace: 20000
+      warmup: 5000
+      put_percent: 5
+      distribution:
+        type: zipf
+        theta: 0.9
+        hot_shift_ms: 2000
+        hot_shift_keys: 2000
+
+  moving-zipf-write:
+    processes: 4
+    threads: 4
+    ops: 5000
+    blobsize: 32768
+    batch: "128,128"
+    capacity_mb: 16384
+    log_file: moving-zipf-write.log
+    metrics_interval_ms: 1000
+    queue_depth: 8
+    completion_mode: poll
+    meta_numa: null
+    worker_numa: null
+    numa_mem: bind
+    workload:
+      mode: randwrite
+      keyspace: 20000
+      warmup: 0
+      distribution:
+        type: zipf
+        theta: 1.2
+        hot_shift_ms: 1000
+
+perf:
+  enabled: false                       # true | false
+  freq: 99
+  target: meta                         # meta | clients | client0
+  max_stack: 0                         # 0 keeps full stacks
+
+offcpu:
+  enabled: false                       # true | false
+  tool: offcputime-fixed
+  min_block_us: 1
+  comm_filter: ''
+  max_seconds: 86400
+  startup_wait_seconds: 2
+
+pyroscope:
+  enabled: false                       # true | false
+  url: http://localhost:4040
+  name: ''
+
+grafana:
+  enabled: false                       # true | false
+  url_local: http://localhost:3000
+  api_key: ''
+  dashboard_uuid: ''
+  tags:
+    - memcache-bench
+
+mongo:
+  enabled: false                       # true | false
+  url: mongodb://localhost:27017
+  database: memcache
+  collection: bench_meta_service
