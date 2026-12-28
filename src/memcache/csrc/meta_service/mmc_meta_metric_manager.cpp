@@ -111,6 +111,7 @@ MmcMetaMetricSnapshot MmcMetaMetricManager::GetSnapshot() const
     ReadObjectCounters(snapshot);
     ReadLookupCounters(snapshot);
     snapshot.evictCount = static_cast<uint64_t>(evictCounter_.value());
+    snapshot.leaseWaitTimeoutCount = static_cast<uint64_t>(leaseWaitTimeoutCounter_.value());
     snapshot.rewarmCount = static_cast<uint64_t>(rewarmCounter_.value());
     snapshot.rewarmFailCount = static_cast<uint64_t>(rewarmFailCounter_.value());
     snapshot.getHitDramCount = static_cast<uint64_t>(getHitDramCounter_.value());
@@ -122,6 +123,14 @@ MmcMetaMetricSnapshot MmcMetaMetricManager::GetSnapshot() const
     snapshot.asyncFlushBlobAdded = static_cast<uint64_t>(asyncFlushBlobAddedCounter_.value());
     snapshot.asyncFlushBlobBytes = static_cast<uint64_t>(asyncFlushBlobBytesCounter_.value());
     snapshot.localFirstFallbackCount = static_cast<uint64_t>(localFirstFallbackCounter_.value());
+    snapshot.prefixTreeNodeCount = static_cast<uint64_t>(prefixTreeNodeGauge_.value());
+    snapshot.prefixTreeOrphanCount = static_cast<uint64_t>(prefixTreeOrphanGauge_.value());
+    snapshot.prefixTreeParentConflictCount = static_cast<uint64_t>(prefixTreeParentConflictGauge_.value());
+    snapshot.prefixTreeStaleHeapPopCount = static_cast<uint64_t>(prefixTreeStaleHeapPopGauge_.value());
+    snapshot.prefixTreeLeafCandidateCount = static_cast<uint64_t>(prefixTreeLeafCandidateGauge_.value());
+    snapshot.prefixEvictionAttemptCount = static_cast<uint64_t>(prefixEvictionAttemptCounter_.value());
+    snapshot.prefixEvictionSuccessCount = static_cast<uint64_t>(prefixEvictionSuccessCounter_.value());
+    snapshot.prefixEvictionLruFallbackCount = static_cast<uint64_t>(prefixEvictionLruFallbackCounter_.value());
 
     // per-rank internal counters
     if (IsPerRankEnabled()) {

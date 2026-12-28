@@ -48,7 +48,7 @@ constexpr uint64_t HBM_SIZE_ALIGNMENT = 2097152;  // 2MB
 
 const std::string BOOL_ENUM_STR = "false||true";
 const std::string LOG_LEVEL_ENUM_STR = "debug||info||warn||error";
-const std::string META_LRU_TYPE_ENUM_STR = "lru||sharded_lru";
+const std::string META_LRU_TYPE_ENUM_STR = "lru||sharded_lru||tree";
 const std::string LOG_OUTPUT_TARGET_ENUM_STR = "screen||file||both";
 constexpr int32_t LOG_OUTPUT_TARGET_SCREEN = 0;
 constexpr int32_t LOG_OUTPUT_TARGET_FILE = 1;

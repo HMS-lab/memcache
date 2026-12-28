@@ -3,6 +3,7 @@ file(GLOB_RECURSE common_src
         ${CMAKE_CURRENT_SOURCE_DIR}/test_thread_pool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test_ip_validator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test_mmc_periodic_task.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_mmc_parent_path.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/mmc_locality_distribution_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/session_affinity_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/mmc_tls_util_test.cpp

@@ -193,6 +193,8 @@ Result MmcMetaService::StartMetaManager()
     extConfig.kvEventConfig = MmcKvEventRuntime::BuildKvEventConfig(options_);
     extConfig.haEnable = options_.haEnable;
     extConfig.prefetchEnabled = options_.prefetchEnabled;
+    extConfig.prefixEvictionEnabled = options_.prefixEvictionEnabled;
+    extConfig.fifoEvictionEnabled = options_.fifoEvictionEnabled;
     extConfig.pendingWaitTimeoutMs = options_.pendingWaitTimeoutMs;
     MMC_RETURN_ERROR(
         metaMgrProxy_->Start(options_.leaseTtlMs, options_.evictThresholdHigh, options_.evictThresholdLow, extConfig,
@@ -207,15 +209,20 @@ Result MmcMetaService::StartMetaManager()
 
 static Result ValidateLruOptions(const mmc_meta_service_config_t &options)
 {
-    MMC_VALIDATE_RETURN(options.lruType == MMC_META_LRU_TYPE_LRU || options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU,
-                        "invalid param, lruType must be lru or sharded_lru", MMC_INVALID_PARAM);
-    if (options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU) {
+    MMC_VALIDATE_RETURN(options.lruType == MMC_META_LRU_TYPE_LRU || options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU ||
+                            options.lruType == MMC_META_LRU_TYPE_TREE,
+                        "invalid param, lruType must be lru, sharded_lru, or tree", MMC_INVALID_PARAM);
+    if (options.lruType == MMC_META_LRU_TYPE_SHARDED_LRU || options.lruType == MMC_META_LRU_TYPE_TREE) {
         MMC_VALIDATE_RETURN(options.lruShardCount >= 1 && options.lruShardCount <= MMC_MAX_META_LRU_SHARD_COUNT &&
                                 (options.lruShardCount & (options.lruShardCount - 1)) == 0,
                             "invalid param, lruShardCount must be a power of two in range [1, " +
                                 std::to_string(MMC_MAX_META_LRU_SHARD_COUNT) + "]",
                             MMC_INVALID_PARAM);
     }
+    MMC_VALIDATE_RETURN(options.lruType != MMC_META_LRU_TYPE_TREE ||
+                            (!options.prefixEvictionEnabled && !options.fifoEvictionEnabled),
+                        "invalid param, tree eviction cannot be combined with prefix_eviction or fifo_eviction",
+                        MMC_INVALID_PARAM);
     return MMC_OK;
 }
 

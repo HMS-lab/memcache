@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "mmc_meta_container_lru.cpp"
+#include "mmc_meta_container_tree.cpp"
 
 namespace ock {
 namespace mmc {
@@ -42,12 +43,14 @@ public:
     using typename MmcMetaContainer<Key, Value>::OwnedKey;
     using typename MmcMetaContainer<Key, Value>::PromoteEntry;
 
-    explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount)
+    explicit MmcMetaContainerShardedLRU(std::function<MediaType(const Value &)> getTypeFunc, uint32_t lruShardCount,
+                                        bool fifoEvictionEnabled = false)
         : shardSelectShift_(kShardHashBits - GetShardSelectBits(lruShardCount))
     {
         shards_.reserve(lruShardCount);
         for (uint32_t i = 0; i < lruShardCount; ++i) {
-            shards_.emplace_back(std::make_unique<MmcMetaContainerLRU<Key, Value>>(getTypeFunc));
+            shards_.emplace_back(
+                std::make_unique<MmcMetaContainerLRU<Key, Value>>(getTypeFunc, fifoEvictionEnabled));
         }
     }
 
@@ -364,6 +367,29 @@ public:
         return ShardOf(key).RemoveFromLru(key, type);
     }
 
+    size_t EvictPreferredCandidates(const std::vector<Key> &keys,
+                                    std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
+                                    MediaType mediaType, uint32_t yieldInterval = 0,
+                                    uint32_t yieldDurationUs = 0) override
+    {
+        if (mediaType >= MEDIA_NONE || mediaType == MEDIA_SSD || shards_.empty()) {
+            return 0;
+        }
+        std::vector<std::vector<Key>> shardKeys(shards_.size());
+        for (const auto &key : keys) {
+            shardKeys[ShardIndex(key)].push_back(key);
+        }
+        size_t evicted = 0;
+        for (size_t shard = 0; shard < shards_.size(); ++shard) {
+            if (shardKeys[shard].empty()) {
+                continue;
+            }
+            evicted += shards_[shard]->EvictPreferredCandidates(shardKeys[shard], moveFunc, mediaType,
+                                                                 yieldInterval, yieldDurationUs);
+        }
+        return evicted;
+    }
+
     /**
      * @brief Register the same protection predicate on every shard.
      * @param isPinnedFunc [in] Test current object protection
@@ -423,9 +449,11 @@ public:
 
     void MultiLevelElimination(const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarks,
                                const std::vector<MediaType> &needEvictList,
-                               const std::vector<uint16_t> &nowMemoryThresholds,
-                               std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
-                               uint32_t yieldInterval = 0, uint32_t yieldDurationUs = 0) override
+                                const std::vector<uint16_t> &nowMemoryThresholds,
+                                std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
+                                uint32_t yieldInterval = 0, uint32_t yieldDurationUs = 0,
+                                std::function<std::vector<Key>(MediaType, size_t)> preferredKeyProvider = {},
+                                std::function<void(size_t, size_t, size_t)> preferredEvictionReporter = {}) override
     {
         if (shards_.empty()) {
             return;
@@ -445,7 +473,7 @@ public:
             }
 
             EvictMedia(mediaType, static_cast<uint16_t>(nowThreshold - low), high,
-                       {moveFunc, yieldInterval, yieldDurationUs});
+                       {moveFunc, yieldInterval, yieldDurationUs}, preferredKeyProvider, preferredEvictionReporter);
         }
     }
 
@@ -619,7 +647,9 @@ private:
         }
     }
 
-    void EvictMedia(MediaType mediaType, uint16_t excess, uint16_t high, const EvictionAction &action)
+    void EvictMedia(MediaType mediaType, uint16_t excess, uint16_t high, const EvictionAction &action,
+                    const std::function<std::vector<Key>(MediaType, size_t)> &preferredKeyProvider,
+                    const std::function<void(size_t, size_t, size_t)> &preferredEvictionReporter)
     {
         constexpr size_t kCensusThreadCount = 4;
         const size_t shardCount = shards_.size();
@@ -637,7 +667,16 @@ private:
 
         const size_t numEvictObjs =
             std::max(std::min(totalCount * static_cast<size_t>(excess) / high, totalCount), static_cast<size_t>(1));
-        const size_t primaryTarget = std::min(numEvictObjs, candidateCount);
+        size_t preferredAttempted = 0;
+        size_t preferredEvicted = 0;
+        if (preferredKeyProvider) {
+            const auto preferredKeys = preferredKeyProvider(mediaType, numEvictObjs);
+            preferredAttempted = preferredKeys.size();
+            preferredEvicted = EvictPreferredCandidates(preferredKeys, action.move, mediaType, action.yieldInterval,
+                                                         action.yieldDurationUs);
+        }
+        const size_t remainingTarget = numEvictObjs > preferredEvicted ? numEvictObjs - preferredEvicted : 0U;
+        const size_t primaryTarget = std::min(remainingTarget, candidateCount);
         EvictionProgress progress;
         if (primaryTarget > 0) {
             EvictPrimaryCandidates(mediaType, primaryTarget, candidateCount, threadCount, shardsPerThread, progress,
@@ -645,14 +684,17 @@ private:
         }
         const size_t nonPinEvicted = progress.evicted;
         const size_t nonPinAttempts = progress.attempted;
-        const bool pinFallback = progress.evicted < numEvictObjs && totalCount > candidateCount;
+        const bool pinFallback = progress.evicted < remainingTarget && totalCount > candidateCount;
         if (pinFallback) {
-            EvictPinnedFallback(mediaType, numEvictObjs, totalCount - candidateCount, threadCount, shardsPerThread,
+            EvictPinnedFallback(mediaType, remainingTarget, totalCount - candidateCount, threadCount, shardsPerThread,
                                 progress, action);
         }
-        MMC_LOG_INFO("Evicted " << progress.evicted << " keys from " << mediaType << ", target=" << numEvictObjs
-                                << ", nonPinCandidates=" << candidateCount << ", nonPinEvicted=" << nonPinEvicted
-                                << ", pinFallback=" << pinFallback
+        if (preferredEvictionReporter && preferredKeyProvider) {
+            preferredEvictionReporter(preferredAttempted, preferredEvicted, progress.evicted);
+        }
+        MMC_LOG_INFO("Evicted " << (preferredEvicted + progress.evicted) << " keys from " << mediaType
+                                << ", target=" << numEvictObjs << ", nonPinCandidates=" << candidateCount
+                                << ", nonPinEvicted=" << nonPinEvicted << ", pinFallback=" << pinFallback
                                 << ", fallbackAttempted=" << (progress.attempted - nonPinAttempts)
                                 << ", fallbackEvicted=" << (progress.evicted - nonPinEvicted));
     }
@@ -929,13 +971,17 @@ template class MmcMetaContainerShardedLRU<std::string_view, MmcMemObjMetaPtr>;
 template<typename Key, typename Value>
 MmcRef<MmcMetaContainer<Key, Value>>
 MmcMetaContainerFactory<Key, Value>::Create(MetaLruType lruType, std::function<MediaType(const Value &)> getTypeFunc,
-                                            uint32_t lruShardCount)
+                                             uint32_t lruShardCount, bool fifoEvictionEnabled)
 {
     switch (lruType) {
         case MetaLruType::LRU:
-            return MmcMakeRef<MmcMetaContainerLRU<Key, Value>>(getTypeFunc).Get();
+            return MmcMakeRef<MmcMetaContainerLRU<Key, Value>>(getTypeFunc, fifoEvictionEnabled).Get();
         case MetaLruType::SHARDED_LRU:
-            return MmcMakeRef<MmcMetaContainerShardedLRU<Key, Value>>(getTypeFunc, lruShardCount).Get();
+            return MmcMakeRef<MmcMetaContainerShardedLRU<Key, Value>>(getTypeFunc, lruShardCount,
+                                                                      fifoEvictionEnabled)
+                .Get();
+        case MetaLruType::TREE:
+            return MmcMakeRef<MmcMetaContainerTree<Key, Value>>(getTypeFunc, lruShardCount).Get();
         default:
             return nullptr;
     }

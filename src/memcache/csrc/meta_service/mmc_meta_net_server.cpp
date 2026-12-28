@@ -67,6 +67,7 @@ void MetaNetServer::RegisterRequestHandlers(const NetEnginePtr &server)
         {LOCAL_META_OPCODE_REQ::ML_BATCH_QUERY_REQ, &MetaNetServer::HandleBatchQuery},
         {LOCAL_META_OPCODE_REQ::ML_BATCH_UPDATE_LEASE_REQ, &MetaNetServer::HandleBatchUpdateLease},
         {LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_REQ, &MetaNetServer::HandleBatchAlloc},
+        {LOCAL_META_OPCODE_REQ::ML_BATCH_ALLOC_WITH_PARENTS_REQ, &MetaNetServer::HandleBatchAllocWithParents},
         {LOCAL_META_OPCODE_REQ::ML_BATCH_SOFT_PIN_REQ, &MetaNetServer::HandleBatchSoftPin},
         {LOCAL_META_OPCODE_REQ::LM_PING_REQ, nullptr},
         {LOCAL_META_OPCODE_REQ::LM_META_REPLICATE_REQ, nullptr},
@@ -288,6 +289,35 @@ Result MetaNetServer::HandleBatchSoftPin(const NetContextPtr &context)
     const Result ret = metaMgrProxy->BatchSoftPin(req, resp);
     if (ret != MMC_OK)
         resp.results_.assign(req.keys_.size(), ret);
+    return context->Reply(req.msgId, resp);
+}
+
+Result MetaNetServer::HandleBatchAllocWithParents(const NetContextPtr &context)
+{
+    BatchAllocWithParentsRequest req;
+    BatchAllocResponse resp;
+
+    Result getResult = context->GetRequest<BatchAllocWithParentsRequest>(req);
+    if (getResult != MMC_OK) {
+        MMC_LOG_ERROR("Failed to get BatchAllocWithParentsRequest: " << getResult);
+        return getResult;
+    }
+
+    MMC_LOG_DEBUG("HandleBatchAllocWithParents start. caller rankId=" << req.rankId
+                                                                      << ", Keys count: " << req.keys.size()
+                                                                      << ", OperateId: " << req.operateId
+                                                                      << ", Flags: " << req.flags
+                                                                      << ", leaseTtlMs: " << req.leaseTtlMs);
+    TP_TRACE_BEGIN(TP_MMC_META_PREPARE_BATCH_ALLOC);
+    metaService_->PrepareBatchAllocationOptions(req.options, req.rankId);
+    TP_TRACE_END(TP_MMC_META_PREPARE_BATCH_ALLOC, MMC_OK);
+    auto &metaMgrProxy = metaService_->GetMetaMgrProxy();
+    TP_TRACE_BEGIN(TP_MMC_META_BATCH_ALLOC);
+    Result batchResult = metaMgrProxy->BatchAllocWithParents(req, resp);
+    TP_TRACE_END(TP_MMC_META_BATCH_ALLOC, batchResult);
+    if (batchResult != MMC_OK) {
+        MMC_LOG_ERROR("BatchAllocWithParents failed. Keys count: " << req.keys.size() << ", Error: " << batchResult);
+    }
     return context->Reply(req.msgId, resp);
 }
 

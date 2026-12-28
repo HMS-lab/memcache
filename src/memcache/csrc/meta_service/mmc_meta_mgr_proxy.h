@@ -92,6 +92,8 @@ public:
 
     Result BatchAlloc(const BatchAllocRequest &req, BatchAllocResponse &resp);
 
+    Result BatchAllocWithParents(const BatchAllocWithParentsRequest &req, BatchAllocResponse &resp);
+
     /**
      * @brief Dispatch the requested increment or decrement to the manager.
      * @param req  [in] Decoded batch soft pin request

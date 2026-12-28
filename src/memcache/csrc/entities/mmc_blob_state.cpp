@@ -71,6 +71,10 @@ StateTransTable BlobStateMachine::GetGlobalTransTable()
         {READABLE, MMC_READ_START, READABLE, LeaseAdd},     // prepare read，add <client, reqid> --> lease
         {READABLE, MMC_READ_FINISH, READABLE, LeaseRemove}, // read finish, remove <client, reqid> --> lease
         {READABLE, MMC_REMOVE_START, REMOVING, LeaseWait},  // remove blob, wait all lease timeout or no lease
+
+        // WRITE_FAIL already moved an ALLOCATED blob to REMOVING and released the writer's lease. Finalization still
+        // issues REMOVE_START before returning the address to the allocator, so make that cleanup step idempotent.
+        {REMOVING, MMC_REMOVE_START, REMOVING, nullptr},
     };
     for (size_t i = 0; i < sizeof(g_metaStateTransItemTable) / sizeof(StateTransitionItem); i++) {
         BlobStateAction action(g_metaStateTransItemTable[i].nextState, g_metaStateTransItemTable[i].function);

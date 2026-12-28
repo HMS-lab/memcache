@@ -64,6 +64,8 @@ private:
 
     Result HandleBatchAlloc(const NetContextPtr &context);
 
+    Result HandleBatchAllocWithParents(const NetContextPtr &context);
+
     /**
      * @brief Decode, delegate to the metadata proxy, expand batch errors per key and send the response.
      * @param context [in] Network context for request and response

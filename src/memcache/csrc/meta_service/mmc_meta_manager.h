@@ -41,6 +41,7 @@
 #include "mmc_meta_backup_mgr.h"
 #include "mmc_meta_net_server.h"
 #include "mmc_rank_blob_index.h"
+#include "mmc_prefix_tree_index.h"
 #include "mmc_thread_pool.h"
 #include "kv_event/mmc_kv_event_runtime.h"
 
@@ -127,6 +128,125 @@ struct MmcRankInfo {
     bool storageEnabled{false};
 };
 
+struct CapacityEvictionStats {
+    uint64_t attemptCount{0};
+    uint64_t preconditionRejectedCount{0};
+    uint64_t lockAcquiredCount{0};
+    uint64_t lockTimeoutCount{0};
+    uint64_t noCandidateCount{0};
+    uint64_t prefixAllocationSuccessCount{0};
+    uint64_t lruFallbackAttemptCount{0};
+    uint64_t lruAllocationSuccessCount{0};
+    uint64_t exhaustedFailureCount{0};
+    uint64_t allocationRetryCount{0};
+    uint64_t allocationRetrySuccessCount{0};
+    uint64_t prefixCandidatePopCount{0};
+    uint64_t prefixHeapInspectionCount{0};
+    uint64_t prefixCandidateInvalidCount{0};
+    uint64_t prefixCandidateRequeueCount{0};
+    uint64_t prefixReleaseAttemptCount{0};
+    uint64_t prefixReleaseSuccessCount{0};
+    uint64_t lruReleaseAttemptCount{0};
+    uint64_t lruReleaseSuccessCount{0};
+    uint64_t missingKeyCount{0};
+    uint64_t rankMediaMismatchCount{0};
+    uint64_t activeWriteLeaseCount{0};
+    uint64_t activeReadLeaseCount{0};
+    uint64_t blobReleaseFailureCount{0};
+    uint64_t successfulReleaseCount{0};
+    uint64_t otherErrorCount{0};
+    uint64_t totalDurationUs{0};
+    uint64_t prefixDurationUs{0};
+    uint64_t lruDurationUs{0};
+    uint64_t heapPopDurationUs{0};
+    uint64_t candidateValidationDurationUs{0};
+    uint64_t candidateRequeueDurationUs{0};
+    uint64_t forceReleaseDurationUs{0};
+    uint64_t evictLockWaitDurationUs{0};
+    uint64_t evictLockHoldDurationUs{0};
+    uint64_t forceReleaseObjectLockWaitDurationNs{0};
+    uint64_t forceReleaseObjectLockScopeDurationNs{0};
+    uint64_t evictionCallbackCount{0};
+    uint64_t evictionCallbackDurationUs{0};
+    uint64_t evictionCallbackObjectLockWaitDurationNs{0};
+    uint64_t evictionCallbackObjectLockHoldDurationNs{0};
+    uint64_t watermarkEvictionStartedCount{0};
+    uint64_t watermarkEvictionSkippedCount{0};
+    uint64_t watermarkEvictionDurationUs{0};
+    uint64_t fragmentationEvictionStartedCount{0};
+    uint64_t fragmentationEvictionSkippedCount{0};
+    uint64_t fragmentationEvictionDurationUs{0};
+    uint64_t defragEvictionStartedCount{0};
+    uint64_t defragEvictionSkippedCount{0};
+    uint64_t defragEvictionDurationUs{0};
+};
+
+// Internal benchmark controls. These are intentionally separate from normal
+// watermark/capacity eviction so an experiment can measure candidate selection
+// on an otherwise idle, fully populated cache.
+enum class EvictionSelectionBenchmarkMode : uint8_t {
+    LRU = 0,
+    PREFIX_LEAF = 1,
+};
+
+struct EvictionSelectionBenchmarkOptions {
+    MediaType media{MEDIA_DRAM};
+    uint64_t targetBytes{0};
+    size_t targetKeyCount{0};
+    EvictionSelectionBenchmarkMode mode{EvictionSelectionBenchmarkMode::LRU};
+};
+
+struct EvictionSelectionBenchmarkStats {
+    uint64_t initialResidentBytes{0};
+    uint64_t targetBytes{0};
+    uint64_t releasedBytes{0};
+    uint64_t totalWallTimeUs{0};
+    // candidateSelectionDurationUs contains the prefix/LRU selection work.
+    // The more specific selection timers below are nested subsets and must not
+    // be added to it.
+    uint64_t candidateSelectionDurationUs{0};
+    uint64_t lruCandidateEnumerationDurationUs{0};
+    uint64_t prefixHeapOperationDurationUs{0};
+    uint64_t candidateValidationDurationUs{0};
+    uint64_t candidateRequeueDurationUs{0};
+    uint64_t evictionCallbackDurationUs{0};
+    // Normal eviction schedules final blob release asynchronously. This is the
+    // time spent waiting for the allocator to observe those releases.
+    uint64_t asyncReleaseWaitDurationUs{0};
+    // This controlled benchmark uses normal eviction callbacks, not the
+    // synchronous capacity-recovery ForceReleaseKey path.
+    uint64_t forceReleaseDurationUs{0};
+    bool forceReleaseApplicable{false};
+    uint64_t evictLockWaitDurationUs{0};
+    uint64_t evictLockHoldDurationUs{0};
+    uint64_t prefixShardLockWaitDurationNs{0};
+    uint64_t prefixShardLockHoldDurationNs{0};
+    uint64_t prefixHeapLockWaitDurationNs{0};
+    uint64_t prefixHeapLockHoldDurationNs{0};
+    uint64_t callbackObjectLockWaitDurationNs{0};
+    uint64_t callbackObjectLockHoldDurationNs{0};
+    uint64_t keysAttempted{0};
+    uint64_t keysReleased{0};
+    uint64_t blobsReleased{0};
+    uint64_t failedReleases{0};
+    uint64_t lruFallbacks{0};
+    uint64_t heapPushes{0};
+    uint64_t heapPops{0};
+    uint64_t staleHeapPops{0};
+    uint64_t candidateValidations{0};
+    uint64_t candidateRequeues{0};
+    bool targetReached{false};
+};
+
+struct EvictionSelectionBenchmarkCacheState {
+    uint64_t keyCount{0};
+    uint64_t residentBytes{0};
+    uint64_t readableBlobCount{0};
+    uint64_t allocatedBlobCount{0};
+    uint64_t activeLeaseCount{0};
+    uint64_t outstandingWriteLeaseCount{0};
+};
+
 struct MmcMemMetaDesc {
     uint8_t priority_{0};
     uint8_t numBlobs_{0};
@@ -196,6 +316,15 @@ struct MmcMemMetaDesc {
 
 struct MmcMetaExtConfig {
     bool prefetchEnabled = false;
+    // Disabled by default: LRU modes use no prefix helper until explicitly enabled. Tree-only mode rejects this flag.
+    bool prefixEvictionEnabled = false;
+    // Disabled by default: ordinary candidate ordering remains access-based LRU unless FIFO is explicitly enabled.
+    // Tree-only mode rejects this flag.
+    bool fifoEvictionEnabled = false;
+    // Benchmark-only switch for configuration D. It maintains PrefixTreeIndex
+    // lifecycle metadata but leaves normal eviction on the standard LRU path.
+    // It is not wired to production configuration.
+    bool prefixIndexMaintenanceEnabled = false;
     uint64_t pendingWaitTimeoutMs = 300U;
     // kv_event configuration is built by MetaService from meta configuration and entered after manager no longer relies on mmc_meta_service_config_t.
     kv_event::KvEventConfig kvEventConfig{};
@@ -473,6 +602,25 @@ public:
      */
     Result UpdateState(const std::string &key, const MmcLocation &loc, const BlobActionResult &actRet,
                        uint64_t operateId);
+
+    // Parent-aware allocation invokes this only after the real allocation has succeeded. In legacy prefix-helper mode
+    // the relation is best-effort metadata; in tree-only mode it is stored by the authoritative metadata container.
+    Result RegisterPrefixPending(const std::string &key, const std::string &parentKey);
+
+    PrefixTreeIndexStats GetPrefixTreeIndexStats() const
+    {
+        return prefixTreeIndex_.GetStats();
+    }
+
+    CapacityEvictionStats GetCapacityEvictionStats() const;
+
+    // These internal methods support the in-tree eviction-selection benchmark.
+    // They do not alter production eviction policy or configuration. The
+    // controlled path is single-flight and must be invoked only when the caller
+    // has stopped ordinary cache traffic.
+    Result GetEvictionSelectionBenchmarkCacheState(MediaType media, EvictionSelectionBenchmarkCacheState &state);
+    Result RunEvictionSelectionBenchmark(const EvictionSelectionBenchmarkOptions &options,
+                                         EvictionSelectionBenchmarkStats &stats);
 
     // Actual Remove outcome, allowing REST and other callers to count real behavior rather than infer from request
     // flags.
@@ -986,8 +1134,8 @@ private:
     Result InitMetaContainer()
     {
         auto GetTypeFunc = [](const MmcMemObjMetaPtr &objMeta) -> MediaType { return objMeta->GetBlobType(); };
-        metaContainer_ =
-            MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(lruType_, GetTypeFunc, lruShardCount_);
+        metaContainer_ = MmcMetaContainerFactory<std::string_view, MmcMemObjMetaPtr>::Create(
+            lruType_, GetTypeFunc, lruShardCount_, extConfig_.fifoEvictionEnabled);
         MMC_ASSERT_LOG_AND_RETURN(metaContainer_ != nullptr, "metaContainer_ is nullptr", MMC_MALLOC_FAILED);
         auto IsPinnedFunc = [](const MmcMemObjMetaPtr &objMeta) -> bool {
             return objMeta != nullptr && objMeta->IsSoftPinned();
@@ -1027,6 +1175,22 @@ private:
                                           uint64_t hash, std::vector<Result> &results);
     void StoreSoftPinCacheEntryLocked(uint64_t requestId, SoftPinOp op, uint64_t hash, uint64_t ttlMs,
                                       uint32_t retryTimeoutMs, const std::vector<Result> &results, Result ret);
+
+    bool TreeEvictionEnabled() const noexcept
+    {
+        return lruType_ == MetaLruType::TREE;
+    }
+
+    bool PrefixIndexMaintenanceEnabled() const noexcept
+    {
+        return !TreeEvictionEnabled() &&
+               (extConfig_.prefixEvictionEnabled || extConfig_.prefixIndexMaintenanceEnabled);
+    }
+
+    Result PromoteOnRead(const std::string &key)
+    {
+        return TreeEvictionEnabled() ? MMC_OK : metaContainer_->Promote(key);
+    }
 
     Result ExistKeyCore(const std::string &key, MmcMemObjMetaPtr &memObj, MmcMemBlobPtr &upperBlob,
                         MmcMemBlobPtr &lowerBlob);
@@ -1107,10 +1271,12 @@ private:
 
     /* Drain support: DetachBlobs + FinalizeBlobs for one homeer, empty shell key added to emptyKeys by caller batch of flush */
     void DrainOneBlobOwner(const MmcMemObjMetaPtr &owner, const MmcBlobFilterPtr &filter, bool returnSpace,
-                           std::atomic<uint64_t> &handledBlobs, std::vector<std::string> &emptyKeys);
+                           std::atomic<uint64_t> &handledBlobs,
+                           std::vector<std::pair<std::string, MmcMemObjMetaPtr>> &emptyKeys);
 
     /* drain support: a container to write a lock to remove a shell mass of the shell meta (the term is emptied in the writing lock) */
-    void FlushEmptyMetaKeys(std::vector<std::string> &emptyKeys, std::atomic<uint64_t> &erasedKeys);
+    void FlushEmptyMetaKeys(std::vector<std::pair<std::string, MmcMemObjMetaPtr>> &emptyKeys,
+                            std::atomic<uint64_t> &erasedKeys);
 
     /**
      * @brief old full-table scan path (EraseIf), only for the background: when (rank, media) dry distributor is still held
@@ -1134,13 +1300,17 @@ private:
     /* Delete and release all blobs only if key still maps to expected in the container. */
     Result EraseAndRemoveIfMatch(const std::string &key, const MmcMemObjMetaPtr &expected);
 
+    void RemovePrefixNodeIfMatch(const std::string &key, const MmcMemObjMetaPtr &expected);
+    void TouchPrefixNode(const std::string &key);
+    void PublishPrefixTreeMetrics() const;
+
     void PushRemoveList(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
                         bool triggerSsdPreFree);
 
     // 同步执行删除列表（FreeBlobs + removed 回调）。仅在异步入队失败时兜底调用，
     // 契约：调用方必须已持有 meta->Mutex()
-    void DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
-                       bool triggerSsdPreFree);
+    Result DoRemoveBlobs(const std::string &key, const MmcMemObjMetaPtr &meta, const MmcBlobFilterPtr &filter,
+                         bool triggerSsdPreFree);
 
     // Publication of the KV event: reading locks protect the publicsher life cycle, with no interference between broadcasts;
     // Only the Shutdown writing locks in the Stop will be destroyed after all the broadcasts are out in transit.
@@ -1179,7 +1349,7 @@ private:
                                        std::unordered_set<std::string> &attemptedKeys, size_t &releasedCount,
                                        size_t &fallbackReleased, bool &pinFallback);
     void SyncContainerAfterForceRelease(const std::string &key, MediaType media, bool shouldErase,
-                                        bool hasSameMediaBlob);
+                                        bool hasSameMediaBlob, const MmcMemObjMetaPtr &objMeta);
     size_t ForceEvictForFragmentation(MediaType media, const std::vector<uint32_t> &fragmentedRanks,
                                       uint64_t wantAllocSize);
 
@@ -1189,10 +1359,21 @@ private:
      * @param media       [in] Source medium to release
      * @param targetRanks [in] Eligible replica ranks
      * @param allowPinned [in] Permit fallback to protected objects
-     * @return True only when a replica was released
+     * @return Detailed release result used by capacity-eviction diagnostics and fallback decisions.
      */
-    bool ForceReleaseKey(const std::string &key, MediaType media, const std::vector<uint32_t> &targetRanks,
-                         bool allowPinned);
+    enum class ForceReleaseResult : uint8_t {
+        SUCCESS = 0,
+        MISSING_KEY,
+        RANK_MEDIA_MISMATCH,
+        ACTIVE_WRITE_LEASE,
+        ACTIVE_READ_LEASE,
+        BLOB_RELEASE_FAILURE,
+        OTHER_ERROR,
+    };
+
+    ForceReleaseResult ForceReleaseKey(const std::string &key, MediaType media,
+                                       const std::vector<uint32_t> &targetRanks, bool allowPinned = true);
+    void RecordForceReleaseResult(ForceReleaseResult result);
 
     /**
      * @brief Verify Source, Target rank, Fetch Source rank, freeze backup and check pool level.
@@ -1375,6 +1556,13 @@ private:
                                const std::vector<uint32_t> &fragmentedRanks, Result originRet,
                                std::vector<MmcMemBlobPtr> &blobs);
 
+    // Capacity exhaustion at the lowest mounted tier cannot be recovered by asynchronous move-down eviction before
+    // the current allocation returns. Release eligible cache entries synchronously and retry this single allocation.
+    // Fragmentation and multi-tier move-down continue to use their existing paths.
+    Result AllocWithCapacityEvict(const AllocOptions &allocOpt, MediaType media,
+                                  const std::vector<uint32_t> &targetRanks, Result originRet,
+                                  std::vector<MmcMemBlobPtr> &blobs);
+
     EvictResult EvictRemoveSrc(const std::string &key, const MmcMemObjMetaPtr &objMeta,
                                const MmcBlobFilterPtr &srcFilter, MediaType dstMedium);
     EvictResult EvictRemoveSrc(const std::string &key, const MmcMemObjMetaPtr &objMeta, MediaType srcMediaType,
@@ -1385,6 +1573,11 @@ private:
                                  MediaType srcMediaType, MediaType dstMedium);
 
     Result BlobDeleteRpc(const std::string &key, const MmcMemBlobDesc &blob);
+
+    struct PrefixTreeRegistrationEntry {
+        MmcMemObjMetaPtr meta;
+        uint64_t generation{0};
+    };
 
     /**
      * @brief 为 SSD-only key 准备目标 DRAM Blob，并加入对应 rank 的回温分组
@@ -1523,6 +1716,62 @@ private:
     // Key is stored in a container with string_view pointing to MmcMemObjMeta::key_ (only one string is saved per key)
     MmcRef<MmcMetaContainer<std::string_view, MmcMemObjMetaPtr>> metaContainer_;
     MmcGlobalAllocatorPtr globalAllocator_;
+    PrefixTreeIndex prefixTreeIndex_;
+    mutable std::atomic<uint64_t> prefixTreeMetricUpdateCount_{0};
+    std::atomic<uint64_t> capacityEvictionAttemptCount_{0};
+    std::atomic<uint64_t> capacityEvictionPreconditionRejectedCount_{0};
+    std::atomic<uint64_t> capacityEvictionLockAcquiredCount_{0};
+    std::atomic<uint64_t> capacityEvictionLockTimeoutCount_{0};
+    std::atomic<uint64_t> capacityEvictionNoCandidateCount_{0};
+    std::atomic<uint64_t> capacityPrefixAllocationSuccessCount_{0};
+    std::atomic<uint64_t> capacityLruFallbackAttemptCount_{0};
+    std::atomic<uint64_t> capacityLruAllocationSuccessCount_{0};
+    std::atomic<uint64_t> capacityEvictionExhaustedFailureCount_{0};
+    std::atomic<uint64_t> capacityAllocationRetryCount_{0};
+    std::atomic<uint64_t> capacityAllocationRetrySuccessCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidatePopCount_{0};
+    std::atomic<uint64_t> capacityPrefixHeapInspectionCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidateInvalidCount_{0};
+    std::atomic<uint64_t> capacityPrefixCandidateRequeueCount_{0};
+    std::atomic<uint64_t> capacityPrefixReleaseAttemptCount_{0};
+    std::atomic<uint64_t> capacityPrefixReleaseSuccessCount_{0};
+    std::atomic<uint64_t> capacityLruReleaseAttemptCount_{0};
+    std::atomic<uint64_t> capacityLruReleaseSuccessCount_{0};
+    std::atomic<uint64_t> forceReleaseMissingKeyCount_{0};
+    std::atomic<uint64_t> forceReleaseRankMediaMismatchCount_{0};
+    std::atomic<uint64_t> forceReleaseActiveWriteLeaseCount_{0};
+    std::atomic<uint64_t> forceReleaseActiveReadLeaseCount_{0};
+    std::atomic<uint64_t> forceReleaseBlobFailureCount_{0};
+    std::atomic<uint64_t> forceReleaseSuccessCount_{0};
+    std::atomic<uint64_t> forceReleaseOtherErrorCount_{0};
+    std::atomic<uint64_t> capacityEvictionTotalDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictionPrefixDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictionLruDurationUs_{0};
+    std::atomic<uint64_t> capacityHeapPopDurationUs_{0};
+    std::atomic<uint64_t> capacityCandidateValidationDurationUs_{0};
+    std::atomic<uint64_t> capacityCandidateRequeueDurationUs_{0};
+    std::atomic<uint64_t> capacityForceReleaseDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictLockWaitDurationUs_{0};
+    std::atomic<uint64_t> capacityEvictLockHoldDurationUs_{0};
+    std::atomic<uint64_t> forceReleaseObjectLockWaitDurationNs_{0};
+    std::atomic<uint64_t> forceReleaseObjectLockScopeDurationNs_{0};
+    std::atomic<uint64_t> evictionCallbackCount_{0};
+    std::atomic<uint64_t> evictionCallbackDurationUs_{0};
+    std::atomic<uint64_t> evictionCallbackObjectLockWaitDurationNs_{0};
+    std::atomic<uint64_t> evictionCallbackObjectLockHoldDurationNs_{0};
+    std::atomic<uint64_t> watermarkEvictionStartedCount_{0};
+    std::atomic<uint64_t> watermarkEvictionSkippedCount_{0};
+    std::atomic<uint64_t> watermarkEvictionDurationUs_{0};
+    std::atomic<uint64_t> fragmentationEvictionStartedCount_{0};
+    std::atomic<uint64_t> fragmentationEvictionSkippedCount_{0};
+    std::atomic<uint64_t> fragmentationEvictionDurationUs_{0};
+    std::atomic<uint64_t> defragEvictionStartedCount_{0};
+    std::atomic<uint64_t> defragEvictionSkippedCount_{0};
+    std::atomic<uint64_t> defragEvictionDurationUs_{0};
+    // Associates the PrefixTreeIndex generation with the exact metadata object. This prevents a delayed removal for an
+    // old object from deleting a recreated key's index node.
+    mutable std::mutex prefixTreeRegistrationMutex_;
+    std::unordered_map<std::string, PrefixTreeRegistrationEntry> prefixTreeRegistrations_;
     // std::unordered_set<std::string> evictMap_;
     // ReadWriteLock evictMapLock_;
 

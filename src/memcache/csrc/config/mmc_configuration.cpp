@@ -600,6 +600,10 @@ void Configuration::RegisterEvictionConfs()
         OCK_MMC_META_LRU_SHARD_COUNT,
         VIntRange::Create(OCK_MMC_META_LRU_SHARD_COUNT.first, MIN_META_LRU_SHARD_COUNT, MAX_META_LRU_SHARD_COUNT), 0);
     AddStrConf(OCK_MMC_META_LRU_TYPE, VStrEnum::Create(OCK_MMC_META_LRU_TYPE.first, META_LRU_TYPE_ENUM_STR), 0);
+    AddBoolConf(OCK_MMC_PREFIX_EVICTION_ENABLED,
+                VStrEnum::Create(OCK_MMC_PREFIX_EVICTION_ENABLED.first, BOOL_ENUM_STR), 0);
+    AddBoolConf(OCK_MMC_FIFO_EVICTION_ENABLED,
+                VStrEnum::Create(OCK_MMC_FIFO_EVICTION_ENABLED.first, BOOL_ENUM_STR), 0);
     AddIntConf(OCK_MMC_META_NET_POOL_BASE,
                VIntRange::Create(OCK_MMC_META_NET_POOL_BASE.first, MIN_META_NET_POOL_BASE, MAX_META_NET_POOL_BASE), 0);
     AddIntConf(
@@ -1134,8 +1138,16 @@ void MetaServiceConfig::ReadMetaCacheOptions(mmc_meta_service_config_t &config)
     config.pendingWaitTimeoutMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_PENDING_WAIT_TIMEOUT_MS));
     config.leaseTtlMs = static_cast<uint64_t>(GetInt(ConfConstant::OCK_MMC_META_LEASE_TTL_MS));
     config.lruShardCount = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_LRU_SHARD_COUNT));
-    config.lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE) == "sharded_lru" ? MMC_META_LRU_TYPE_SHARDED_LRU
-                                                                                     : MMC_META_LRU_TYPE_LRU;
+    const std::string lruType = GetString(ConfConstant::OCK_MMC_META_LRU_TYPE);
+    if (lruType == "tree") {
+        config.lruType = MMC_META_LRU_TYPE_TREE;
+    } else if (lruType == "sharded_lru") {
+        config.lruType = MMC_META_LRU_TYPE_SHARDED_LRU;
+    } else {
+        config.lruType = MMC_META_LRU_TYPE_LRU;
+    }
+    config.prefixEvictionEnabled = GetBool(ConfConstant::OCK_MMC_PREFIX_EVICTION_ENABLED);
+    config.fifoEvictionEnabled = GetBool(ConfConstant::OCK_MMC_FIFO_EVICTION_ENABLED);
     config.netPoolBase = static_cast<uint32_t>(GetInt(ConfConstant::OCK_MMC_META_NET_POOL_BASE));
     config.worldSize = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_LOCAL_SERVICE_WORLD_SIZE));
     config.evictYieldInterval = static_cast<uint32_t>(GetInt(ConfConstant::OKC_MMC_EVICT_YIELD_INTERVAL));
