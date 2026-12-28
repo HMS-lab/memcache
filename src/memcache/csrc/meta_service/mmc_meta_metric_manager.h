@@ -243,6 +243,7 @@ struct MmcMetaMetricSnapshot {
     uint64_t unmountFailureCount{0};
     // internal global counters
     uint64_t evictCount{0};              // total eviction operations
+    uint64_t leaseWaitTimeoutCount{0};   // removals that waited until an active lease timed out
     uint64_t rewarmCount{0};             // total rewarm operations (SSD->DRAM)
     uint64_t rewarmFailCount{0};         // failed rewarm operations
     uint64_t getHitDramCount{0};         // Get requests served from DRAM
@@ -254,7 +255,15 @@ struct MmcMetaMetricSnapshot {
     uint64_t asyncFlushBlobAdded{0};     // SSD blobs successfully registered via async flush callback
     uint64_t asyncFlushBlobBytes{0};     // total bytes flushed via async flush
     uint64_t localFirstFallbackCount{0}; // times ALLOC_LOCAL_FIRST fell back to ALLOC_RANDOM because the
-                                         // target backendId had no free blob or its ranks went offline
+                                          // target backendId had no free blob or its ranks went offline
+    uint64_t prefixTreeNodeCount{0};
+    uint64_t prefixTreeOrphanCount{0};
+    uint64_t prefixTreeParentConflictCount{0};
+    uint64_t prefixTreeStaleHeapPopCount{0};
+    uint64_t prefixTreeLeafCandidateCount{0};
+    uint64_t prefixEvictionAttemptCount{0};
+    uint64_t prefixEvictionSuccessCount{0};
+    uint64_t prefixEvictionLruFallbackCount{0};
 
     // per-rank internal counters: key = rank ID, value = counter value
     // Only populated when MMC_ENABLE_PER_RANK_METRICS is enabled.
@@ -300,6 +309,10 @@ public:
     void IncrementEvictCounter()
     {
         evictCounter_++;
+    }
+    void IncrementLeaseWaitTimeoutCounter()
+    {
+        leaseWaitTimeoutCounter_++;
     }
     void IncrementLocalFirstFallbackCounter()
     {
@@ -405,6 +418,27 @@ public:
     void SetKeyCount(const size_t count)
     {
         keyCountGauge_ = static_cast<int64_t>(count);
+    }
+    void SetPrefixTreeStats(size_t nodeCount, size_t orphanCount, uint64_t parentConflictCount,
+                            uint64_t staleHeapPopCount, uint64_t leafCandidateCount)
+    {
+        prefixTreeNodeGauge_ = static_cast<int64_t>(nodeCount);
+        prefixTreeOrphanGauge_ = static_cast<int64_t>(orphanCount);
+        prefixTreeParentConflictGauge_ = static_cast<int64_t>(parentConflictCount);
+        prefixTreeStaleHeapPopGauge_ = static_cast<int64_t>(staleHeapPopCount);
+        prefixTreeLeafCandidateGauge_ = static_cast<int64_t>(leafCandidateCount);
+    }
+    void IncrementPrefixEvictionAttemptCounter(uint64_t count)
+    {
+        prefixEvictionAttemptCounter_ += static_cast<int64_t>(count);
+    }
+    void IncrementPrefixEvictionSuccessCounter(uint64_t count)
+    {
+        prefixEvictionSuccessCounter_ += static_cast<int64_t>(count);
+    }
+    void IncrementPrefixEvictionLruFallbackCounter(uint64_t count)
+    {
+        prefixEvictionLruFallbackCounter_ += static_cast<int64_t>(count);
     }
 
 public:
@@ -545,6 +579,8 @@ private:
                                                                    "Total number of Unmount failures"};
     prometheus::simpleapi::counter_metric_t evictCounter_{"memcache_evict_operations_total",
                                                           "Total number of eviction operations"};
+    prometheus::simpleapi::counter_metric_t leaseWaitTimeoutCounter_{
+        "memcache_lease_wait_timeouts_total", "Total number of removals that waited until a lease timed out"};
     prometheus::simpleapi::counter_metric_t rewarmCounter_{"memcache_rewarm_total",
                                                            "Total number of SSD->DRAM rewarm operations"};
     prometheus::simpleapi::counter_metric_t rewarmFailCounter_{"memcache_rewarm_failed_total",
@@ -560,6 +596,22 @@ private:
     prometheus::simpleapi::gauge_metric_t rewarmBytesCurrentGauge_{"memcache_rewarm_bytes_current",
                                                                    "Current bytes occupied by rewarmed data"};
     prometheus::simpleapi::gauge_metric_t keyCountGauge_{"memcache_stored_keys", "Current number of stored keys"};
+    prometheus::simpleapi::gauge_metric_t prefixTreeNodeGauge_{"memcache_prefix_tree_nodes",
+                                                               "Current number of prefix-tree nodes"};
+    prometheus::simpleapi::gauge_metric_t prefixTreeOrphanGauge_{"memcache_prefix_tree_orphans",
+                                                                 "Current number of prefix-tree orphan nodes"};
+    prometheus::simpleapi::gauge_metric_t prefixTreeParentConflictGauge_{
+        "memcache_prefix_tree_parent_conflicts", "Observed prefix-tree parent conflicts"};
+    prometheus::simpleapi::gauge_metric_t prefixTreeStaleHeapPopGauge_{
+        "memcache_prefix_tree_stale_heap_pops", "Discarded stale prefix-tree heap entries"};
+    prometheus::simpleapi::gauge_metric_t prefixTreeLeafCandidateGauge_{
+        "memcache_prefix_tree_leaf_candidates", "Returned prefix-tree leaf candidates"};
+    prometheus::simpleapi::counter_metric_t prefixEvictionAttemptCounter_{
+        "memcache_prefix_eviction_attempts_total", "Prefix eviction candidate attempts"};
+    prometheus::simpleapi::counter_metric_t prefixEvictionSuccessCounter_{
+        "memcache_prefix_eviction_success_total", "Successful prefix-selected evictions"};
+    prometheus::simpleapi::counter_metric_t prefixEvictionLruFallbackCounter_{
+        "memcache_prefix_eviction_lru_fallback_total", "Eviction slots completed through the ordinary LRU/FIFO policy"};
 
     // per-rank counters (ranked)
     RankedOpMetrics rankedAlloc_;

@@ -1,0 +1,42 @@
+# python3 runner.py --config config.trace.16clients.example.yml
+bench:
+  candidate:
+    cwd: ../..
+    binary: ./build/example/meta_service_bench/bench_meta_service
+  rerun: 1
+
+iterations:
+  isolated_clients:
+    processes: 16
+    capacity_mb: 131072 # 128 GiB per rank, 2 TiB of mock L3 capacity in total
+    log_file: trace-replay-16clients.log
+    metrics_interval_ms: 1000
+    completion_mode: wait
+    meta_numa: null
+    worker_numa: null
+    numa_mem: none
+    workload:
+      mode: reply-traces
+      warmup_traces: 0 # Extra sessions per client before measurement, with separate keys
+      traces_file: /home/chen_baihua/ai_traces/semianalysis-infrencex-052726-256k.jsonl
+      share_prefixes: false
+      max_active_traces: 10 # Per client
+      shuffle_seed: 0
+      max_idle_gap_ms: 5000
+      batch_size: 128
+      read_delay_ms: 500
+      write_delay_ms: 500
+      # Use the Qwen3.6-35B-A3B full-attention KV footprint as a proxy for each label.
+      models:
+        claude-opus-4-7:
+          model_type: GQA
+          kv_bytes_per_token: 20480
+        claude-opus-4-6:
+          model_type: GQA
+          kv_bytes_per_token: 20480
+        claude-haiku-4-5-20251001:
+          model_type: GQA
+          kv_bytes_per_token: 20480
+        claude-sonnet-4-6:
+          model_type: GQA
+          kv_bytes_per_token: 20480

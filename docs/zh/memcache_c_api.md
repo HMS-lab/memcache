@@ -505,7 +505,7 @@ Delete multiple keys in order. The server processes each key separately; the bat
 - `remove_results`: Non-NULL output array recording each result (`0` for success, a negative error code for failure).
 - `flags`: Deletion flags; default `0`, with the same meaning as `mmcc_remove`. Unknown bits return `MMC_INVALID_PARAM` for each key on the server:
   - `0`: Remove index entries immediately; release underlying memory and registered SSD replicas asynchronously (wait for active leases to be released or expire).
-  - `MMC_REMOVE_FLAG_LAZY` (`1`): Lazy deletion (priority eviction; access clears the mark; SSD-only keys use default deletion; see `mmcc_remove`).
+  - `MMC_REMOVE_FLAG_LAZY` (`1`): Lazy deletion (priority eviction; access clears the mark in LRU/FIFO modes; SSD-only keys use default deletion; see `mmcc_remove`). Tree mode intentionally performs no read-side maintenance, so the mark remains until the node becomes a medium-local leaf and is evicted.
   - `MMC_REMOVE_FLAG_KEEP_SSD` (`2`) immediately releases memory and keeps SSD replicas. Without SSD it performs default deletion.
   - `MMC_REMOVE_FLAG_LAZY | MMC_REMOVE_FLAG_KEEP_SSD` (`3`) behaves like `MMC_REMOVE_FLAG_LAZY` for memory objects. `KEEP_SSD` affects only immediate removal such as SSD-only fallback, preserving normal eviction.
 
@@ -617,6 +617,32 @@ int32_t mmcc_batch_put(const char **keys, uint32_t keys_count, const mmc_buffer 
 
 - `0`：成功
 - 其他：失败
+
+#### mmcc_batch_put_with_parents
+
+```c++
+int32_t mmcc_batch_put_with_parents(const char **keys, const char **parents, uint32_t keysCount,
+                                   uint32_t parentsCount, const mmc_buffer *bufs, mmc_put_options &options,
+                                   uint32_t flags, int *results);
+```
+
+**Function**
+
+Same write behavior as `mmcc_batch_put`, with validated parent paths forwarded through the client to MetaService.
+Parent-child relationships are not applied yet.
+
+**parameter**
+
+- `keys`: Flat array of unique keys, grouped into consecutive equal-length paths.
+- `parents`: Non-empty parent-key array, one parent per path. An empty string denotes a root path. For
+  `keys=[A,B,C,D,E,F]` and `parents=[X,Y]`, the paths are `X -> A -> B -> C` and `Y -> D -> E -> F`.
+- `keysCount` must be divisible by `parentsCount`. A non-empty parent must not also occur in `keys`.
+- `keysCount`, `parentsCount`: Number of elements in `keys` and `parents`, respectively.
+- `bufs`, `options`, `flags`, `results`: Same meaning as in `mmcc_batch_put`.
+
+**return value**
+
+Same return codes and per-key results as `mmcc_batch_put`.
 
 #### mmcc_batch_get
 
@@ -755,6 +781,9 @@ Copy configuration structure with the following fields:
 - `metricsTlsConfig`：metrics HTTP 服务的 mTLS 配置。
 - `enableMaxValueMode`：是否启用max-value分配模式（分配时padding到全局最大对齐值），全网统一，由MetaService统一管理；仅在BmRegister注册时生效，不可动态热更。
 - `netPoolBase`：MetaService网络异步线程池线程数，有效范围[4, 256]，默认16；`0`表示使用默认值，MetaService重启后生效。
+- `lruType`：元数据淘汰容器类型；`0`为LRU，`1`为分片LRU，`2`为仅使用介质局部叶节点的树淘汰。树模式不维护读访问顺序，且不能与前缀辅助淘汰或FIFO组合。
+- `lruShardCount`：分片LRU或树容器的分片数，必须为[1, 1024]内的2次幂。
+- `fifoEvictionEnabled`：是否使用按进入当前介质时间排序的FIFO替代访问顺序LRU；默认关闭，仅在MetaService启动时生效。
 
 ### mmc_local_service_config_t
 

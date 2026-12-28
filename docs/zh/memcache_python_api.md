@@ -68,6 +68,9 @@ Create and manage metadata service startup configurations.
 | evict_threshold_high | int | 90 | evict high water mark percentage |
 | evict_threshold_low | int | 80 | evict low water level percentage |
 | evict_check_interval_seconds | int | 5 | Periodic eviction check interval, in seconds; when set to 0, periodic checking is disabled; in HA mode, only the elected Master performs periodic checking, Standby and nodes with unknown roles do not perform |
+| lru_type | int | 1 | Metadata eviction container: `0` LRU, `1` sharded LRU, or `2` medium-local tree leaves. Tree mode does not maintain read recency and cannot be combined with prefix or FIFO eviction. |
+| lru_shard_count | int | 16 | Shard count for sharded LRU or tree mode; must be a power of two in [1, 1024]. |
+| fifo_eviction_enabled | bool | false | Use insertion-order FIFO instead of access-order LRU for ordinary eviction; takes effect after MetaService restarts. |
 | net_pool_base | int | 16 | Number of threads in the MetaService asynchronous network thread pool; range [4, 256]. Takes effect after MetaService restarts. |
 | ubs_io_enable | bool | false | Whether to enable UBS_IO |
 | tls_enable | bool | false | Whether to enable TLS for metaservice |
@@ -443,6 +446,32 @@ Result list, each element represents the result of the corresponding write opera
 
 - `0`: Success
 - Other: Error
+
+#### batch_put_from_with_parents
+
+```python
+result = store.batch_put_from_with_parents(
+    keys, parents, buffer_ptrs, sizes, direct=memcache_hybrid.H2G, replicateConfig=defaultConfig
+)
+```
+
+**Function**
+
+Write data in batches exactly as `batch_put_from`, with a validated parent-key list as the second argument.
+Parent-child metadata is not applied yet. Allocation, copying, default arguments, and return values otherwise match
+`batch_put_from`.
+
+**parameter**
+
+- `keys`: Flat list of unique keys, grouped into consecutive equal-length paths.
+- `parents`: Non-empty parent-key list, one parent for each path. An empty string denotes a root path. For
+  `keys=[A,B,C,D,E,F]` and `parents=[X,Y]`, the paths are `X -> A -> B -> C` and `Y -> D -> E -> F`.
+- `len(keys)` must be divisible by `len(parents)`. A non-empty parent must not also occur in `keys`.
+- `buffer_ptrs`, `sizes`, `direct`, `replicateConfig`: Same meaning and defaults as in `batch_put_from`.
+
+**return value**
+
+One result per key, in input order, exactly as in `batch_put_from`.
 
 #### put_from_layers
 

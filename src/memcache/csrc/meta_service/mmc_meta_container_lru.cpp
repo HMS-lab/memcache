@@ -63,7 +63,9 @@ public:
     using typename MmcMetaContainer<Key, Value>::OwnedKey;
     using typename MmcMetaContainer<Key, Value>::PromoteEntry;
 
-    explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc) : getTypeFunc_(getTypeFunc)
+    explicit MmcMetaContainerLRU(std::function<MediaType(const Value &)> getTypeFunc,
+                                 bool fifoEvictionEnabled = false)
+        : getTypeFunc_(getTypeFunc), fifoEvictionEnabled_(fifoEvictionEnabled)
     {
         expireCursor_.store(pinnedList_.Sentinel(), std::memory_order_relaxed);
         for (size_t i = 0; i < static_cast<size_t>(MEDIA_NONE); ++i) {
@@ -148,6 +150,7 @@ private:
     MmcReadWriteLock metaLock_;
     std::function<MediaType(const Value &)> getTypeFunc_;
     std::function<bool(const Value &)> isPinnedFunc_;
+    const bool fifoEvictionEnabled_;
     // All ShardedLRU template instances share one global, monotonically increasing access sequence.
     // Allocate from 1; reserve 0 for kLazyDemotedAccessSequence to avoid collision with normal access sequences.
     inline static std::atomic<uint64_t> nextAccessSequence_{1};
@@ -645,7 +648,11 @@ public:
             MMC_LOG_ERROR("Promote: Key " << key << " not found in MmcMetaContainer. ErrCode: " << MMC_UNMATCHED_KEY);
             return MMC_UNMATCHED_KEY;
         }
-        UpdateLRU(iter->first, iter->second);
+        if (fifoEvictionEnabled_) {
+            UpdateFifo(iter->first, iter->second);
+        } else {
+            UpdateLRU(iter->first, iter->second);
+        }
         return MMC_OK;
     }
 
@@ -672,7 +679,11 @@ public:
                 if (!lruGuard) {
                     lruGuard.emplace(lruLock_);
                 }
-                UpdateLRULocked(iter->first, iter->second);
+                if (fifoEvictionEnabled_) {
+                    UpdateFifoLed(iter->first, iter->second);
+                } else {
+                    UpdateLRULocked(iter->first, iter->second);
+                }
             }
         }
     }
@@ -900,7 +911,11 @@ public:
         const bool pinned = IsValuePinned(iter->second.value_);
         SyncPinned(iter->second, pinned);
         if (updateRet == MMC_OK && promoteLru) {
-            UpdateLRULocked(key, iter->second, false);
+            if (fifoEvictionEnabled_) {
+                UpdateFifoLed(key, iter->second, false);
+            } else {
+                UpdateLRULocked(key, iter->second, false);
+            }
         } else if (inMemoryLru) {
             SyncNonPinnedInMemory(iter->second, pinned);
         }
@@ -1021,6 +1036,41 @@ private:
     }
 
 public:
+    size_t EvictPreferredCandidates(const std::vector<Key> &keys,
+                                    std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
+                                    MediaType mediaType, uint32_t yieldInterval = 0,
+                                    uint32_t yieldDurationUs = 0) override
+    {
+        if (mediaType >= MEDIA_NONE || mediaType == MEDIA_SSD) {
+            return 0;
+        }
+        size_t evicted = 0;
+        size_t attempted = 0;
+        for (const auto &key : keys) {
+            EvictionCandidate candidate{OwnedKey(key), 0U, false};
+            {
+                MmcReadGuard metaGuard(metaLock_);
+                auto mapIter = metaMap_.find(key);
+                if (mapIter == metaMap_.end() || IsValuePinned(mapIter->second.value_)) {
+                    continue;
+                }
+                MmcReadGuard lruGuard(lruLock_);
+                if (mapIter->second.mediaType_ != mediaType || !mapIter->second.MainLinkTag::IsLinked()) {
+                    continue;
+                }
+                candidate.accessSequence = mapIter->second.accessSequence_;
+            }
+            ++attempted;
+            if (EvictCandidate(candidate, moveFunc, mediaType) != EvictResult::FAIL) {
+                ++evicted;
+            }
+            if (yieldInterval > 0U && yieldDurationUs > 0U && attempted % yieldInterval == 0U) {
+                std::this_thread::sleep_for(std::chrono::microseconds(yieldDurationUs));
+            }
+        }
+        return evicted;
+    }
+
     bool EvictOneLeastRecentlyUsed(std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
                                    const MediaType mediaType)
     {
@@ -1298,10 +1348,12 @@ public:
     }
 
     void MultiLevelElimination(const std::vector<std::pair<uint16_t, uint16_t>> &evictWatermarks,
-                               const std::vector<MediaType> &needEvictList,
-                               const std::vector<uint16_t> &nowMemoryThresholds,
-                               std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
-                               uint32_t yieldInterval = 0, uint32_t yieldDurationUs = 0) override
+                                const std::vector<MediaType> &needEvictList,
+                                const std::vector<uint16_t> &nowMemoryThresholds,
+                                std::function<EvictResult(const Key &, const Value &, MediaType)> moveFunc,
+                                uint32_t yieldInterval = 0, uint32_t yieldDurationUs = 0,
+                                std::function<std::vector<Key>(MediaType, size_t)> preferredKeyProvider = {},
+                                std::function<void(size_t, size_t, size_t)> preferredEvictionReporter = {}) override
     {
         for (size_t i = 0; i < needEvictList.size(); ++i) {
             auto mediaType = needEvictList[i];
@@ -1317,7 +1369,8 @@ public:
                                                             << ", current=" << nowThreshold);
                 continue;
             }
-            EvictSingleMedia(mediaType, high, low, nowThreshold, moveFunc, yieldInterval, yieldDurationUs);
+            EvictSingleMedia(mediaType, high, low, nowThreshold, moveFunc, yieldInterval, yieldDurationUs,
+                             preferredKeyProvider, preferredEvictionReporter);
         }
     }
 
@@ -1355,7 +1408,9 @@ private:
 
     void EvictSingleMedia(MediaType mediaType, uint16_t high, uint16_t low, uint16_t nowThreshold,
                           const std::function<EvictResult(const Key &, const Value &, MediaType)> &moveFunc,
-                          uint32_t yieldInterval, uint32_t yieldDurationUs)
+                          uint32_t yieldInterval, uint32_t yieldDurationUs,
+                          const std::function<std::vector<Key>(MediaType, size_t)> &preferredKeyProvider,
+                          const std::function<void(size_t, size_t, size_t)> &preferredEvictionReporter)
     {
         lruLock_.LockRead();
         const size_t oriNum = lruLists_[mediaType].Size();
@@ -1365,26 +1420,42 @@ private:
         const size_t numEvictObjs =
             std::max(std::min(oriNum * (nowThreshold - low) / high, oriNum), static_cast<size_t>(1));
 
-        size_t evicted = 0;
+        size_t preferredAttempted = 0;
+        size_t preferredEvicted = 0;
+        if (preferredKeyProvider) {
+            const auto preferredKeys = preferredKeyProvider(mediaType, numEvictObjs);
+            preferredAttempted = preferredKeys.size();
+            preferredEvicted = EvictPreferredCandidates(preferredKeys, moveFunc, mediaType, yieldInterval,
+                                                         yieldDurationUs);
+        }
+        size_t evicted = preferredEvicted;
         size_t attempted = 0;
-        const size_t windowLimit = EvictionWindowLimit(numEvictObjs);
-        std::vector<EvictionCandidate> ordinary;
-        CollectEvictionCandidates(mediaType, std::numeric_limits<uint64_t>::max(), true, ordinary, false, {},
-                                  windowLimit);
-        EvictCandidateBatch(ordinary, numEvictObjs, moveFunc, mediaType, yieldInterval, yieldDurationUs, evicted,
-                            attempted);
-        const size_t nonPinEvicted = evicted;
-        const size_t nonPinAttempts = attempted;
-        const bool pinFallback = evicted < numEvictObjs;
-        if (pinFallback) {
-            const size_t fbLimit = EvictionWindowLimit(numEvictObjs - evicted);
-            std::vector<EvictionCandidate> pinned;
-            CollectEvictionCandidates(mediaType, std::numeric_limits<uint64_t>::max(), true, pinned, true, {}, fbLimit,
-                                      true);
-            std::stable_partition(pinned.begin(), pinned.end(),
-                                  [](const auto &candidate) { return !candidate.allowPinned; });
-            EvictCandidateBatch(pinned, numEvictObjs, moveFunc, mediaType, yieldInterval, yieldDurationUs, evicted,
+        size_t nonPinEvicted = 0;
+        size_t nonPinAttempts = 0;
+        bool pinFallback = false;
+        if (evicted < numEvictObjs) {
+            const size_t windowLimit = EvictionWindowLimit(numEvictObjs - evicted);
+            std::vector<EvictionCandidate> ordinary;
+            CollectEvictionCandidates(mediaType, std::numeric_limits<uint64_t>::max(), true, ordinary, false, {},
+                                      windowLimit);
+            EvictCandidateBatch(ordinary, numEvictObjs, moveFunc, mediaType, yieldInterval, yieldDurationUs, evicted,
                                 attempted);
+            nonPinEvicted = evicted;
+            nonPinAttempts = attempted;
+            pinFallback = evicted < numEvictObjs;
+            if (pinFallback) {
+                const size_t fbLimit = EvictionWindowLimit(numEvictObjs - evicted);
+                std::vector<EvictionCandidate> pinned;
+                CollectEvictionCandidates(mediaType, std::numeric_limits<uint64_t>::max(), true, pinned, true, {},
+                                          fbLimit, true);
+                std::stable_partition(pinned.begin(), pinned.end(),
+                                      [](const auto &candidate) { return !candidate.allowPinned; });
+                EvictCandidateBatch(pinned, numEvictObjs, moveFunc, mediaType, yieldInterval, yieldDurationUs,
+                                    evicted, attempted);
+            }
+        }
+        if (preferredEvictionReporter && preferredKeyProvider) {
+            preferredEvictionReporter(preferredAttempted, preferredEvicted, evicted - preferredEvicted);
         }
         MMC_LOG_INFO("Evicted " << evicted << " keys from " << mediaType << ". Number of keys: " << oriNum
                                 << ", target=" << numEvictObjs << ", nonPinCandidates=" << nonPinCandidates
@@ -1393,7 +1464,6 @@ private:
                                 << ", fallbackEvicted=" << (evicted - nonPinEvicted));
     }
 
-public:
     /**
      * @brief 与 EvictOneLeastRecentlyUsed 同构，但按指定 key 列表逐个释放（非 LRU 尾部）。
      */
@@ -1430,6 +1500,46 @@ public:
     }
 
 private:
+    void UpdateFifo(const Key &key, ValueLruItem &lruItem)
+    {
+        MmcWriteGuard lockGuard(lruLock_);
+        UpdateFifoLed(key, lruItem);
+    }
+
+    void UpdateFifoLed(const Key &key, ValueLruItem &lruItem, bool touch = true)
+    {
+        TouchSoftPinLocked(lruItem, touch);
+        if (lruItem.mediaType_ == MEDIA_NONE) {
+            MMC_LOG_DEBUG("Skipped FIFO access for key=" << key << ", mediaType is NONE (key in transition)");
+            return;
+        }
+        if (!lruItem.lazy_) {
+            return;
+        }
+        const auto type = lruItem.mediaType_;
+        UnlinkMemoryLru(lruItem);
+        lruItem.mediaType_ = type;
+        lruItem.lazy_ = false;
+        lruItem.accessSequence_ = NextAccessSequence();
+        lruLists_[type].PushFront(static_cast<MainLinkTag *>(&lruItem));
+        if (!IsValuePinned(lruItem.value_)) {
+            nonPinnedLruLists_[type].PushFront(static_cast<NonPinnedLinkTag *>(&lruItem));
+        }
+    }
+
+    void TouchSoftPinLocked(ValueLruItem &lruItem, bool touch)
+    {
+        if constexpr (std::is_same_v<Value, MmcMemObjMetaPtr>) {
+            const auto &value = lruItem.value_;
+            if (touch && value != nullptr && value->SoftPinExpireAtMs() != 0) {
+                const auto nowMs = SoftPinNowMs();
+                if (!ClearExpiredPinLocked(lruItem, nowMs)) {
+                    value->TouchSoftPin(nowMs);
+                }
+            }
+        }
+    }
+
     void UpdateLRU(const Key &key, ValueLruItem &lruItem)
     {
         MmcWriteGuard lockGuard(lruLock_);
@@ -1444,15 +1554,7 @@ private:
      */
     void UpdateLRULocked(const Key &key, ValueLruItem &lruItem, bool touch = true)
     {
-        if constexpr (std::is_same_v<Value, MmcMemObjMetaPtr>) {
-            const auto &value = lruItem.value_;
-            if (touch && value != nullptr && value->SoftPinExpireAtMs() != 0) {
-                const auto nowMs = SoftPinNowMs();
-                if (!ClearExpiredPinLocked(lruItem, nowMs)) {
-                    value->TouchSoftPin(nowMs);
-                }
-            }
-        }
+        TouchSoftPinLocked(lruItem, touch);
         if (lruItem.mediaType_ == MEDIA_NONE) {
             MMC_LOG_DEBUG("Skipped promotion for key=" << key << ", mediaType is NONE (key in transition)");
             return;

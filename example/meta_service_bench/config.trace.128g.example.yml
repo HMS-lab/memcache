@@ -1,0 +1,43 @@
+# Run from this directory after building the benchmark on a compatible host.
+# python3 runner.py --config config.trace.128g.example.yml
+bench:
+  candidate:
+    cwd: ../..
+    binary: ./build/example/meta_service_bench/bench_meta_service
+  rerun: 1
+
+iterations:
+  semianalysis:
+    processes: 1
+    capacity_mb: 131072 # 128 GiB of mock L3 DRAM per rank
+    log_file: trace-replay-128g.log
+    metrics_interval_ms: 1000
+    completion_mode: wait
+    meta_numa: null
+    worker_numa: null
+    numa_mem: none
+    workload:
+      mode: reply-traces
+      warmup_traces: 0 # Extra sessions per client before measurement, with separate keys
+      traces_file: /home/chen_baihua/ai_traces/semianalysis-infrencex-052726-256k.jsonl
+      batch_size: 128 # Logical pages of 64 tokens each, up to 256 MMC keys (K and V)
+      read_delay_ms: 500
+      write_delay_ms: 500
+      max_active_traces: 10
+      max_idle_gap_ms: 5000 # null preserves gaps, 0 drops them
+      shuffle_seed: 0
+      # Model one of eight equal Qwen3-32B BF16 KV shards per trace label.
+      # K and V together use 32 KiB/token, or 2 MiB per 64-token page.
+      models:
+        claude-opus-4-7:
+          model_type: GQA
+          kv_bytes_per_token: 32768
+        claude-opus-4-6:
+          model_type: GQA
+          kv_bytes_per_token: 32768
+        claude-haiku-4-5-20251001:
+          model_type: GQA
+          kv_bytes_per_token: 32768
+        claude-sonnet-4-6:
+          model_type: GQA
+          kv_bytes_per_token: 32768
