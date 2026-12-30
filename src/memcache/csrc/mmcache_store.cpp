@@ -654,8 +654,9 @@ std::vector<int> MmcacheStore::BatchPutFromWithParents(const std::vector<std::st
     }
 
     mmc_put_options options{};
-    auto temp = CopyPutOptions(replicateConfig, options);
-    MMC_ASSERT_LOG_AND_RETURN(temp, "CopyPutOptions(replicateConfig, options) = " << temp, results);
+    PutSessionIds sessionIds;
+    auto temp = CopyPutOptions(replicateConfig, options, sessionIds, count);
+    MMC_ASSERT_LOG_AND_RETURN(temp, "CopyPutOptions(replicateConfig, options, sessionIds, count) = " << temp, results);
     TP_TRACE_BEGIN(TP_MMC_PY_BATCH_PUT);
     // ALLOC_RANDOM is the default when no allocation strategy is configured (pure random allocation).
     // If MetaService configures ock.mmc.alloc_strategy = local_first / arrange,

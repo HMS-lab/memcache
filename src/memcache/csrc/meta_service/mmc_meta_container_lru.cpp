@@ -1464,6 +1464,7 @@ private:
                                 << ", fallbackEvicted=" << (evicted - nonPinEvicted));
     }
 
+public:
     /**
      * @brief 与 EvictOneLeastRecentlyUsed 同构，但按指定 key 列表逐个释放（非 LRU 尾部）。
      */

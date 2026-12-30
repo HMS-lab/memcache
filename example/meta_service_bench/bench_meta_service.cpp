@@ -116,6 +116,9 @@ using namespace std;
 using namespace ock::mmc;
 
 namespace {
+// The benchmark helpers use the global namespace; prefix simulation is in ock::mmc::bench.
+namespace bench = ::bench;
+
 constexpr int kDefaultProcessCount = 4;
 constexpr int kDefaultThreadCount = 4;
 constexpr int kDefaultOpsPerThread = 5000;
@@ -324,9 +327,9 @@ struct BenchConfig {
     bool validatePrefixWorkload = false;
 };
 
-bench::PrefixWorkloadConfig ToPrefixWorkloadConfig(const BenchConfig &cfg)
+ock::mmc::bench::PrefixWorkloadConfig ToPrefixWorkloadConfig(const BenchConfig &cfg)
 {
-    bench::PrefixWorkloadConfig config;
+    ock::mmc::bench::PrefixWorkloadConfig config;
     config.rootCount = cfg.prefixRootCount;
     config.maxDepth = cfg.prefixDepth;
     config.fanout = cfg.prefixFanout;
@@ -1640,8 +1643,8 @@ struct PrefixRequestOutcome {
     std::array<uint64_t, kMaxPrefixDepthMetrics> partialPagesByDepth{};
 };
 
-PrefixRequestOutcome DoPrefixRequest(MetaNetClient &client, const bench::PrefixWorkload &workload,
-                                      const bench::PrefixRequest &request, uint32_t rank, uint64_t blobSize,
+PrefixRequestOutcome DoPrefixRequest(MetaNetClient &client, const ock::mmc::bench::PrefixWorkload &workload,
+                                       const ock::mmc::bench::PrefixRequest &request, uint32_t rank, uint64_t blobSize,
                                       PrefixAllocationMode allocationMode)
 {
     PrefixRequestOutcome outcome;
@@ -1700,7 +1703,7 @@ PrefixRequestOutcome DoPrefixRequest(MetaNetClient &client, const bench::PrefixW
         return outcome;
     }
 
-    const bench::PhysicalWritePlan writePlan = workload.MakeWritePlan(request, cachedPageCount);
+    const ock::mmc::bench::PhysicalWritePlan writePlan = workload.MakeWritePlan(request, cachedPageCount);
     size_t writtenComponentCount = 0;
     outcome.ret = allocationMode == PrefixAllocationMode::LEGACY
                       ? DoBatchPutLegacy(client, writePlan.keys, rank, blobSize, &writtenComponentCount)
@@ -1742,7 +1745,7 @@ void AddPrefixOutcome(ThreadStats::PrefixStats &stats, const PrefixRequestOutcom
 
 
 void RunPrefixWorker(MetaNetClient &client, const BenchConfig &cfg, ThreadStats &stats, int threadIndex,
-                     uint32_t rank, const bench::PrefixWorkload &workload)
+                     uint32_t rank, const ock::mmc::bench::PrefixWorkload &workload)
 {
     for (int operation = 0; operation < cfg.opsPerThread; ++operation) {
         const uint64_t requestId =
@@ -2978,7 +2981,7 @@ int RunClient(const BenchConfig &cfg, int clientIndex, SharedResults &shared, co
                 return 1;
             }
         } else if (cfg.workloadMode == WorkloadMode::PREFIX_TREE) {
-            const bench::PrefixWorkload prefixWorkload(ToPrefixWorkloadConfig(cfg));
+            const ock::mmc::bench::PrefixWorkload prefixWorkload(ToPrefixWorkloadConfig(cfg));
             for (int t = 0; t < cfg.threadCount; ++t) {
                 workers.emplace_back(RunPrefixWorker, std::ref(*client.Get()), std::cref(cfg),
                                      std::ref(threadStats[static_cast<size_t>(t)]), t, rank,
@@ -3441,7 +3444,7 @@ int main(int argc, char *argv[])
 
     if (cfg.validatePrefixWorkload) {
         std::string error;
-        if (!bench::ValidatePrefixWorkload(error)) {
+        if (!ock::mmc::bench::ValidatePrefixWorkload(error)) {
             std::cerr << "Prefix workload self-check failed: " << error << std::endl;
             return 1;
         }
@@ -3458,7 +3461,7 @@ int main(int argc, char *argv[])
             std::cerr << "Prefix or tree eviction requires --prefix-allocation parent-aware\n";
             return 1;
         }
-        bench::PrefixWorkload workload(ToPrefixWorkloadConfig(cfg));
+        ock::mmc::bench::PrefixWorkload workload(ToPrefixWorkloadConfig(cfg));
         std::string error;
         if (!workload.IsValid(error)) {
             std::cerr << "Invalid prefix workload: " << error << std::endl;
