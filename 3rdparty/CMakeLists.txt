@@ -125,13 +125,14 @@ if (MMC_ENABLE_KV_EVENTS)
         file(MAKE_DIRECTORY "${_MMC_ZMQ_BUILD_DIR}")
         file(MAKE_DIRECTORY "${_MMC_ZMQ_INSTALL_DIR}")
 
-        find_program(_MMC_NINJA_EXE NAMES ninja)
-        if (_MMC_NINJA_EXE)
-            set(_MMC_ZMQ_GENERATOR "Ninja")
-            set(_MMC_ZMQ_MAKE_CMD ninja)
-        else ()
-            set(_MMC_ZMQ_GENERATOR "Unix Makefiles")
-            set(_MMC_ZMQ_MAKE_CMD make)
+        set(_MMC_ZMQ_GENERATOR "${CMAKE_GENERATOR}")
+        if (EXISTS "${_MMC_ZMQ_BUILD_DIR}/CMakeCache.txt")
+            file(STRINGS "${_MMC_ZMQ_BUILD_DIR}/CMakeCache.txt" _MMC_ZMQ_CACHED_GENERATOR
+                 REGEX "^CMAKE_GENERATOR:INTERNAL=")
+            if (_MMC_ZMQ_CACHED_GENERATOR)
+                string(REGEX REPLACE "^CMAKE_GENERATOR:INTERNAL=" "" _MMC_ZMQ_GENERATOR
+                       "${_MMC_ZMQ_CACHED_GENERATOR}")
+            endif ()
         endif ()
         if (CMAKE_BUILD_TYPE MATCHES "DEBUG")
             set(_MMC_ZMQ_BUILD_TYPE Debug)
@@ -168,7 +169,7 @@ if (MMC_ENABLE_KV_EVENTS)
             message(FATAL_ERROR "libzmq cmake configure failed:\n${_MMC_ZMQ_CMAKE_OUT}\n${_MMC_ZMQ_CMAKE_ERR}")
         endif ()
         execute_process(
-            COMMAND ${_MMC_ZMQ_MAKE_CMD} -j8
+            COMMAND ${CMAKE_COMMAND} --build ${_MMC_ZMQ_BUILD_DIR} --parallel 8
             WORKING_DIRECTORY ${_MMC_ZMQ_BUILD_DIR}
             RESULT_VARIABLE _MMC_ZMQ_BUILD_RESULT
             OUTPUT_VARIABLE _MMC_ZMQ_BUILD_OUT
@@ -178,7 +179,7 @@ if (MMC_ENABLE_KV_EVENTS)
             message(FATAL_ERROR "libzmq build failed:\n${_MMC_ZMQ_BUILD_OUT}\n${_MMC_ZMQ_BUILD_ERR}")
         endif ()
         execute_process(
-            COMMAND ${_MMC_ZMQ_MAKE_CMD} install
+            COMMAND ${CMAKE_COMMAND} --build ${_MMC_ZMQ_BUILD_DIR} --target install
             WORKING_DIRECTORY ${_MMC_ZMQ_BUILD_DIR}
             RESULT_VARIABLE _MMC_ZMQ_INSTALL_RESULT
             OUTPUT_VARIABLE _MMC_ZMQ_INSTALL_OUT

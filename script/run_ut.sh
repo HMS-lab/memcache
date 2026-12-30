@@ -50,12 +50,19 @@ dos2unix "$MOCKCPP_PATH/src/JmpCodeX86.h"
 dos2unix "$MOCKCPP_PATH/src/JmpOnlyApiHook.cpp"
 dos2unix "$MOCKCPP_PATH/src/UnixCodeModifier.cpp"
 dos2unix $TEST_3RD_PATCH_PATH/*.patch
-if command -v ninja &> /dev/null; then
-    export GENERATOR="Ninja"
-    export MAKE_CMD=ninja
+if [ -f "${BUILD_PATH}/CMakeCache.txt" ]; then
+    GENERATOR=$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "${BUILD_PATH}/CMakeCache.txt")
+    case "$GENERATOR" in
+        Ninja|Unix\ Makefiles) ;;
+        *)
+            echo "Unsupported cached CMake generator: ${GENERATOR}. Use a fresh build directory." >&2
+            exit 1
+            ;;
+    esac
+elif command -v ninja &> /dev/null; then
+    GENERATOR="Ninja"
 else
-    export GENERATOR="Unix Makefiles"
-    export MAKE_CMD=make
+    GENERATOR="Unix Makefiles"
 fi
 
 echo "cmake -G "$GENERATOR" -DCMAKE_BUILD_TYPE=DEBUG -DBUILD_GIT_COMMIT=OFF -DBUILD_GIT_COMMIT_GEN_FILE=OFF -DBUILD_TESTS=ON -DBUILD_OPEN_ABI=ON -S . -B ${BUILD_PATH}"
@@ -65,7 +72,7 @@ cmake -G "$GENERATOR" \
   -DBUILD_GIT_COMMIT=OFF -DBUILD_GIT_COMMIT_GEN_FILE=OFF \
   -DBUILD_OPEN_ABI=ON \
   -S . -B ${BUILD_PATH}
-${MAKE_CMD} install -j"${MMC_BUILD_JOBS}" -C ${BUILD_PATH}
+cmake --build "${BUILD_PATH}" --target install --parallel "${MMC_BUILD_JOBS}"
 export LD_LIBRARY_PATH=$MOCK_SMEM_LIB_PATH:$MEMCACHE_LIB_PATH:$SMEM_LIB_PATH:$HYBM_LIB_PATH:$MOCK_CANN_PATH/driver/lib64:$MOCK_MMC_UBSIO_PATH:$MOCK_MMC_CANN_PATH:$LD_LIBRARY_PATH
 export MEMFABRIC_HYBRID_EXTEND_LIB_PATH=$MOCK_SMEM_LIB_PATH
 export ASCEND_HOME_PATH=$MOCK_CANN_PATH

@@ -38,14 +38,14 @@ else()
         message(FATAL_ERROR "Failed to create directory: ${INSTALL_DIR}\nstdout: ${MKDIR2_OUT}\nstderr: ${MKDIR2_ERR}")
     endif()
 
-    # Detect ninja
-    find_program(NINJA_EXE NAMES ninja)
-    set(GENERATOR "Unix Makefiles")
-    if(NINJA_EXE)
-        set(MAKE_CMD ninja)
-        set(GENERATOR "Ninja")
-    else()
-        set(MAKE_CMD make)
+    # Keep the existing generator for an incremental dependency build.
+    set(GENERATOR "${CMAKE_GENERATOR}")
+    if(EXISTS "${BUILD_DIR}/CMakeCache.txt")
+        file(STRINGS "${BUILD_DIR}/CMakeCache.txt" CACHED_GENERATOR
+             REGEX "^CMAKE_GENERATOR:INTERNAL=")
+        if(CACHED_GENERATOR)
+            string(REGEX REPLACE "^CMAKE_GENERATOR:INTERNAL=" "" GENERATOR "${CACHED_GENERATOR}")
+        endif()
     endif()
 
     # Configure
@@ -65,28 +65,16 @@ else()
         message(FATAL_ERROR "CMake configure failed!\nstdout: ${CMAKE_OUT}\nstderr: ${CMAKE_ERR}")
     endif()
 
-    # Clean
-    execute_process(
-            COMMAND ${MAKE_CMD} clean
-            WORKING_DIRECTORY ${BUILD_DIR}
-            RESULT_VARIABLE CLEAN_RESULT
-            OUTPUT_VARIABLE CLEAN_OUT
-            ERROR_VARIABLE CLEAN_ERR
-    )
-    if(NOT CLEAN_RESULT EQUAL 0)
-        message(FATAL_ERROR "${MAKE_CMD} clean failed!\nstdout: ${CLEAN_OUT}\nstderr: ${CLEAN_ERR}")
-    endif()
-
     # Install
     execute_process(
-            COMMAND ${MAKE_CMD} install -j8
+            COMMAND ${CMAKE_COMMAND} --build ${BUILD_DIR} --target install --parallel 8
             WORKING_DIRECTORY ${BUILD_DIR}
             RESULT_VARIABLE INSTALL_RESULT
             OUTPUT_VARIABLE INSTALL_OUT
             ERROR_VARIABLE INSTALL_ERR
     )
     if(NOT INSTALL_RESULT EQUAL 0)
-        message(FATAL_ERROR "${MAKE_CMD} install failed!\nstdout: ${INSTALL_OUT}\nstderr: ${INSTALL_ERR}")
+        message(FATAL_ERROR "spdlog install failed!\nstdout: ${INSTALL_OUT}\nstderr: ${INSTALL_ERR}")
     endif()
     set(CHECK_FILE_LINKS64 ${INSTALL_DIR}/lib64/${LIB_FILE_NAME})
     message("-- spdlog: check file ${CHECK_FILE_LINKS64}")
@@ -99,5 +87,5 @@ else()
     if (NOT EXISTS ${CHECK_FILE_LINKS})
         message(FATAL_ERROR "spdlog: ${CHECK_FILE_LINKS} not build.")
     endif ()
-    message("-- spdlog: has been success installed by ${MAKE_CMD}")
+    message("-- spdlog: has been success installed by ${GENERATOR}")
 endif()

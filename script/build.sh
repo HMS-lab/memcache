@@ -94,13 +94,21 @@ GIT_COMMIT=`git rev-parse HEAD` || true
 cp -f "${PROJ_DIR}/output/VERSION" "${PROJ_DIR}/src/memcache/python/memcache_hybrid/"
 rm -f "${PROJ_DIR}/output/VERSION"
 
-if command -v ninja &> /dev/null; then
-    export GENERATOR="Ninja"
-    export MAKE_CMD=ninja
+if [ -f "${PROJ_DIR}/build/CMakeCache.txt" ]; then
+    GENERATOR=$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "${PROJ_DIR}/build/CMakeCache.txt")
+    case "$GENERATOR" in
+        Ninja|Unix\ Makefiles) ;;
+        *)
+            echo "Unsupported cached CMake generator: ${GENERATOR}. Use a fresh build directory." >&2
+            exit 1
+            ;;
+    esac
+elif command -v ninja &> /dev/null; then
+    GENERATOR="Ninja"
 else
-    export GENERATOR="Unix Makefiles"
-    export MAKE_CMD=make
+    GENERATOR="Unix Makefiles"
 fi
+echo "CMake generator: ${GENERATOR}"
 
 cmake \
     -G "$GENERATOR" \
@@ -121,7 +129,7 @@ cmake \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -S . -B build/
 
-${MAKE_CMD} install -j"${MMC_BUILD_JOBS}" -C build/
+cmake --build build/ --target install --parallel "${MMC_BUILD_JOBS}"
 
 mkdir -p "${PROJ_DIR}/src/memcache/python/memcache_hybrid/lib"
 \cp -v "${PROJ_DIR}/output/memcache/lib64/libmf_memcache.so" "${PROJ_DIR}/src/memcache/python/memcache_hybrid/lib"

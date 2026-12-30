@@ -15,17 +15,8 @@ set(MOCKCPP_INSTALL_DIR ${PROJECT_3RDPARTY_BIN_DIR}/mockcpp)
 
 
 set(CHECK_FILE_LINKS ${INSTALL_DIR}/include/gtest/gtest.h)
-find_program(NINJA_EXE NAMES ninja)
-set(GENERATOR "Unix Makefiles")
-if(NINJA_EXE)
-    set(MAKE_CMD ninja)
-    set(GENERATOR "Ninja")
-else()
-    set(MAKE_CMD make)
-endif()
 message("-- googletest: will build it")
 set(THIRD_PARTY_CMAKE_ARGS
-        -G "${GENERATOR}"
         -DCMAKE_C_COMPILER=gcc
         -DCMAKE_CXX_COMPILER=g++
         -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
@@ -58,7 +49,8 @@ externalproject_add(googletest
         LOG_DOWNLOAD On
         LOG_CONFIGURE On
         LOG_BUILD On
-        LOG_INSTALL On)
+        LOG_INSTALL On
+        BUILD_BYPRODUCTS ${INSTALL_DIR}/lib/libgtest.a)
 
 macro(TARGET_GTEST_HEADER target)
     add_dependencies(${target} googletest)
